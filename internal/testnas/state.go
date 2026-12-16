@@ -7,6 +7,7 @@
 package testnas
 
 import (
+	"encoding/json"
 	"slices"
 )
 
@@ -635,13 +636,14 @@ func cloneNFS(in NFSSettings) NFSSettings {
 func cloneDeviceInfo(in DeviceInfo) DeviceInfo {
 	out := in
 	out.NetworkInterfaces = slices.Clone(in.NetworkInterfaces)
+	out.USBs = cloneAny(in.USBs)
 	return out
 }
 
 func cloneStorageOverview(in StorageOverview) StorageOverview {
 	out := StorageOverview{
 		CacheSlots: cloneSliceAny(in.CacheSlots),
-		Expansions: in.Expansions,
+		Expansions: cloneAny(in.Expansions),
 		Pools:      make([]StoragePool, len(in.Pools)),
 		Disks:      make([]StorageDisk, len(in.Disks)),
 	}
@@ -652,6 +654,9 @@ func cloneStorageOverview(in StorageOverview) StorageOverview {
 		p.RAIDGroups = slices.Clone(p.RAIDGroups)
 		if p.DataScrubbing != nil {
 			ds := *p.DataScrubbing
+			ds.Estimate = cloneAny(ds.Estimate)
+			ds.LastTaskRun = cloneAny(ds.LastTaskRun)
+			ds.NextRun = cloneAny(ds.NextRun)
 			p.DataScrubbing = &ds
 		}
 		out.Pools[i] = p
@@ -690,20 +695,44 @@ func cloneGroups(in []IdentityGroup) []IdentityGroup {
 	return out
 }
 
+func cloneAny(v any) any {
+	if v == nil {
+		return nil
+	}
+	switch typed := v.(type) {
+	case bool, string,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64,
+		float32, float64:
+		return typed
+	case map[string]any:
+		return cloneMapAny(typed)
+	case []any:
+		return cloneSliceAny(typed)
+	case []string:
+		return slices.Clone(typed)
+	default:
+		// Deep-copy arbitrary JSON-encodable maps, slices, structs, or pointers
+		// so post-construction caller mutation cannot race with HTTP encoding.
+		b, err := json.Marshal(v)
+		if err != nil {
+			return v
+		}
+		var out any
+		if err := json.Unmarshal(b, &out); err != nil {
+			return v
+		}
+		return out
+	}
+}
+
 func cloneMapAny(in map[string]any) map[string]any {
 	if in == nil {
 		return nil
 	}
 	out := make(map[string]any, len(in))
 	for k, v := range in {
-		switch typed := v.(type) {
-		case map[string]any:
-			out[k] = cloneMapAny(typed)
-		case []any:
-			out[k] = cloneSliceAny(typed)
-		default:
-			out[k] = v
-		}
+		out[k] = cloneAny(v)
 	}
 	return out
 }
@@ -714,14 +743,7 @@ func cloneSliceAny(in []any) []any {
 	}
 	out := make([]any, len(in))
 	for i, v := range in {
-		switch typed := v.(type) {
-		case map[string]any:
-			out[i] = cloneMapAny(typed)
-		case []any:
-			out[i] = cloneSliceAny(typed)
-		default:
-			out[i] = v
-		}
+		out[i] = cloneAny(v)
 	}
 	return out
 }

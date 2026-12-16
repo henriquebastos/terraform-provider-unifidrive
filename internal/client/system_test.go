@@ -2,11 +2,16 @@ package client
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
 )
@@ -117,10 +122,20 @@ func TestGetOSSystemBothAuthModesAndRawJSON(t *testing.T) {
 		}
 	}
 
-	// Empty JSON object fails closed with KindContractDrift.
-	srv.InjectRawBody("/api/system", http.StatusOK, `{}`)
-	if _, err := apiClient.GetOSSystem(context.Background()); !IsKind(err, KindContractDrift) {
-		t.Fatalf("expected KindContractDrift for empty /api/system, got %v", err)
+	// Empty, name-only, or error-shaped JSON objects fail closed with KindContractDrift.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"empty", `{}`},
+		{"name_only_error", `{"name":"Error"}`},
+		{"error_shaped", `{"code":500,"message":"internal error"}`},
+		{"device_state_without_identity", `{"deviceState":"setup"}`},
+	} {
+		srv.InjectRawBody("/api/system", http.StatusOK, tc.body)
+		if _, err := apiClient.GetOSSystem(context.Background()); !IsKind(err, KindContractDrift) {
+			t.Fatalf("%s: expected KindContractDrift for %s, got %v", tc.name, tc.body, err)
+		}
 	}
 }
 
@@ -239,4 +254,177 @@ func TestProbeCapabilitiesDoesNotCacheErrors(t *testing.T) {
 	if caps.Model != "UNASPRO" {
 		t.Fatalf("unexpected recovered capabilities: %+v", caps)
 	}
+}
+
+func TestProbeCapabilitiesSingleFlightContextDecouplingAndTimeoutSharing(t *testing.T) {
+	fixture := loadGoldenFixture(t, "v2_device_info.json")
+
+	// 1. Leader cancel (both normal cancel and custom cancel cause) does NOT abort
+	//    the shared probe for concurrent waiters; only 1 HTTP request is sent.
+	for _, useCause := range []bool{false, true} {
+		name := "leader_cancel"
+		if useCause {
+			name = "leader_custom_cancel_cause"
+		}
+		t.Run(name, func(t *testing.T) {
+			var hits atomic.Int32
+			started := make(chan struct{})
+			release := make(chan struct{})
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if hits.Add(1) == 1 {
+					close(started)
+				}
+				<-release
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, fixture)
+			}))
+			t.Cleanup(srv.Close)
+
+			c, err := New(Config{URL: srv.URL, APIKey: "k", InsecureSkipVerify: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var (
+				leaderCtx context.Context
+				cancelFn  func()
+			)
+			if useCause {
+				var cancelCause context.CancelCauseFunc
+				leaderCtx, cancelCause = context.WithCancelCause(context.Background())
+				cancelFn = func() { cancelCause(errors.New("custom caller abort")) }
+			} else {
+				leaderCtx, cancelFn = context.WithCancel(context.Background())
+			}
+
+			leaderDone := make(chan error, 1)
+			go func() {
+				_, e := c.ProbeCapabilities(leaderCtx)
+				leaderDone <- e
+			}()
+			<-started
+
+			waiterDone := make(chan error, 1)
+			var waiterCaps Capabilities
+			go func() {
+				var e error
+				waiterCaps, e = c.ProbeCapabilities(context.Background())
+				waiterDone <- e
+			}()
+			// Give waiter a brief moment to attach to the in-flight call.
+			time.Sleep(15 * time.Millisecond)
+
+			cancelFn()
+			if err := <-leaderDone; !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected leader context.Canceled, got %v", err)
+			}
+
+			close(release)
+			if err := <-waiterDone; err != nil {
+				t.Fatalf("waiter should have succeeded after leader canceled, got %v", err)
+			}
+			if waiterCaps.Model != "UNASPRO" {
+				t.Fatalf("unexpected waiter caps: %+v", waiterCaps)
+			}
+			if hits.Load() != 1 {
+				t.Fatalf("expected exactly 1 HTTP request, got %d", hits.Load())
+			}
+		})
+	}
+
+	// 2. Waiter cancel unblocks immediately while leader completes and caches.
+	t.Run("waiter_cancel", func(t *testing.T) {
+		var hits atomic.Int32
+		started := make(chan struct{})
+		release := make(chan struct{})
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if hits.Add(1) == 1 {
+				close(started)
+			}
+			<-release
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, fixture)
+		}))
+		t.Cleanup(srv.Close)
+
+		c, err := New(Config{URL: srv.URL, APIKey: "k", InsecureSkipVerify: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		leaderDone := make(chan error, 1)
+		go func() {
+			_, e := c.ProbeCapabilities(context.Background())
+			leaderDone <- e
+		}()
+		<-started
+
+		waiterCtx, cancelWaiter := context.WithCancel(context.Background())
+		waiterDone := make(chan error, 1)
+		go func() {
+			_, e := c.ProbeCapabilities(waiterCtx)
+			waiterDone <- e
+		}()
+		time.Sleep(15 * time.Millisecond)
+
+		cancelWaiter()
+		if err := <-waiterDone; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected waiter context.Canceled, got %v", err)
+		}
+
+		close(release)
+		if err := <-leaderDone; err != nil {
+			t.Fatalf("leader should have succeeded, got %v", err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected exactly 1 HTTP request, got %d", hits.Load())
+		}
+	})
+
+	// 3. Transport timeout is shared across concurrent waiters with zero sequential retries.
+	t.Run("transport_timeout_shared_no_retry_storm", func(t *testing.T) {
+		var hits atomic.Int32
+		block := make(chan struct{})
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			select {
+			case <-block:
+			case <-r.Context().Done():
+			}
+		}))
+		t.Cleanup(func() {
+			close(block)
+			srv.Close()
+		})
+
+		c, err := New(Config{URL: srv.URL, APIKey: "k", InsecureSkipVerify: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Shorten client HTTP timeout inside package test to exercise transport timeout quickly.
+		c.http.Timeout = 80 * time.Millisecond
+
+		const callers = 6
+		errs := make([]error, callers)
+		var wg sync.WaitGroup
+		for i := 0; i < callers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				_, errs[idx] = c.ProbeCapabilities(context.Background())
+			}(i)
+		}
+		wg.Wait()
+
+		for i, e := range errs {
+			if !IsKind(e, KindUnavailable) {
+				t.Fatalf("caller %d: expected KindUnavailable on transport timeout, got %v", i, e)
+			}
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected exactly 1 shared HTTP request on timeout (no retry storm), got %d", hits.Load())
+		}
+	})
 }

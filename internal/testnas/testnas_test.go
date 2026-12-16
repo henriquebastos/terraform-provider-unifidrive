@@ -5,9 +5,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -809,5 +812,163 @@ func TestFailLoginWithMFAAndSeededDriveIDCounter(t *testing.T) {
 	}
 	if gotID != "d-new-2" {
 		t.Fatalf("expected counter to skip seeded d-new-1 and allocate d-new-2, got %q", gotID)
+	}
+
+	// Dropping a seeded ID ("d-new-1") or SetDrives ID ("d-new-3") must NEVER
+	// cause create to reissue that ID.
+	srv2 := testnas.New(t, testnas.WithDrives([]testnas.Drive{
+		{ID: "d-new-1", Name: "SeededOne", Type: "shared", Status: "active", NFSIsolated: testnas.BoolPtr(false), StoragePoolID: "pool-1"},
+	}))
+	if !srv2.DropDrive("d-new-1") {
+		t.Fatal("expected DropDrive(d-new-1) to succeed")
+	}
+	c2 := newTLSClient(t, srv2.CAPEM())
+	status, csrf2 := loginSession(t, c2, srv2.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
+	if status != http.StatusOK {
+		t.Fatalf("srv2 login failed: %d", status)
+	}
+	createOnSrv2 := func(name string) string {
+		t.Helper()
+		r, err := http.NewRequest(http.MethodPost, srv2.URL()+"/proxy/drive/api/v1/shared",
+			strings.NewReader(`{"name":"`+name+`","storagePoolId":"pool-1","quota":-1,"members":[],"groups":[],"security":"none","sambaRecycleEnabled":false,"isDuplicate":false}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-CSRF-Token", csrf2)
+		rp, err := c2.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if next := rp.Header.Get("X-Updated-Csrf-Token"); next != "" {
+			csrf2 = next
+		}
+		_ = rp.Body.Close()
+		if rp.StatusCode != http.StatusOK {
+			t.Fatalf("create %s failed: %d", name, rp.StatusCode)
+		}
+		for _, d := range srv2.Drives() {
+			if d.Name == name {
+				return d.ID
+			}
+		}
+		t.Fatalf("created drive %s not found", name)
+		return ""
+	}
+	if id := createOnSrv2("after_drop_one"); id != "d-new-2" {
+		t.Fatalf("expected d-new-2 after dropping seeded d-new-1, got %q", id)
+	}
+	srv2.SetDrives([]testnas.Drive{
+		{ID: "d-new-3", Name: "SeededThree", Type: "shared", Status: "active", NFSIsolated: testnas.BoolPtr(false), StoragePoolID: "pool-1"},
+	})
+	if !srv2.DropDrive("d-new-3") {
+		t.Fatal("expected DropDrive(d-new-3) to succeed")
+	}
+	if id := createOnSrv2("after_drop_three"); id != "d-new-4" {
+		t.Fatalf("expected d-new-4 after dropping SetDrives d-new-3, got %q", id)
+	}
+}
+
+func TestPostConstructionConfigDeepCloneIsolation(t *testing.T) {
+	usbMap := map[string]any{"port": "usb1"}
+	expMap := map[string]any{"unit": "exp1"}
+	cacheElem := map[string]any{"slot": "nvme0"}
+	estMap := map[string]any{"seconds": 10}
+
+	devInfo := testnas.DefaultDeviceInfo()
+	devInfo.USBs = usbMap
+	storage := testnas.DefaultStorageOverview()
+	storage.Expansions = expMap
+	storage.CacheSlots = []any{cacheElem}
+	storage.Pools[0].DataScrubbing.Estimate = estMap
+
+	srv := testnas.New(t,
+		testnas.WithDeviceInfo(devInfo),
+		testnas.WithStorageOverview(storage),
+	)
+	c := newTLSClient(t, srv.CAPEM())
+
+	// Mutate caller's original maps concurrently while HTTP GETs encode server state.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			usbMap["port"] = fmt.Sprintf("mutated-%d", i)
+			expMap["unit"] = fmt.Sprintf("mutated-%d", i)
+			cacheElem["slot"] = fmt.Sprintf("mutated-%d", i)
+			estMap["seconds"] = i + 100
+		}
+	}()
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for _, p := range []string{"/proxy/drive/api/v2/systems/device-info", "/proxy/drive/api/v2/storage"} {
+				req, err := http.NewRequest(http.MethodGet, srv.URL()+p, nil)
+				if err != nil {
+					t.Errorf("request %s: %v", p, err)
+					return
+				}
+				req.Header.Set("X-API-KEY", testnas.DefaultAPIKey)
+				resp, err := c.Do(req)
+				if err != nil {
+					t.Errorf("GET %s: %v", p, err)
+					return
+				}
+				b, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if strings.Contains(string(b), "mutated-") {
+					t.Errorf("post-construction caller mutation leaked into %s: %s", p, b)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestUsersV2EnvelopeMatchesGoldenFixture(t *testing.T) {
+	goldenPath := filepath.Join("..", "..", "testdata", "fixtures", "unas-pro-6.0.20-drive-4.6.4", "api-key", "fixtures", "v2_unifi_users.json")
+	goldenRaw, err := os.ReadFile(goldenPath)
+	if err != nil {
+		t.Fatalf("read golden fixture: %v", err)
+	}
+	var golden map[string]any
+	if err := json.Unmarshal(goldenRaw, &golden); err != nil {
+		t.Fatalf("unmarshal golden fixture: %v", err)
+	}
+
+	srv := testnas.New(t)
+	c := newTLSClient(t, srv.CAPEM())
+	req, err := http.NewRequest(http.MethodGet, srv.URL()+"/proxy/users/api/v2/users", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-API-KEY", testnas.DefaultAPIKey)
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	simRaw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sim map[string]any
+	if err := json.Unmarshal(simRaw, &sim); err != nil {
+		t.Fatalf("unmarshal simulated response: %v", err)
+	}
+
+	if len(sim) != len(golden) {
+		t.Fatalf("simulated envelope keys (%d) != golden envelope keys (%d): sim=%v golden=%v", len(sim), len(golden), sim, golden)
+	}
+	for k, gv := range golden {
+		sv, ok := sim[k]
+		if !ok {
+			t.Fatalf("simulated /proxy/users/api/v2/users missing golden envelope key %q", k)
+		}
+		if fmt.Sprintf("%T", sv) != fmt.Sprintf("%T", gv) {
+			t.Fatalf("envelope key %q type mismatch: sim=%T (%v), golden=%T (%v)", k, sv, sv, gv, gv)
+		}
 	}
 }

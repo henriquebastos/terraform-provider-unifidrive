@@ -221,6 +221,19 @@ func sanitizeErrorField(s string, opts RedactOptions) string {
 	return s
 }
 
+const maxDiagIdentLen = 64
+
+// sanitizeDiagIdent redacts secrets, PII, emails, MACs, and IPs from an
+// external identifier before embedding it in a client diagnostic message and
+// bounds its length.
+func sanitizeDiagIdent(s string) string {
+	cleaned := sanitizeErrorField(s, RedactOptions{RedactIPs: true})
+	if len(cleaned) > maxDiagIdentLen {
+		return cleaned[:maxDiagIdentLen] + "..."
+	}
+	return cleaned
+}
+
 // RedactJSON parses raw JSON, recursively redacts sensitive keys and secret
 // string values, and returns pretty-printed deterministic JSON.
 func RedactJSON(raw []byte) ([]byte, error) {

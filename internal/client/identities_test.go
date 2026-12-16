@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
@@ -160,6 +161,96 @@ func TestIdentityLookupsAdminDetectionAndGroupParsing(t *testing.T) {
 	if _, err := c.GroupByID(ctx, "missing"); !IsKind(err, KindNotFound) {
 		t.Fatalf("expected KindNotFound for missing group ID, got %v", err)
 	}
+
+	// IsDriveAdmin must never trust custom non-system role display names and must
+	// honor explicit non-admin drive.management permissions over role names.
+	adminCases := []struct {
+		name string
+		user IdentityUser
+		want bool
+	}{
+		{
+			name: "drive_management_admin",
+			user: IdentityUser{Permissions: map[string][]string{"drive.management": {"admin"}}},
+			want: true,
+		},
+		{
+			name: "custom_role_owner_without_permissions_rejected",
+			user: IdentityUser{Roles: []IdentityRole{{Name: "Owner", SystemRole: false}}},
+			want: false,
+		},
+		{
+			name: "custom_role_drive_admin_with_viewer_perm_rejected",
+			user: IdentityUser{
+				Permissions: map[string][]string{"drive.management": {"viewer"}},
+				Roles:       []IdentityRole{{Name: "Drive Admin", SystemRole: false}},
+			},
+			want: false,
+		},
+		{
+			name: "system_role_owner_with_explicit_viewer_perm_rejected",
+			user: IdentityUser{
+				Permissions: map[string][]string{"drive.management": {"viewer"}},
+				Roles:       []IdentityRole{{Name: "Owner", SystemRole: true}},
+			},
+			want: false,
+		},
+		{
+			name: "verified_system_role_owner_when_permissions_absent",
+			user: IdentityUser{
+				Roles: []IdentityRole{{Name: "Owner", SystemRole: true}},
+			},
+			want: true,
+		},
+		{
+			name: "network_admin_without_drive_perm_or_drive_system_role",
+			user: IdentityUser{
+				Permissions: map[string][]string{"network.management": {"admin"}},
+				Roles:       []IdentityRole{{Name: "Admin", SystemRole: true}},
+			},
+			want: false,
+		},
+	}
+	for _, tc := range adminCases {
+		if got := tc.user.IsDriveAdmin(); got != tc.want {
+			t.Errorf("%s: IsDriveAdmin() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// Diagnostics must never leak synthetic emails/secrets passed to identity lookups.
+	const secretEmail = "alice.secret@private.example"
+	if _, err := c.UserByUsername(ctx, secretEmail); err == nil || strings.Contains(err.Error(), secretEmail) {
+		t.Fatalf("UserByUsername not-found error leaked input: %v", err)
+	}
+	if _, err := c.UserByID(ctx, secretEmail); err == nil || strings.Contains(err.Error(), secretEmail) {
+		t.Fatalf("UserByID not-found error leaked input: %v", err)
+	}
+	if _, err := c.GroupByName(ctx, secretEmail); err == nil || strings.Contains(err.Error(), secretEmail) {
+		t.Fatalf("GroupByName not-found error leaked input: %v", err)
+	}
+	if _, err := c.GroupByID(ctx, secretEmail); err == nil || strings.Contains(err.Error(), secretEmail) {
+		t.Fatalf("GroupByID not-found error leaked input: %v", err)
+	}
+	srv.InjectRawBody("/proxy/users/api/v2/users", http.StatusOK, `{
+		"code": 1, "codeS": "SUCCESS", "msg": "success", "total": 2,
+		"data": [
+			{"unique_id": "u1", "username": "`+secretEmail+`"},
+			{"unique_id": "u2", "username": "`+strings.ToUpper(secretEmail)+`"}
+		]
+	}`)
+	if _, err := c.UserByUsername(ctx, secretEmail); !IsKind(err, KindConflict) || strings.Contains(err.Error(), secretEmail) {
+		t.Fatalf("UserByUsername conflict error leaked email: %v", err)
+	}
+	srv.InjectRawBody("/proxy/users/api/v2/users", http.StatusOK, `{
+		"code": 1, "codeS": "SUCCESS", "msg": "success", "total": 2,
+		"data": [
+			{"unique_id": "`+secretEmail+`", "username": "a"},
+			{"unique_id": "`+secretEmail+`", "username": "b"}
+		]
+	}`)
+	if _, err := c.ListUsers(ctx); !IsKind(err, KindContractDrift) || strings.Contains(err.Error(), secretEmail) {
+		t.Fatalf("ListUsers duplicate error leaked raw ID: %v", err)
+	}
 }
 
 func TestIdentitiesFailClosedEnvelopeValidation(t *testing.T) {
@@ -175,11 +266,22 @@ func TestIdentitiesFailClosedEnvelopeValidation(t *testing.T) {
 		{"auth_envelope_error", "/proxy/users/api/v2/users", `{"code":401,"codeS":"UNAUTHORIZED","msg":"unauthorized","data":[]}`, KindAuthFailed, false},
 		{"wrong_codeS", "/proxy/users/api/v2/users", `{"code":1,"codeS":"PARTIAL","msg":"partial","data":[]}`, KindContractDrift, false},
 		{"null_data", "/proxy/users/api/v2/users", `{"code":1,"codeS":"SUCCESS","msg":"success","data":null}`, KindContractDrift, false},
+		{"null_user_element", "/proxy/users/api/v2/users", `{"code":1,"codeS":"SUCCESS","msg":"success","data":[null]}`, KindContractDrift, false},
+		{"partial_user_page", "/proxy/users/api/v2/users", `{"code":1,"codeS":"SUCCESS","msg":"success","total":5,"data":[{"unique_id":"u1","username":"a"}]}`, KindContractDrift, false},
+		{"negative_user_total", "/proxy/users/api/v2/users", `{"code":1,"codeS":"SUCCESS","msg":"success","total":-1,"data":[]}`, KindContractDrift, false},
 		{"empty_user_id", "/proxy/users/api/v2/users", `{"code":1,"codeS":"SUCCESS","msg":"success","data":[{"unique_id":"","username":"a"}]}`, KindContractDrift, false},
 		{"dup_user_id", "/proxy/users/api/v2/users", `{"code":1,"codeS":"SUCCESS","msg":"success","data":[{"unique_id":"u1"},{"unique_id":"u1"}]}`, KindContractDrift, false},
+		{"user_membership_null_entry", "/proxy/users/api/v2/users", `{"code":1,"codeS":"SUCCESS","msg":"success","data":[{"unique_id":"u1","groups":[null]}]}`, KindContractDrift, false},
+		{"user_membership_blank_entry", "/proxy/users/api/v2/users", `{"code":1,"codeS":"SUCCESS","msg":"success","data":[{"unique_id":"u1","groups":["   "]}]}`, KindContractDrift, false},
+		{"user_membership_unrecognized_obj", "/proxy/users/api/v2/users", `{"code":1,"codeS":"SUCCESS","msg":"success","data":[{"unique_id":"u1","groups":[{"foo":"bar"}]}]}`, KindContractDrift, false},
 		{"group_null_data", "/proxy/users/api/v2/user_groups", `{"code":1,"codeS":"SUCCESS","msg":"success","data":null}`, KindContractDrift, true},
+		{"group_null_element", "/proxy/users/api/v2/user_groups", `{"code":1,"codeS":"SUCCESS","msg":"success","data":[null]}`, KindContractDrift, true},
+		{"group_partial_page", "/proxy/users/api/v2/user_groups", `{"code":1,"codeS":"SUCCESS","msg":"success","total":2,"data":[{"unique_id":"g1","name":"Ops"}]}`, KindContractDrift, true},
 		{"group_empty_id", "/proxy/users/api/v2/user_groups", `{"code":1,"codeS":"SUCCESS","msg":"success","data":[{"unique_id":"","name":"x"}]}`, KindContractDrift, true},
+		{"group_blank_name", "/proxy/users/api/v2/user_groups", `{"code":1,"codeS":"SUCCESS","msg":"success","data":[{"unique_id":"g1","name":"   "}]}`, KindContractDrift, true},
 		{"group_dup_id", "/proxy/users/api/v2/user_groups", `{"code":1,"codeS":"SUCCESS","msg":"success","data":[{"unique_id":"g1","name":"a"},{"unique_id":"g1","name":"b"}]}`, KindContractDrift, true},
+		{"group_membership_null_entry", "/proxy/users/api/v2/user_groups", `{"code":1,"codeS":"SUCCESS","msg":"success","data":[{"unique_id":"g1","name":"Ops","users":[null]}]}`, KindContractDrift, true},
+		{"group_membership_unrecognized_obj", "/proxy/users/api/v2/user_groups", `{"code":1,"codeS":"SUCCESS","msg":"success","data":[{"unique_id":"g1","name":"Ops","member_user_ids":[{"foo":"bar"}]}]}`, KindContractDrift, true},
 	}
 
 	for _, tc := range cases {

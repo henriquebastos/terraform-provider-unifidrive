@@ -64,6 +64,12 @@ func (s *Server) ReplaceDriveID(oldID, newID string) bool {
 	for i := range s.drives {
 		if s.drives[i].ID == oldID {
 			s.drives[i].ID = newID
+			if newID != "" {
+				if s.usedDriveIDs == nil {
+					s.usedDriveIDs = make(map[string]bool)
+				}
+				s.usedDriveIDs[newID] = true
+			}
 			return true
 		}
 	}
@@ -228,6 +234,7 @@ func (s *Server) SetDrives(drives []Drive) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.drives = cloneDrives(drives)
+	s.recordUsedDriveIDsLocked(s.drives)
 }
 
 // SetNFS replaces the server's NFS configuration with a defensive copy.

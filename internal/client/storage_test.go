@@ -2,7 +2,9 @@ package client
 
 import (
 	"context"
+	"math"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
@@ -86,10 +88,18 @@ func TestGetStorageGoldenFixtureAndHelpers(t *testing.T) {
 }
 
 func TestStoragePoolHelperEdgeCases(t *testing.T) {
-	// Usage exceeding capacity clamps AvailableBytes to 0.
+	// Usage exceeding capacity or negative counts clamp AvailableBytes to 0 without overflow.
 	over := StoragePool{Capacity: 100, Usage: 150}
 	if over.AvailableBytes() != 0 {
 		t.Fatalf("expected 0 available bytes, got %d", over.AvailableBytes())
+	}
+	negUsage := StoragePool{Capacity: math.MaxInt64, Usage: -1}
+	if negUsage.AvailableBytes() != 0 {
+		t.Fatalf("expected 0 available bytes on negative usage (no overflow), got %d", negUsage.AvailableBytes())
+	}
+	negCap := StoragePool{Capacity: -10, Usage: 0}
+	if negCap.AvailableBytes() != 0 || negCap.IsOperational() {
+		t.Fatalf("negative capacity pool must clamp to 0 and not be operational")
 	}
 
 	// ActiveRAIDLevel never falls back to PreferLevel/ConfigLevel.
@@ -136,8 +146,19 @@ func TestGetStorageFailClosedValidation(t *testing.T) {
 	}{
 		{"missing_pools", `{"disks":[]}`},
 		{"null_pools", `{"pools":null,"disks":[]}`},
+		{"null_pool_entry", `{"pools":[null],"disks":[]}`},
 		{"empty_pool_id", `{"pools":[{"id":"","status":"fullyOperational"}],"disks":[]}`},
 		{"duplicate_pool_id", `{"pools":[{"id":"p1","status":"fullyOperational"},{"id":"p1","status":"fullyOperational"}],"disks":[]}`},
+		{"negative_capacity", `{"pools":[{"id":"p1","status":"fullyOperational","capacity":-1,"usage":0}],"disks":[]}`},
+		{"negative_usage", `{"pools":[{"id":"p1","status":"fullyOperational","capacity":100,"usage":-5}],"disks":[]}`},
+		{"dangling_active_raid_group", `{"pools":[{"id":"p1","status":"fullyOperational","activeRaidGroupId":"rg-missing","raidGroups":[{"id":"rg-1","configLevel":"raid5","currentLevel":"raid1"}]}],"disks":[]}`},
+		{"duplicate_raid_group_id", `{"pools":[{"id":"p1","status":"fullyOperational","activeRaidGroupId":"rg-1","raidGroups":[{"id":"rg-1"},{"id":"rg-1"}]}],"disks":[]}`},
+		{"empty_raid_group_id", `{"pools":[{"id":"p1","status":"fullyOperational","raidGroups":[{"id":""}]}],"disks":[]}`},
+		{"ambiguous_non_cache_raid_groups", `{"pools":[{"id":"p1","status":"fullyOperational","raidGroups":[{"id":"rg-1","isSSDCache":false},{"id":"rg-2","isSSDCache":false}]}],"disks":[]}`},
+		{"null_disk_entry", `{"pools":[{"id":"p1","status":"fullyOperational"}],"disks":[null]}`},
+		{"blank_disk_slot_id", `{"pools":[{"id":"p1","status":"fullyOperational"}],"disks":[{"slotId":"  ","state":"empty"}]}`},
+		{"duplicate_disk_slot_id", `{"pools":[{"id":"p1","status":"fullyOperational"}],"disks":[{"slotId":"1","state":"empty"},{"slotId":"1","state":"empty"}]}`},
+		{"negative_disk_size", `{"pools":[{"id":"p1","status":"fullyOperational"}],"disks":[{"slotId":"1","state":"optimal","size":-1}]}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -151,5 +172,18 @@ func TestGetStorageFailClosedValidation(t *testing.T) {
 				t.Fatalf("%s: expected KindContractDrift, got %v", tc.name, err)
 			}
 		})
+	}
+
+	// External sensitive strings in duplicate pool/slot IDs are sanitized in diagnostics.
+	const secretEmail = "disk.admin@private.example"
+	srv := testnas.New(t)
+	srv.InjectRawBody("/proxy/drive/api/v2/storage", http.StatusOK,
+		`{"pools":[{"id":"`+secretEmail+`","status":"fullyOperational"},{"id":"`+secretEmail+`","status":"fullyOperational"}],"disks":[]}`)
+	c, err := New(Config{URL: srv.URL(), APIKey: testnas.DefaultAPIKey, CAPEM: srv.CAPEM()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.GetStorage(context.Background()); err == nil || strings.Contains(err.Error(), secretEmail) {
+		t.Fatalf("storage diagnostic leaked email: %v", err)
 	}
 }

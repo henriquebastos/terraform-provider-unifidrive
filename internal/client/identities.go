@@ -19,6 +19,7 @@ type unifiUsersEnvelope struct {
 	CodeS string          `json:"codeS"`
 	Msg   string          `json:"msg"`
 	Data  json.RawMessage `json:"data"`
+	Total *int            `json:"total,omitempty"`
 }
 
 // IdentityRole mirrors one entry in a UniFi OS user's roles array.
@@ -68,18 +69,25 @@ func (u *IdentityUser) UnmarshalJSON(data []byte) error {
 }
 
 // IsDriveAdmin reports whether the user holds administrative privileges over
-// UniFi Drive (via drive.management admin/owner permissions or an Owner /
-// Super Admin / Drive Admin role).
+// UniFi Drive. When drive.management permissions are present, they are treated
+// as authoritative (explicit non-admin permissions such as "viewer" are never
+// overridden by role display names). When drive.management permissions are
+// absent, fallback is restricted strictly to verified privileged system roles
+// (SystemRole == true).
 func (u IdentityUser) IsDriveAdmin() bool {
-	if perms, ok := u.Permissions["drive.management"]; ok {
+	if perms, hasDrivePerm := u.Permissions["drive.management"]; hasDrivePerm {
 		for _, p := range perms {
 			switch strings.ToLower(strings.TrimSpace(p)) {
 			case "admin", "super_admin", "owner":
 				return true
 			}
 		}
+		return false
 	}
 	for _, r := range u.Roles {
+		if !r.SystemRole {
+			continue
+		}
 		switch strings.ToLower(strings.TrimSpace(r.Name)) {
 		case "owner", "super admin", "super_admin", "drive admin", "drive_admin":
 			return true
@@ -116,8 +124,9 @@ func (g *IdentityGroup) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// idList decodes a JSON array of either string IDs or objects carrying
-// unique_id / id fields.
+// idList decodes a JSON array of either non-blank string IDs or objects
+// carrying non-blank unique_id / id fields. Null, blank, or unrecognized
+// elements fail closed so malformed membership entries are never dropped.
 type idList []string
 
 func (l *idList) UnmarshalJSON(data []byte) error {
@@ -132,24 +141,32 @@ func (l *idList) UnmarshalJSON(data []byte) error {
 	}
 	out := make([]string, 0, len(items))
 	for _, item := range items {
+		elem := bytes.TrimSpace(item)
+		if len(elem) == 0 || bytes.Equal(elem, []byte("null")) {
+			return fmt.Errorf("membership array contains null entry")
+		}
 		var s string
-		if json.Unmarshal(item, &s) == nil {
-			if strings.TrimSpace(s) != "" {
-				out = append(out, s)
+		if json.Unmarshal(elem, &s) == nil {
+			if strings.TrimSpace(s) == "" {
+				return fmt.Errorf("membership array contains blank string entry")
 			}
+			out = append(out, s)
 			continue
 		}
 		var obj struct {
 			UniqueID string `json:"unique_id"`
 			ID       string `json:"id"`
 		}
-		if err := json.Unmarshal(item, &obj); err != nil {
-			return err
+		if err := json.Unmarshal(elem, &obj); err != nil {
+			return fmt.Errorf("membership array contains unsupported entry: %w", err)
 		}
-		if strings.TrimSpace(obj.UniqueID) != "" {
+		switch {
+		case strings.TrimSpace(obj.UniqueID) != "":
 			out = append(out, obj.UniqueID)
-		} else if strings.TrimSpace(obj.ID) != "" {
+		case strings.TrimSpace(obj.ID) != "":
 			out = append(out, obj.ID)
+		default:
+			return fmt.Errorf("membership object missing non-blank unique_id or id")
 		}
 	}
 	*l = out
@@ -222,7 +239,9 @@ func decodeUniFiUsersEnvelope(env unifiUsersEnvelope, path string) (json.RawMess
 }
 
 // ListUsers fetches all UniFi OS users from GET /proxy/users/api/v2/users.
-// Works under both API key and local session authentication.
+// Works under both API key and local session authentication. Rejects
+// paginated/partial pages (total > len(data) or total < 0), null entries,
+// empty IDs, and duplicate IDs with KindContractDrift.
 func (c *Client) ListUsers(ctx context.Context) ([]IdentityUser, error) {
 	var env unifiUsersEnvelope
 	if err := c.callRaw(ctx, http.MethodGet, unifiUsersPath, nil, &env); err != nil {
@@ -232,8 +251,8 @@ func (c *Client) ListUsers(ctx context.Context) ([]IdentityUser, error) {
 	if err != nil {
 		return nil, err
 	}
-	var users []IdentityUser
-	if err := json.Unmarshal(data, &users); err != nil || users == nil {
+	var rawUsers []*IdentityUser
+	if err := json.Unmarshal(data, &rawUsers); err != nil || rawUsers == nil {
 		return nil, &Error{
 			Kind:    KindContractDrift,
 			Status:  http.StatusOK,
@@ -243,8 +262,28 @@ func (c *Client) ListUsers(ctx context.Context) ([]IdentityUser, error) {
 			Cause:   err,
 		}
 	}
-	seen := make(map[string]bool, len(users))
-	for _, u := range users {
+	if env.Total != nil && (*env.Total < 0 || *env.Total > len(rawUsers)) {
+		return nil, &Error{
+			Kind:    KindContractDrift,
+			Status:  http.StatusOK,
+			Code:    "partial_inventory",
+			Message: fmt.Sprintf("UniFi Users response returned incomplete page (%d of %d users): read rejected", len(rawUsers), *env.Total),
+			Path:    unifiUsersPath,
+		}
+	}
+	users := make([]IdentityUser, 0, len(rawUsers))
+	seen := make(map[string]bool, len(rawUsers))
+	for _, up := range rawUsers {
+		if up == nil {
+			return nil, &Error{
+				Kind:    KindContractDrift,
+				Status:  http.StatusOK,
+				Code:    "invalid_users",
+				Message: "UniFi Users response contains null user entry: read rejected",
+				Path:    unifiUsersPath,
+			}
+		}
+		u := *up
 		if strings.TrimSpace(u.UniqueID) == "" {
 			return nil, &Error{
 				Kind:    KindContractDrift,
@@ -259,17 +298,20 @@ func (c *Client) ListUsers(ctx context.Context) ([]IdentityUser, error) {
 				Kind:    KindContractDrift,
 				Status:  http.StatusOK,
 				Code:    "invalid_users",
-				Message: fmt.Sprintf("duplicate user unique_id %q in inventory: read rejected", u.UniqueID),
+				Message: "duplicate user unique_id in inventory: read rejected",
 				Path:    unifiUsersPath,
 			}
 		}
 		seen[u.UniqueID] = true
+		users = append(users, u)
 	}
 	return users, nil
 }
 
 // ListGroups fetches all UniFi OS user groups from GET /proxy/users/api/v2/user_groups.
-// Works under both API key and local session authentication.
+// Works under both API key and local session authentication. Rejects
+// paginated/partial pages, null entries, blank names, empty IDs, and duplicate
+// IDs with KindContractDrift.
 func (c *Client) ListGroups(ctx context.Context) ([]IdentityGroup, error) {
 	var env unifiUsersEnvelope
 	if err := c.callRaw(ctx, http.MethodGet, unifiUserGroupsPath, nil, &env); err != nil {
@@ -279,8 +321,8 @@ func (c *Client) ListGroups(ctx context.Context) ([]IdentityGroup, error) {
 	if err != nil {
 		return nil, err
 	}
-	var groups []IdentityGroup
-	if err := json.Unmarshal(data, &groups); err != nil || groups == nil {
+	var rawGroups []*IdentityGroup
+	if err := json.Unmarshal(data, &rawGroups); err != nil || rawGroups == nil {
 		return nil, &Error{
 			Kind:    KindContractDrift,
 			Status:  http.StatusOK,
@@ -290,8 +332,28 @@ func (c *Client) ListGroups(ctx context.Context) ([]IdentityGroup, error) {
 			Cause:   err,
 		}
 	}
-	seen := make(map[string]bool, len(groups))
-	for _, g := range groups {
+	if env.Total != nil && (*env.Total < 0 || *env.Total > len(rawGroups)) {
+		return nil, &Error{
+			Kind:    KindContractDrift,
+			Status:  http.StatusOK,
+			Code:    "partial_inventory",
+			Message: fmt.Sprintf("UniFi Users response returned incomplete group page (%d of %d groups): read rejected", len(rawGroups), *env.Total),
+			Path:    unifiUserGroupsPath,
+		}
+	}
+	groups := make([]IdentityGroup, 0, len(rawGroups))
+	seen := make(map[string]bool, len(rawGroups))
+	for _, gp := range rawGroups {
+		if gp == nil {
+			return nil, &Error{
+				Kind:    KindContractDrift,
+				Status:  http.StatusOK,
+				Code:    "invalid_groups",
+				Message: "UniFi Users response contains null group entry: read rejected",
+				Path:    unifiUserGroupsPath,
+			}
+		}
+		g := *gp
 		if strings.TrimSpace(g.UniqueID) == "" {
 			return nil, &Error{
 				Kind:    KindContractDrift,
@@ -301,16 +363,26 @@ func (c *Client) ListGroups(ctx context.Context) ([]IdentityGroup, error) {
 				Path:    unifiUserGroupsPath,
 			}
 		}
+		if strings.TrimSpace(g.Name) == "" {
+			return nil, &Error{
+				Kind:    KindContractDrift,
+				Status:  http.StatusOK,
+				Code:    "invalid_groups",
+				Message: "UniFi group entry has blank name: read rejected",
+				Path:    unifiUserGroupsPath,
+			}
+		}
 		if seen[g.UniqueID] {
 			return nil, &Error{
 				Kind:    KindContractDrift,
 				Status:  http.StatusOK,
 				Code:    "invalid_groups",
-				Message: fmt.Sprintf("duplicate group unique_id %q in inventory: read rejected", g.UniqueID),
+				Message: "duplicate group unique_id in inventory: read rejected",
 				Path:    unifiUserGroupsPath,
 			}
 		}
 		seen[g.UniqueID] = true
+		groups = append(groups, g)
 	}
 	return groups, nil
 }
@@ -329,7 +401,7 @@ func (c *Client) UserByID(ctx context.Context, id string) (IdentityUser, error) 
 	return IdentityUser{}, &Error{
 		Kind:    KindNotFound,
 		Code:    "not_found",
-		Message: fmt.Sprintf("no user with id %q", id),
+		Message: "no user found with the requested unique_id",
 		Path:    unifiUsersPath,
 	}
 }
@@ -360,7 +432,7 @@ func (c *Client) UserByUsername(ctx context.Context, username string) (IdentityU
 		return IdentityUser{}, &Error{
 			Kind:    KindNotFound,
 			Code:    "not_found",
-			Message: fmt.Sprintf("no user with username %q", username),
+			Message: "no user found matching the requested username",
 			Path:    unifiUsersPath,
 		}
 	case 1:
@@ -369,7 +441,7 @@ func (c *Client) UserByUsername(ctx context.Context, username string) (IdentityU
 		return IdentityUser{}, &Error{
 			Kind:    KindConflict,
 			Code:    "ambiguous_username",
-			Message: fmt.Sprintf("%d users match username %q; look up by unique_id instead", len(found), username),
+			Message: fmt.Sprintf("%d users match the requested username; look up by unique_id instead", len(found)),
 			Path:    unifiUsersPath,
 		}
 	}
@@ -389,7 +461,7 @@ func (c *Client) GroupByID(ctx context.Context, id string) (IdentityGroup, error
 	return IdentityGroup{}, &Error{
 		Kind:    KindNotFound,
 		Code:    "not_found",
-		Message: fmt.Sprintf("no group with id %q", id),
+		Message: "no group found with the requested unique_id",
 		Path:    unifiUserGroupsPath,
 	}
 }
@@ -420,7 +492,7 @@ func (c *Client) GroupByName(ctx context.Context, name string) (IdentityGroup, e
 		return IdentityGroup{}, &Error{
 			Kind:    KindNotFound,
 			Code:    "not_found",
-			Message: fmt.Sprintf("no group named %q", name),
+			Message: "no group found matching the requested name",
 			Path:    unifiUserGroupsPath,
 		}
 	case 1:
@@ -429,7 +501,7 @@ func (c *Client) GroupByName(ctx context.Context, name string) (IdentityGroup, e
 		return IdentityGroup{}, &Error{
 			Kind:    KindConflict,
 			Code:    "ambiguous_group_name",
-			Message: fmt.Sprintf("%d groups match name %q; look up by unique_id instead", len(found), name),
+			Message: fmt.Sprintf("%d groups match the requested name; look up by unique_id instead", len(found)),
 			Path:    unifiUserGroupsPath,
 		}
 	}

@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"errors"
 	"maps"
 	"net/http"
 	"strings"
@@ -137,15 +136,17 @@ func (c *Client) GetOSSystem(ctx context.Context) (OSSystemInfo, error) {
 	if err := c.callRaw(ctx, http.MethodGet, systemInfoPath, nil, &info); err != nil {
 		return OSSystemInfo{}, err
 	}
-	if strings.TrimSpace(info.Name) == "" &&
-		strings.TrimSpace(info.DeviceState) == "" &&
-		strings.TrimSpace(info.Hardware.Shortname) == "" &&
-		strings.TrimSpace(info.Hardware.Name) == "" {
+	hasIdentity := strings.TrimSpace(info.Name) != "" ||
+		strings.TrimSpace(info.Hardware.Shortname) != "" ||
+		strings.TrimSpace(info.Hardware.Name) != ""
+	hasOSMetadata := strings.TrimSpace(info.DeviceState) != "" ||
+		(strings.TrimSpace(info.Hardware.Shortname) != "" && strings.TrimSpace(info.Hardware.Name) != "")
+	if !hasIdentity || !hasOSMetadata {
 		return OSSystemInfo{}, &Error{
 			Kind:    KindContractDrift,
 			Status:  http.StatusOK,
 			Code:    "invalid_os_system",
-			Message: "OS system response missing expected device fields: read rejected",
+			Message: "OS system response missing verified UniFi OS metadata (deviceState or hardware identity): read rejected",
 			Path:    systemInfoPath,
 		}
 	}
@@ -157,57 +158,66 @@ func (c *Client) GetOSSystem(ctx context.Context) (OSSystemInfo, error) {
 // instance using single-flight deduplication so concurrent callers share one
 // GET /proxy/drive/api/v2/systems/device-info call without firing speculative
 // 403/500 probes against Drive v1 routes.
+//
+// The shared in-flight probe runs under its own bounded context (matching the
+// client's configured timeout) so canceling one caller's context never aborts
+// the flight for concurrent waiters, and transport/timeout failures are shared
+// across concurrent waiters instead of triggering sequential retry storms.
 func (c *Client) ProbeCapabilities(ctx context.Context) (Capabilities, error) {
-	for {
-		c.capMu.Lock()
-		if c.capCached {
-			out := cloneCapabilities(c.capValue)
-			c.capMu.Unlock()
-			return out, nil
-		}
-		if call := c.capInFlight; call != nil {
-			c.capMu.Unlock()
-			select {
-			case <-call.done:
-				if call.err == nil {
-					return cloneCapabilities(call.val), nil
-				}
-				if (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) && ctx.Err() == nil {
-					continue
-				}
-				return Capabilities{}, call.err
-			case <-ctx.Done():
-				return Capabilities{}, ctx.Err()
-			}
-		}
-
-		call := &capCall{done: make(chan struct{})}
-		c.capInFlight = call
+	c.capMu.Lock()
+	if c.capCached {
+		out := cloneCapabilities(c.capValue)
 		c.capMu.Unlock()
-
-		info, err := c.GetDeviceInfo(ctx)
-		if err == nil {
-			call.val = buildCapabilities(c.authMode, info)
-		} else {
-			call.err = err
-		}
-
-		c.capMu.Lock()
-		if err == nil {
-			c.capValue = cloneCapabilities(call.val)
-			c.capCached = true
-		}
-		if c.capInFlight == call {
-			c.capInFlight = nil
-		}
-		close(call.done)
-		c.capMu.Unlock()
-
-		if err != nil {
+		return out, nil
+	}
+	call := c.capInFlight
+	if call == nil {
+		if err := ctx.Err(); err != nil {
+			c.capMu.Unlock()
 			return Capabilities{}, err
 		}
-		return cloneCapabilities(call.val), nil
+		call = &capCall{done: make(chan struct{})}
+		c.capInFlight = call
+		go c.runCapabilitiesProbe(call)
 	}
+	c.capMu.Unlock()
+
+	select {
+	case <-call.done:
+		if call.err != nil {
+			return Capabilities{}, call.err
+		}
+		return cloneCapabilities(call.val), nil
+	case <-ctx.Done():
+		return Capabilities{}, ctx.Err()
+	}
+}
+
+func (c *Client) runCapabilitiesProbe(call *capCall) {
+	timeout := c.http.Timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	probeCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	info, err := c.GetDeviceInfo(probeCtx)
+	if err == nil {
+		call.val = buildCapabilities(c.authMode, info)
+	} else {
+		call.err = err
+	}
+
+	c.capMu.Lock()
+	if err == nil {
+		c.capValue = cloneCapabilities(call.val)
+		c.capCached = true
+	}
+	if c.capInFlight == call {
+		c.capInFlight = nil
+	}
+	close(call.done)
+	c.capMu.Unlock()
 }
 
 func buildCapabilities(mode AuthMode, info DeviceInfo) Capabilities {

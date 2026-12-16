@@ -175,6 +175,7 @@ type Server struct {
 	loginAttempts int
 	logins        int
 	nextDriveSeq  int
+	usedDriveIDs  map[string]bool
 
 	patches      []NFSSettings
 	rawPatches   []string
@@ -210,6 +211,7 @@ func New(t testing.TB, opts ...Option) *Server {
 		users:            DefaultUsers(),
 		groups:           DefaultGroups(),
 		blacklist:        DefaultBlacklist(),
+		usedDriveIDs:     make(map[string]bool),
 		pathFaults:       make(map[pathFaultKey]pathFault),
 	}
 	for _, opt := range opts {
@@ -217,6 +219,7 @@ func New(t testing.TB, opts ...Option) *Server {
 			opt(s)
 		}
 	}
+	s.recordUsedDriveIDsLocked(s.drives)
 
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(s.serve))
 	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
@@ -596,6 +599,7 @@ func (s *Server) handleUsersV2Locked(w http.ResponseWriter, r *http.Request, pat
 			"page":        1,
 			"total":       len(s.users),
 			"show_source": false,
+			"update_time": int64(1700000000),
 		})
 
 	case path == "/user_groups" && r.Method == http.MethodGet:
@@ -774,11 +778,26 @@ func (s *Server) handleCreateSharedDriveLocked(w http.ResponseWriter, r *http.Re
 }
 
 func (s *Server) allocateDriveIDLocked() string {
+	if s.usedDriveIDs == nil {
+		s.usedDriveIDs = make(map[string]bool)
+	}
 	for {
 		s.nextDriveSeq++
 		candidate := fmt.Sprintf("d-new-%d", s.nextDriveSeq)
-		if !s.hasDriveIDLocked(candidate) {
+		if !s.usedDriveIDs[candidate] && !s.hasDriveIDLocked(candidate) {
+			s.usedDriveIDs[candidate] = true
 			return candidate
+		}
+	}
+}
+
+func (s *Server) recordUsedDriveIDsLocked(drives []Drive) {
+	if s.usedDriveIDs == nil {
+		s.usedDriveIDs = make(map[string]bool)
+	}
+	for _, d := range drives {
+		if d.ID != "" {
+			s.usedDriveIDs[d.ID] = true
 		}
 	}
 }

@@ -160,14 +160,30 @@ func TestPlanCreateSharedDriveWithPools(t *testing.T) {
 		t.Fatalf("expected p-op-1 with empty template, got chosen=%q tmpl=%+v err=%v", chosen, tmpl, err)
 	}
 
-	// Explicit pool verified against pools even if degraded.
-	if chosen, _, err := PlanCreateSharedDriveWithPools(nil, pools, "models", "p-deg"); err != nil || chosen != "p-deg" {
-		t.Fatalf("expected explicit p-deg, got chosen=%q err=%v", chosen, err)
+	// Explicit non-operational (degraded) pool must be rejected.
+	if _, _, err := PlanCreateSharedDriveWithPools(nil, pools, "models", "p-deg"); !IsKind(err, KindPreconditionFailed) || !strings.Contains(err.Error(), "not operational") {
+		t.Fatalf("expected KindPreconditionFailed for degraded explicit pool, got %v", err)
 	}
 
 	// Unknown explicit pool rejected.
 	if _, _, err := PlanCreateSharedDriveWithPools(nil, pools, "models", "p-missing"); err == nil || !strings.Contains(err.Error(), "unknown pool") {
 		t.Fatalf("expected unknown pool rejection, got %v", err)
+	}
+
+	// Authoritative empty storage inventory ([]StoragePool{}, non-nil) must NOT
+	// fall back to existing shared drive templates for either automatic or explicit pool selection.
+	existingDrives := []Drive{{ID: "d-1", Name: "Media", Type: "shared", StoragePoolID: "pool-1"}}
+	if _, _, err := PlanCreateSharedDriveWithPools(existingDrives, []StoragePool{}, "models", ""); err == nil || !strings.Contains(err.Error(), "no storage pools") {
+		t.Fatalf("expected rejection for authoritative empty pools (auto), got %v", err)
+	}
+	if _, _, err := PlanCreateSharedDriveWithPools(existingDrives, []StoragePool{}, "models", "pool-1"); err == nil || !strings.Contains(err.Error(), "unknown pool") {
+		t.Fatalf("expected rejection for authoritative empty pools (explicit), got %v", err)
+	}
+
+	// Pool with dangling activeRaidGroupId is not operational and rejected.
+	dangling := []StoragePool{{ID: "p-dangling", Status: "fullyOperational", ActiveRAIDGroupID: "rg-missing", RAIDGroups: []RAIDGroup{{ID: "rg-1"}}}}
+	if _, _, err := PlanCreateSharedDriveWithPools(nil, dangling, "models", "p-dangling"); !IsKind(err, KindPreconditionFailed) {
+		t.Fatalf("expected KindPreconditionFailed for pool with dangling activeRaidGroupId, got %v", err)
 	}
 
 	// Multiple operational pools require explicit storage_pool_id.
@@ -184,6 +200,126 @@ func TestPlanCreateSharedDriveWithPools(t *testing.T) {
 	if _, _, err := PlanCreateSharedDriveWithPools(nil, onlyDeg, "models", ""); err == nil || !strings.Contains(err.Error(), "no operational storage pool") {
 		t.Fatalf("expected no operational storage pool error, got %v", err)
 	}
+
+	// Diagnostics must sanitize synthetic emails/secrets in external pool IDs.
+	const secretEmail = "pool.owner@private.example"
+	const secretToken = "Bearer_super_secret_token_abcdefghijklmnopqrstuvwxyz123456"
+	secretPools := []StoragePool{{ID: secretEmail, Status: "degraded"}, {ID: secretToken, Status: "degraded"}}
+	if _, _, err := PlanCreateSharedDriveWithPools(nil, secretPools, "models", ""); err == nil || strings.Contains(err.Error(), secretEmail) || strings.Contains(err.Error(), secretToken) {
+		t.Fatalf("pool diagnostic leaked sensitive identifier: %v", err)
+	}
+	if _, _, err := PlanCreateSharedDriveWithPools(nil, secretPools, "models", secretEmail); err == nil || strings.Contains(err.Error(), secretEmail) {
+		t.Fatalf("explicit pool diagnostic leaked sensitive identifier: %v", err)
+	}
+}
+
+func TestCreateSharedDriveRejectsDegradedPoolAuthoritativeEmptyAndNonFallbackErrors(t *testing.T) {
+	// 1. Degraded explicit pool -> rejected with zero POST /shared calls.
+	t.Run("degraded_explicit_pool_zero_writes", func(t *testing.T) {
+		srv := testnas.New(t, testnas.WithStorageOverview(testnas.StorageOverview{
+			Pools: []testnas.StoragePool{
+				{ID: "pool-1", Number: 1, Status: "degraded", DataStatus: "degraded"},
+			},
+		}))
+		c := newTestClient(t, srv, testnas.DefaultPassword)
+		if _, err := c.CreateSharedDrive(context.Background(), "models", "pool-1"); !IsKind(err, KindPreconditionFailed) {
+			t.Fatalf("expected KindPreconditionFailed on degraded pool, got %v", err)
+		}
+		if len(srv.Creates()) != 0 {
+			t.Fatalf("expected 0 POST /shared requests, got %d", len(srv.Creates()))
+		}
+	})
+
+	// 2. Authoritative empty {"pools":[]} -> rejected (no legacy fallback to existing drives) with zero writes.
+	t.Run("authoritative_empty_pools_no_legacy_fallback", func(t *testing.T) {
+		srv := testnas.New(t, testnas.WithStorageOverview(testnas.StorageOverview{
+			Pools: []testnas.StoragePool{},
+			Disks: []testnas.StorageDisk{},
+		}))
+		c := newTestClient(t, srv, testnas.DefaultPassword)
+		if _, err := c.CreateSharedDrive(context.Background(), "models", ""); err == nil || !strings.Contains(err.Error(), "no storage pools") {
+			t.Fatalf("expected rejection for authoritative empty pools (auto), got %v", err)
+		}
+		if _, err := c.CreateSharedDrive(context.Background(), "models", "pool-1"); err == nil || !strings.Contains(err.Error(), "unknown pool") {
+			t.Fatalf("expected rejection for authoritative empty pools (explicit), got %v", err)
+		}
+		if len(srv.Creates()) != 0 {
+			t.Fatalf("expected 0 POST /shared requests, got %d", len(srv.Creates()))
+		}
+	})
+
+	// 3. HTTP 501 on /v2/storage must NOT fall back to legacy template; zero writes.
+	t.Run("storage_501_no_fallback_zero_writes", func(t *testing.T) {
+		srv := testnas.New(t)
+		srv.InjectStatus("/proxy/drive/api/v2/storage", http.StatusNotImplemented)
+		c := newTestClient(t, srv, testnas.DefaultPassword)
+		if _, err := c.CreateSharedDrive(context.Background(), "models", ""); !IsKind(err, KindUnsupported) {
+			t.Fatalf("expected KindUnsupported propagated on HTTP 501, got %v", err)
+		}
+		if len(srv.Creates()) != 0 {
+			t.Fatalf("expected 0 POST /shared requests on HTTP 501, got %d", len(srv.Creates()))
+		}
+	})
+
+	// 4. HTTP 404 from /api/auth/login during storage refresh must NOT trigger legacy fallback; zero writes.
+	t.Run("login_404_no_fallback_zero_writes", func(t *testing.T) {
+		var loginCalls atomic.Int32
+		var storageCalls atomic.Int32
+		var creates atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/auth/login":
+				if loginCalls.Add(1) == 1 {
+					http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "s1", Path: "/"})
+					w.Header().Set("X-CSRF-Token", "c1")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `{}`)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"message":"login route missing"}`)
+			case "/proxy/drive/api/v1/drives":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"drives": []Drive{
+					{ID: "d-media", Name: "Media", Type: "shared", Status: "active", NFSIsolated: ptr(false), StoragePoolID: "pool-1"},
+				}})
+			case "/proxy/drive/api/v2/storage":
+				storageCalls.Add(1)
+				// Force re-login via 401 -> second login returns HTTP 404 on /api/auth/login.
+				w.WriteHeader(http.StatusUnauthorized)
+			case "/proxy/drive/api/v1/shared":
+				creates.Add(1)
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		c, err := New(Config{URL: srv.URL, Username: "u", Password: "p", InsecureSkipVerify: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.CreateSharedDrive(context.Background(), "models", "")
+		var ce *Error
+		if !errors.As(err, &ce) || ce.Path != loginPath || ce.Status != http.StatusNotFound {
+			t.Fatalf("expected /api/auth/login 404 to propagate without fallback, got %v", err)
+		}
+		if creates.Load() != 0 {
+			t.Fatalf("expected 0 POST /shared calls when login returned 404, got %d", creates.Load())
+		}
+	})
+
+	// 5. HTTP 405 on /v2/storage IS a confirmed missing route and allows legacy fallback.
+	t.Run("storage_405_allows_legacy_fallback", func(t *testing.T) {
+		srv := testnas.New(t)
+		srv.InjectStatus("/proxy/drive/api/v2/storage", http.StatusMethodNotAllowed)
+		c := newTestClient(t, srv, testnas.DefaultPassword)
+		d, err := c.CreateSharedDrive(context.Background(), "legacy405", "")
+		if err != nil || d.StoragePoolID != "pool-1" {
+			t.Fatalf("expected legacy fallback on storage 405, got d=%+v err=%v", d, err)
+		}
+	})
 }
 
 func TestGetBlacklistGoldenFixtureAndBothAuthModes(t *testing.T) {
@@ -216,10 +352,23 @@ func TestGetBlacklistGoldenFixtureAndBothAuthModes(t *testing.T) {
 		}
 	}
 
-	// Null data fails closed with KindContractDrift.
-	srv.InjectRawBody("/proxy/drive/api/v1/blacklist", http.StatusOK, `{"type":"single","err":null,"data":null}`)
-	if _, err := apiClient.GetBlacklist(context.Background()); !IsKind(err, KindContractDrift) {
-		t.Fatalf("expected KindContractDrift for null blacklist data, got %v", err)
+	// Null data, null elements, empty entries, and whitespace entries fail closed under both auth modes.
+	badBodies := []struct {
+		name string
+		body string
+	}{
+		{"null_data", `{"type":"single","err":null,"data":null}`},
+		{"null_entry", `{"type":"single","err":null,"data":["root",null]}`},
+		{"empty_entry", `{"type":"single","err":null,"data":["root",""]}`},
+		{"whitespace_entry", `{"type":"single","err":null,"data":["root","   "]}`},
+	}
+	for _, tc := range badBodies {
+		srv.InjectRawBody("/proxy/drive/api/v1/blacklist", http.StatusOK, tc.body)
+		for _, c := range []*Client{apiClient, sessionClient} {
+			if _, err := c.GetBlacklist(context.Background()); !IsKind(err, KindContractDrift) {
+				t.Fatalf("%s (%s): expected KindContractDrift, got %v", tc.name, c.AuthMode(), err)
+			}
+		}
 	}
 }
 
