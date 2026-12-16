@@ -24,8 +24,9 @@ const (
 	KindUnsupported         ErrorKind = "unsupported"
 )
 
-// ErrDriveNotFound indicates that no drive with the requested ID exists in a
-// valid inventory returned by the NAS.
+// ErrDriveNotFound indicates confirmed absence of a drive after a valid
+// inventory read from the NAS. Transport or route-level HTTP 404 errors do NOT
+// match ErrDriveNotFound.
 var ErrDriveNotFound = errors.New("unifidrive: drive not found")
 
 // Error is a structured error produced by the UniFi Drive client.
@@ -46,6 +47,9 @@ type APIError = Error
 
 // Error formats a concise, redacted diagnostic string.
 func (e *Error) Error() string {
+	if e == nil {
+		return "unifidrive: <nil>"
+	}
 	var b strings.Builder
 	b.WriteString("unifidrive")
 	if e.Path != "" {
@@ -82,26 +86,34 @@ func (e *Error) Error() string {
 
 // Unwrap exposes the underlying error for errors.Is / errors.As.
 func (e *Error) Unwrap() error {
+	if e == nil {
+		return nil
+	}
 	return e.Cause
 }
 
-// Is supports matching ErrDriveNotFound when Kind == KindNotFound, as well as
-// matching sentinel *Error values that specify only Kind.
+// Is supports matching sentinel *Error targets that specify only Kind.
+// ErrDriveNotFound is matched strictly through Cause/Unwrap on confirmed
+// inventory absence rather than on arbitrary KindNotFound errors.
 func (e *Error) Is(target error) bool {
-	if target == ErrDriveNotFound {
-		return e.Kind == KindNotFound
+	if e == nil || target == nil {
+		return false
 	}
-	var t *Error
-	if errors.As(target, &t) && t == target {
-		return t.Kind != "" && e.Kind == t.Kind &&
-			t.Status == 0 && t.Code == "" && t.Message == "" && t.Path == "" && t.Detail == ""
+	t, ok := target.(*Error)
+	if !ok || t == nil {
+		return false
 	}
-	return false
+	return t.Kind != "" && e.Kind == t.Kind &&
+		t.Status == 0 && t.Code == "" && t.Message == "" &&
+		t.Path == "" && t.Detail == "" &&
+		t.CreatedID == "" && t.ConflictingID == "" && t.Cause == nil
 }
 
-// IsKind reports whether err (or any error in its chain) is a *Error with the
-// given ErrorKind.
+// IsKind reports whether any *Error in err's wrapped chain has the given
+// ErrorKind.
 func IsKind(err error, kind ErrorKind) bool {
-	var e *Error
-	return errors.As(err, &e) && e.Kind == kind
+	if err == nil || kind == "" {
+		return false
+	}
+	return errors.Is(err, &Error{Kind: kind})
 }

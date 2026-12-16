@@ -15,7 +15,8 @@ const (
 	maxSanitizedErrorLen = 300
 )
 
-// RedactOptions controls optional redaction behavior in RedactJSONWithOptions.
+// RedactOptions controls optional redaction behavior in RedactJSONWithOptions,
+// SanitizeErrorBodyWithOptions, and RedactStringWithOptions.
 type RedactOptions struct {
 	// RedactIPs replaces IP addresses (both under IP-like keys and embedded in
 	// string values) with [REDACTED_IP].
@@ -23,21 +24,24 @@ type RedactOptions struct {
 }
 
 var (
-	reJWT           = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
-	reBearer        = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	reAuthHeader    = regexp.MustCompile(`(?i)\b(authorization|x-api-key|x-csrf-token|x-updated-csrf-token|set-cookie|cookie)\s*[:=]\s*[^\s,;]+`)
-	reKVSecret      = regexp.MustCompile(`(?i)\b(password|passwd|passphrase|token|secret|api[_-]?key|recovery[_-]?key|session(?:[_-]?id)?|csrf)\s*[:=]\s*["']?[^\s"',;}{]+["']?`)
 	rePEMBlock      = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	reJWT           = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	reCookieHeader  = regexp.MustCompile(`(?i)\b(set-cookie|cookie)\s*[:=]\s*[^\r\n]+`)
+	reAuthHeader    = regexp.MustCompile(`(?i)\b(authorization|x-api-key|x-csrf-token|x-updated-csrf-token)\s*[:=]\s*(?:(?:bearer|basic|token|digest)\s+)?[^\s,;]+`)
+	reBearer        = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	reKVSecret      = regexp.MustCompile(`(?i)\b(password|passwd|passphrase|token|secret|api[_-]?key|recovery[_-]?key|session(?:[_-]?id)?|csrf)\s*[:=]\s*["']?[^\s"',;}{]+["']?`)
 	reEmail         = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)
 	reMAC           = regexp.MustCompile(`\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b`)
 	reLongHex       = regexp.MustCompile(`\b[0-9a-fA-F]{40,}\b`)
-	reLongToken     = regexp.MustCompile(`\b[A-Za-z0-9+/=_-]{48,}\b`)
+	reOpaqueSegment = regexp.MustCompile(`[A-Za-z0-9+/_=-]{48,}`)
 	reUUID          = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	reIPv4          = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?\b`)
-	reIPv6Candidate = regexp.MustCompile(`\b[0-9A-Fa-f:]{4,39}(?:/\d{1,3})?\b`)
+	reIPv6          = regexp.MustCompile(`(?i)(?:[0-9a-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f]{0,4})(?:/\d{1,3})?`)
 )
 
-// sensitiveKeyWords are normalized key tokens whose values are always redacted.
+// sensitiveKeyWords are normalized single-word tokens whose values are always
+// redacted. Chosen carefully to avoid structural Drive keys (id, name, role,
+// permission, type, status, raid, quota, storagePoolId, encryptionStatus).
 var sensitiveKeyWords = map[string]bool{
 	"password":      true,
 	"passwd":        true,
@@ -70,6 +74,32 @@ var sensitiveKeyWords = map[string]bool{
 	"totp":          true,
 	"otp":           true,
 	"shadow":        true,
+	"username":      true,
+	"fullname":      true,
+	"firstname":     true,
+	"lastname":      true,
+	"phone":         true,
+	"mobile":        true,
+	"cert":          true,
+	"certificate":   true,
+	"private":       true,
+	"salt":          true,
+	"hash":          true,
+	"pin":           true,
+	"seed":          true,
+	"signature":     true,
+	"oauth":         true,
+	"refresh":       true,
+}
+
+// sensitiveCompoundKeys matches compound PII names even when split across
+// camelCase/snake_case boundaries (e.g. "fullName" -> ["full", "name"]).
+var sensitiveCompoundKeys = []string{
+	"username",
+	"fullname",
+	"firstname",
+	"lastname",
+	"apikey",
 }
 
 // ipKeyWords are normalized key tokens redacted when RedactOptions.RedactIPs is set.
@@ -88,6 +118,12 @@ var ipKeyWords = map[string]bool{
 // any sensitive values embedded in them. Unrecognized or non-JSON bodies
 // produce empty strings rather than leaking arbitrary payload excerpts.
 func SanitizeErrorBody(raw []byte) (code, msg string) {
+	return SanitizeErrorBodyWithOptions(raw, RedactOptions{})
+}
+
+// SanitizeErrorBodyWithOptions behaves like SanitizeErrorBody while honoring
+// opts (such as RedactIPs).
+func SanitizeErrorBodyWithOptions(raw []byte, opts RedactOptions) (code, msg string) {
 	if len(raw) == 0 {
 		return "", ""
 	}
@@ -97,7 +133,7 @@ func SanitizeErrorBody(raw []byte) (code, msg string) {
 	}
 
 	// Prefer the Drive envelope {"err":{"code":"...","msg":"..."}}.
-	if errRaw, ok := top["err"]; ok && len(errRaw) > 0 && string(errRaw) != "null" {
+	if errRaw, ok := top["err"]; ok && hasNonNullJSONValue(errRaw) {
 		var nested struct {
 			Code    string `json:"code"`
 			Msg     string `json:"msg"`
@@ -109,11 +145,8 @@ func SanitizeErrorBody(raw []byte) (code, msg string) {
 			if msg == "" {
 				msg = nested.Message
 			}
-		} else {
-			var s string
-			if json.Unmarshal(errRaw, &s) == nil {
-				msg = s
-			}
+		} else if s := unmarshalString(errRaw); s != "" {
+			msg = s
 		}
 	}
 
@@ -129,7 +162,7 @@ func SanitizeErrorBody(raw []byte) (code, msg string) {
 		}
 	}
 	if msg == "" {
-		if errField, ok := top["error"]; ok && len(errField) > 0 && string(errField) != "null" {
+		if errField, ok := top["error"]; ok && hasNonNullJSONValue(errField) {
 			if s := unmarshalString(errField); s != "" {
 				msg = s
 			} else {
@@ -151,7 +184,18 @@ func SanitizeErrorBody(raw []byte) (code, msg string) {
 		}
 	}
 
-	return sanitizeErrorField(code), sanitizeErrorField(msg)
+	return sanitizeErrorField(code, opts), sanitizeErrorField(msg, opts)
+}
+
+// RedactStringWithOptions redacts sensitive values (and IPs when opts.RedactIPs
+// is true) in an arbitrary string.
+func RedactStringWithOptions(s string, opts RedactOptions) string {
+	return redactStringValue(s, opts)
+}
+
+func hasNonNullJSONValue(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
 func unmarshalString(raw json.RawMessage) string {
@@ -165,11 +209,11 @@ func unmarshalString(raw json.RawMessage) string {
 	return s
 }
 
-func sanitizeErrorField(s string) string {
+func sanitizeErrorField(s string, opts RedactOptions) string {
 	if s == "" {
 		return ""
 	}
-	s = redactStringValue(s, RedactOptions{})
+	s = redactStringValue(s, opts)
 	s = strings.Join(strings.Fields(s), " ")
 	if len(s) > maxSanitizedErrorLen {
 		s = s[:maxSanitizedErrorLen]
@@ -226,8 +270,15 @@ func redactValue(key string, v any, opts RedactOptions) any {
 }
 
 func isSensitiveKey(key string) bool {
-	for _, w := range splitKeyWords(key) {
+	words := splitKeyWords(key)
+	for _, w := range words {
 		if sensitiveKeyWords[w] {
+			return true
+		}
+	}
+	joined := strings.Join(words, "")
+	for _, compound := range sensitiveCompoundKeys {
+		if strings.Contains(joined, compound) {
 			return true
 		}
 	}
@@ -275,35 +326,62 @@ func splitKeyWords(key string) []string {
 }
 
 func redactStringValue(s string, opts RedactOptions) string {
-	trimmed := strings.TrimSpace(s)
-	if trimmed == "" {
+	if strings.TrimSpace(s) == "" {
 		return s
 	}
 	if rePEMBlock.MatchString(s) {
 		s = rePEMBlock.ReplaceAllString(s, redactedValue)
 	}
 	s = reJWT.ReplaceAllString(s, redactedValue)
-	s = reBearer.ReplaceAllString(s, "$1 "+redactedValue)
+	s = reCookieHeader.ReplaceAllString(s, "$1="+redactedValue)
 	s = reAuthHeader.ReplaceAllString(s, "$1="+redactedValue)
+	s = reBearer.ReplaceAllString(s, "$1 "+redactedValue)
 	s = reKVSecret.ReplaceAllString(s, "$1="+redactedValue)
 	s = reEmail.ReplaceAllString(s, redactedValue)
 	s = reMAC.ReplaceAllString(s, redactedValue)
 	s = reLongHex.ReplaceAllString(s, redactedValue)
-
-	// Redact long opaque base64/URL-safe tokens without clobbering UUIDs or paths.
-	if !reUUID.MatchString(trimmed) && !strings.Contains(trimmed, "/") {
-		s = reLongToken.ReplaceAllStringFunc(s, func(m string) string {
-			if reUUID.MatchString(m) {
-				return m
-			}
-			return redactedValue
-		})
-	}
+	s = redactOpaqueTokens(s)
 
 	if opts.RedactIPs {
 		s = redactIPsInString(s)
 	}
 	return s
+}
+
+// redactOpaqueTokens redacts long opaque/base64 secrets per token so a slash
+// elsewhere in the string never disables redaction, while filesystem/API paths
+// with short human-readable segments are preserved.
+func redactOpaqueTokens(s string) string {
+	return reOpaqueSegment.ReplaceAllStringFunc(s, func(tok string) string {
+		if reUUID.MatchString(tok) {
+			return tok
+		}
+		if !strings.Contains(tok, "/") {
+			return redactedValue
+		}
+		// Base64-like tokens with '+' or '=' (not starting with '/') are secrets.
+		if !strings.HasPrefix(tok, "/") && (strings.Contains(tok, "+") || strings.Contains(tok, "=")) {
+			return redactedValue
+		}
+		// Preserve path structure, redacting any individual segment >= 40 chars
+		// that is not a UUID.
+		parts := strings.Split(tok, "/")
+		changed := false
+		for i, p := range parts {
+			if len(p) >= 40 && !reUUID.MatchString(p) {
+				parts[i] = redactedValue
+				changed = true
+			}
+		}
+		if changed {
+			return strings.Join(parts, "/")
+		}
+		// Non-rooted slash-bearing opaque blob without short path-like segments.
+		if !strings.HasPrefix(tok, "/") && len(parts) <= 2 {
+			return redactedValue
+		}
+		return tok
+	})
 }
 
 func redactIPsInString(s string) string {
@@ -313,13 +391,37 @@ func redactIPsInString(s string) string {
 		}
 		return m
 	})
-	s = reIPv6Candidate.ReplaceAllStringFunc(s, func(m string) string {
-		if strings.Count(m, ":") >= 2 && isValidIPOrPrefix(m) {
-			return redactedIPValue
+	idxs := reIPv6.FindAllStringIndex(s, -1)
+	if len(idxs) == 0 {
+		return s
+	}
+	var b strings.Builder
+	last := 0
+	for _, pair := range idxs {
+		start, end := pair[0], pair[1]
+		cand := s[start:end]
+		if !hasWordAdjacent(s, start, end) && isValidIPOrPrefix(cand) {
+			b.WriteString(s[last:start])
+			b.WriteString(redactedIPValue)
+			last = end
 		}
-		return m
-	})
-	return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+func hasWordAdjacent(s string, start, end int) bool {
+	if start > 0 && isIdentByte(s[start-1]) {
+		return true
+	}
+	if end < len(s) && isIdentByte(s[end]) {
+		return true
+	}
+	return false
+}
+
+func isIdentByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
 }
 
 func isValidIPOrPrefix(s string) bool {

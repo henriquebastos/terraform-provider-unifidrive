@@ -52,7 +52,7 @@ func TestDriveDigestDeterminismAndSensitivity(t *testing.T) {
 	}
 }
 
-func TestNFSDigestOrderIndependenceAndSensitivity(t *testing.T) {
+func TestNFSDigestOrderIndependenceAndTotalOrdering(t *testing.T) {
 	a := NFSSettings{Connections: []NFSConnection{
 		{
 			Client: "192.0.2.20",
@@ -88,6 +88,19 @@ func TestNFSDigestOrderIndependenceAndSensitivity(t *testing.T) {
 	da, db := NFSDigest(a), NFSDigest(b)
 	if da != db {
 		t.Fatalf("expected identical NFSDigest regardless of order/read-only fields: %q vs %q", da, db)
+	}
+
+	// Total ordering tie-breaker when (Client, Async) are equal.
+	dup1 := NFSSettings{Connections: []NFSConnection{
+		{Client: "192.0.2.10", Async: false, SharedDrives: []NFSSharedDrive{{ID: "d-a", Permission: "rw"}}},
+		{Client: "192.0.2.10", Async: false, SharedDrives: []NFSSharedDrive{{ID: "d-b", Permission: "ro"}}},
+	}}
+	dup2 := NFSSettings{Connections: []NFSConnection{
+		{Client: "192.0.2.10", Async: false, SharedDrives: []NFSSharedDrive{{ID: "d-b", Permission: "ro"}}},
+		{Client: "192.0.2.10", Async: false, SharedDrives: []NFSSharedDrive{{ID: "d-a", Permission: "rw"}}},
+	}}
+	if NFSDigest(dup1) != NFSDigest(dup2) {
+		t.Fatal("expected NFSDigest to break (Client, Async) ties deterministically using SharedDrives")
 	}
 
 	// Nil vs empty Connections canonicalize identically.

@@ -6,6 +6,11 @@ import (
 	"strings"
 )
 
+type pathFaultKey struct {
+	method string // "" matches any method; otherwise uppercase HTTP method (e.g. "GET")
+	path   string
+}
+
 type pathFault struct {
 	status  int
 	hasBody bool
@@ -90,45 +95,72 @@ func (s *Server) FailNextCreateAfterWrite(status int) {
 	s.failNextCreateStatus = status
 }
 
-// InjectRawBody overrides responses for path with the given HTTP status and raw
-// body string (useful for simulating ContractDrift, malformed JSON, or
-// arbitrary candidate endpoint fixtures).
+// InjectRawBody overrides responses for any HTTP method on path with the given
+// HTTP status and raw body string (useful for simulating ContractDrift,
+// malformed JSON, or arbitrary candidate endpoint fixtures).
 //
 // If path does not start with "/proxy/" or "/api/", it is matched against both
 // the exact path and "/proxy/drive/api/v1" + path. If status <= 0, HTTP 200 is
 // used.
 func (s *Server) InjectRawBody(path string, status int, body string) {
+	s.InjectMethodRawBody("", path, status, body)
+}
+
+// InjectMethodRawBody overrides responses only for requests matching method
+// (case-insensitive; empty matches any method) and path.
+func (s *Server) InjectMethodRawBody(method, path string, status int, body string) {
 	if status <= 0 {
 		status = http.StatusOK
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pathFaults[normalizeFaultPath(path)] = pathFault{
+	s.pathFaults[pathFaultKey{
+		method: strings.ToUpper(strings.TrimSpace(method)),
+		path:   normalizeFaultPath(path),
+	}] = pathFault{
 		status:  status,
 		hasBody: true,
 		body:    body,
 	}
 }
 
-// InjectStatus overrides responses for path with the given HTTP status code.
-// For status >= 400, a minimal JSON error envelope is returned.
+// InjectStatus overrides responses for any HTTP method on path with the given
+// HTTP status code. For status >= 400, a minimal JSON error envelope is
+// returned.
 func (s *Server) InjectStatus(path string, status int) {
+	s.InjectMethodStatus("", path, status)
+}
+
+// InjectMethodStatus overrides responses only for requests matching method
+// (case-insensitive; empty matches any method) and path with status.
+func (s *Server) InjectMethodStatus(method, path string, status int) {
 	if status <= 0 {
 		status = http.StatusInternalServerError
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pathFaults[normalizeFaultPath(path)] = pathFault{
+	s.pathFaults[pathFaultKey{
+		method: strings.ToUpper(strings.TrimSpace(method)),
+		path:   normalizeFaultPath(path),
+	}] = pathFault{
 		status:  status,
 		hasBody: false,
 	}
 }
 
-// ClearPathFault removes any injected status or raw body fault for path.
+// ClearPathFault removes any method-wildcard injected fault for path.
 func (s *Server) ClearPathFault(path string) {
+	s.ClearMethodPathFault("", path)
+}
+
+// ClearMethodPathFault removes an injected fault for the given method and path.
+func (s *Server) ClearMethodPathFault(method, path string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.pathFaults, normalizeFaultPath(path))
+	delete(s.pathFaults, pathFaultKey{
+		method: strings.ToUpper(strings.TrimSpace(method)),
+		path:   normalizeFaultPath(path),
+	})
 }
 
 // ClearFaults clears all injected path faults, session expiry, and pending
@@ -198,12 +230,21 @@ func normalizeFaultPath(path string) string {
 	return path
 }
 
-func (s *Server) lookupPathFaultLocked(reqPath string) (pathFault, bool) {
-	if fault, ok := s.pathFaults[reqPath]; ok {
+func (s *Server) lookupPathFaultLocked(method, reqPath string) (pathFault, bool) {
+	m := strings.ToUpper(method)
+	if fault, ok := s.pathFaults[pathFaultKey{method: m, path: reqPath}]; ok {
 		return fault, true
 	}
 	if trimmed, ok := strings.CutPrefix(reqPath, v1Prefix); ok {
-		if fault, ok := s.pathFaults[trimmed]; ok {
+		if fault, ok := s.pathFaults[pathFaultKey{method: m, path: trimmed}]; ok {
+			return fault, true
+		}
+	}
+	if fault, ok := s.pathFaults[pathFaultKey{method: "", path: reqPath}]; ok {
+		return fault, true
+	}
+	if trimmed, ok := strings.CutPrefix(reqPath, v1Prefix); ok {
+		if fault, ok := s.pathFaults[pathFaultKey{method: "", path: trimmed}]; ok {
 			return fault, true
 		}
 	}

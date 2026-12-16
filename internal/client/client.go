@@ -60,7 +60,8 @@ const (
 
 // Config describes how to connect to the NAS.
 type Config struct {
-	// Base URL, for example https://192.0.2.10 (no trailing slash).
+	// Base URL, for example https://192.0.2.10 (origin only; no userinfo, path,
+	// query, or fragment).
 	URL string
 	// Local UniFi OS account, administrator of the Drive application only,
 	// without MFA. Mutually exclusive with APIKey.
@@ -86,10 +87,11 @@ type Config struct {
 //
 //	domainMu (createDriveMu | driveMu(id) | nfsMu) -> loginMu | csrfMu -> c.mu
 type Client struct {
-	url      string
-	cfg      Config
-	authMode AuthMode
-	http     *http.Client
+	url       string
+	originURL *url.URL
+	cfg       Config
+	authMode  AuthMode
+	http      *http.Client
 
 	// Domain-scoped write serialization mutexes (Level 1).
 	createDriveMu sync.Mutex
@@ -110,38 +112,33 @@ type Client struct {
 	// rotating X-Updated-Csrf-Token headers do not collide mid-flight.
 	csrfMu sync.RWMutex
 
-	// mu (Level 3): protects csrf, loggedIn, gen. Never held across network I/O.
-	mu       sync.Mutex
-	csrf     string
-	loggedIn bool
-	gen      uint64 // number of the current session
+	// mu (Level 3): protects csrf, loggedIn, sessionGen. Never held across network I/O.
+	mu         sync.Mutex
+	csrf       string
+	loggedIn   bool
+	sessionGen uint64 // monotonically incremented on each successful login
 }
 
 // ProbeResult captures a read-only HTTP GET observation for contract discovery.
 type ProbeResult struct {
-	Path            string          `json:"path"`
-	Status          int             `json:"status"`
-	ContentType     string          `json:"content_type"`
-	HasEnvelope     bool            `json:"has_envelope"`
-	EnvelopeType    string          `json:"envelope_type,omitempty"`
-	EnvelopeErrCode string          `json:"envelope_err_code,omitempty"`
-	EnvelopeErrMsg  string          `json:"envelope_err_msg,omitempty"`
-	IsJSON          bool            `json:"is_json"`
-	RawSize         int             `json:"raw_size"`
-	Body            json.RawMessage `json:"body,omitempty"`
+	Path             string          `json:"path"`
+	Status           int             `json:"status"`
+	ContentType      string          `json:"content_type"`
+	HasEnvelope      bool            `json:"has_envelope"`
+	EnvelopeHasError bool            `json:"envelope_has_error,omitempty"`
+	EnvelopeType     string          `json:"envelope_type,omitempty"`
+	EnvelopeErrCode  string          `json:"envelope_err_code,omitempty"`
+	EnvelopeErrMsg   string          `json:"envelope_err_msg,omitempty"`
+	IsJSON           bool            `json:"is_json"`
+	RawSize          int             `json:"raw_size"`
+	Body             json.RawMessage `json:"body,omitempty"`
 }
 
 // New builds a client. It does not log in yet.
 func New(cfg Config) (*Client, error) {
-	if cfg.URL == "" {
-		return nil, errors.New("unifidrive: missing URL (url attribute or UNIFIDRIVE_URL)")
-	}
-	if !strings.HasPrefix(strings.ToLower(cfg.URL), "https://") {
-		return nil, errors.New("unifidrive: the URL must start with https:// (credentials would otherwise travel in clear text)")
-	}
-	parsedURL, err := url.Parse(cfg.URL)
-	if err != nil || parsedURL.Host == "" {
-		return nil, errors.New("unifidrive: invalid HTTPS URL")
+	originURL, err := validateBaseURL(cfg.URL)
+	if err != nil {
+		return nil, err
 	}
 
 	hasUserPass := cfg.Username != "" || cfg.Password != ""
@@ -194,10 +191,11 @@ func New(cfg Config) (*Client, error) {
 	}
 
 	return &Client{
-		url:      strings.TrimRight(cfg.URL, "/"),
-		cfg:      cfg,
-		authMode: authMode,
-		driveMus: make(map[string]*sync.Mutex),
+		url:       originURL.String(),
+		originURL: originURL,
+		cfg:       cfg,
+		authMode:  authMode,
+		driveMus:  make(map[string]*sync.Mutex),
 		http: &http.Client{
 			Timeout:   timeout,
 			Jar:       jar,
@@ -206,6 +204,32 @@ func New(cfg Config) (*Client, error) {
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}, nil
+}
+
+func validateBaseURL(raw string) (*url.URL, error) {
+	if raw == "" {
+		return nil, errors.New("unifidrive: missing URL (url attribute or UNIFIDRIVE_URL)")
+	}
+	if !strings.HasPrefix(strings.ToLower(raw), "https://") {
+		return nil, errors.New("unifidrive: the URL must start with https:// (credentials would otherwise travel in clear text)")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Opaque != "" || u.Host == "" {
+		return nil, errors.New("unifidrive: invalid HTTPS URL")
+	}
+	if u.User != nil {
+		return nil, errors.New("unifidrive: URL must not include userinfo")
+	}
+	if u.Path != "" && u.Path != "/" {
+		return nil, errors.New("unifidrive: URL must not include a non-root path")
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return nil, errors.New("unifidrive: URL must not include a query string")
+	}
+	if u.Fragment != "" || u.RawFragment != "" {
+		return nil, errors.New("unifidrive: URL must not include a fragment")
+	}
+	return &url.URL{Scheme: "https", Host: u.Host}, nil
 }
 
 // AuthMode returns the active authentication mode (AuthModeSession or AuthModeAPIKey).
@@ -229,6 +253,27 @@ func (c *Client) driveMu(id string) *sync.Mutex {
 	return mu
 }
 
+func (c *Client) currentSessionGen() uint64 {
+	c.mu.Lock()
+	gen := c.sessionGen
+	c.mu.Unlock()
+	return gen
+}
+
+func (c *Client) isPreExecAuthRejection(err error) bool {
+	if c.authMode != AuthModeSession || err == nil {
+		return false
+	}
+	var e *Error
+	if !errors.As(err, &e) {
+		return false
+	}
+	if e.Status == http.StatusUnauthorized {
+		return true
+	}
+	return e.Status == http.StatusForbidden && strings.EqualFold(e.Code, "ErrCSRF")
+}
+
 // Login opens a new session unconditionally. It returns KindAuthModeUnsupported
 // when the client is configured with an API key.
 func (c *Client) Login(ctx context.Context) error {
@@ -246,12 +291,12 @@ func (c *Client) Login(ctx context.Context) error {
 }
 
 // loginIfStale opens a session only if nobody has done so since session
-// number seenGen. Avoids bursts of logins.
+// generation seenGen. Avoids bursts of logins.
 func (c *Client) loginIfStale(ctx context.Context, seenGen uint64) error {
 	c.loginMu.Lock()
 	defer c.loginMu.Unlock()
 	c.mu.Lock()
-	already := c.loggedIn && c.gen != seenGen
+	already := c.loggedIn && c.sessionGen != seenGen
 	c.mu.Unlock()
 	if already {
 		return nil
@@ -289,24 +334,50 @@ func (c *Client) login(ctx context.Context) error {
 		}
 	}
 	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxLoginResponseBytes))
-	if resp.StatusCode != http.StatusOK {
+
+	_, readErr := readBoundedBody(resp.Body, maxLoginResponseBytes)
+
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		// Never include the body: it could hint at the account.
-		kind := KindAuthFailed
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-			kind = KindUnavailable
-		}
+		// Latch permanently to prevent parallel attempts from locking the account.
 		e := &Error{
+			Kind:    KindAuthFailed,
+			Status:  resp.StatusCode,
+			Code:    "login",
+			Message: "login rejected (account, password, MFA?)",
+			Path:    loginPath,
+		}
+		c.loginErr = e
+		return e
+	}
+	if readErr != nil {
+		if errors.Is(readErr, errResponseTooLarge) {
+			return &Error{
+				Kind:    KindContractDrift,
+				Status:  resp.StatusCode,
+				Code:    "response_too_large",
+				Message: "login response exceeded 1 MiB limit",
+				Path:    loginPath,
+			}
+		}
+		return &Error{
+			Kind:    KindUnavailable,
+			Status:  resp.StatusCode,
+			Code:    "read_body",
+			Message: "failed to read login response body",
+			Path:    loginPath,
+			Cause:   readErr,
+		}
+	}
+	if resp.StatusCode != http.StatusOK {
+		kind := classifyHTTPStatus(c.authMode, resp.StatusCode, "login", "")
+		return &Error{
 			Kind:    kind,
 			Status:  resp.StatusCode,
 			Code:    "login",
 			Message: "login rejected (account, password, MFA?)",
 			Path:    loginPath,
 		}
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			c.loginErr = e
-		}
-		return e
 	}
 	token := csrfToken(resp.Header)
 	if token == "" {
@@ -318,10 +389,19 @@ func (c *Client) login(ctx context.Context) error {
 			Path:    loginPath,
 		}
 	}
+	if c.http.Jar == nil || len(c.http.Jar.Cookies(c.originURL)) == 0 {
+		return &Error{
+			Kind:    KindContractDrift,
+			Status:  resp.StatusCode,
+			Code:    "session_cookie",
+			Message: "no session cookie stored from login response",
+			Path:    loginPath,
+		}
+	}
 	c.mu.Lock()
 	c.csrf = token
 	c.loggedIn = true
-	c.gen++
+	c.sessionGen++
 	c.mu.Unlock()
 	return nil
 }
@@ -333,19 +413,8 @@ func csrfToken(h http.Header) string {
 	return h.Get(csrfHeader)
 }
 
-func isCSRFError(e *Error) bool {
-	if e == nil || e.Status != http.StatusForbidden {
-		return false
-	}
-	return strings.EqualFold(e.Code, "ErrCSRF") || strings.Contains(strings.ToLower(e.Message), "csrf")
-}
-
 // envelope is the common shape of Drive responses.
 type envelope struct {
-	Err *struct {
-		Msg  string `json:"msg"`
-		Code string `json:"code"`
-	} `json:"err"`
 	Type string          `json:"type"`
 	Data json.RawMessage `json:"data"`
 }
@@ -378,51 +447,36 @@ func (c *Client) callWithPrefix(ctx context.Context, prefix, method, path string
 		return c.doPrefix(ctx, prefix, method, path, in, out)
 	}
 
-	const maxCSRFRetries = 4
-	csrfRetries := 0
-	retried401 := false
-	for {
+	c.mu.Lock()
+	loggedIn, gen := c.loggedIn, c.sessionGen
+	c.mu.Unlock()
+	if !loggedIn {
+		if err := c.loginIfStale(ctx, gen); err != nil {
+			return err
+		}
 		c.mu.Lock()
-		loggedIn, gen, sentCSRF := c.loggedIn, c.gen, c.csrf
+		gen = c.sessionGen
 		c.mu.Unlock()
-		if !loggedIn {
-			if err := c.loginIfStale(ctx, gen); err != nil {
-				return err
-			}
-			c.mu.Lock()
-			gen, sentCSRF = c.gen, c.csrf
-			c.mu.Unlock()
-		}
-		err := c.doPrefix(ctx, prefix, method, path, in, out)
-		var e *Error
-		if errors.As(err, &e) && e.Status == http.StatusUnauthorized && !retried401 {
-			// Session expired: a single retry, and a single new login even if
-			// several calls see the 401 at the same time.
-			retried401 = true
-			if err := c.loginIfStale(ctx, gen); err != nil {
-				return err
-			}
-			continue
-		}
-		if errors.As(err, &e) && isCSRFError(e) && csrfRetries < maxCSRFRetries {
-			// A concurrent request on the same session may have rotated the
-			// NAS CSRF token (or an out-of-order response may have overwritten
-			// c.csrf with an older token). Because CSRF rejection occurs in
-			// middleware before any mutation runs, recover the token and retry.
-			csrfRetries++
-			c.mu.Lock()
-			curCSRF := c.csrf
-			c.mu.Unlock()
-			if curCSRF != sentCSRF {
-				continue
-			}
-			if err := c.loginIfStale(ctx, gen); err != nil {
-				return err
-			}
-			continue
-		}
-		return err
 	}
+
+	err := c.doPrefix(ctx, prefix, method, path, in, out)
+	if err == nil {
+		return nil
+	}
+
+	// Only auto-retry read-only GET/HEAD requests at the transport layer.
+	// Mutating requests must NEVER be blindly replayed without re-running their
+	// guarded live-read + precondition/invariant checks under the domain lock.
+	if method == http.MethodGet || method == http.MethodHead {
+		var e *Error
+		if errors.As(err, &e) && e.Status == http.StatusUnauthorized {
+			if err := c.loginIfStale(ctx, gen); err != nil {
+				return err
+			}
+			return c.doPrefix(ctx, prefix, method, path, in, out)
+		}
+	}
+	return err
 }
 
 func (c *Client) doPrefix(ctx context.Context, prefix, method, path string, in, out any) error {
@@ -451,7 +505,7 @@ func (c *Client) doPrefix(ctx context.Context, prefix, method, path string, in, 
 			defer c.csrfMu.Unlock()
 		}
 	}
-	c.attachAuthHeaders(req)
+	sentGen := c.attachAuthHeaders(req)
 
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -464,7 +518,7 @@ func (c *Client) doPrefix(ctx context.Context, prefix, method, path string, in, 
 		}
 	}
 	defer func() { _ = resp.Body.Close() }()
-	c.captureCSRF(resp.Header)
+	c.captureCSRF(resp.Header, sentGen)
 
 	raw, err := readBoundedBody(resp.Body, maxResponseBytes)
 	if err != nil {
@@ -487,25 +541,39 @@ func (c *Client) doPrefix(ctx context.Context, prefix, method, path string, in, 
 		}
 	}
 
-	var env envelope
-	noEnvelope := false
+	var (
+		env         envelope
+		noEnvelope  bool
+		bodyHasErr  bool
+		invalidJSON bool
+	)
 	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &env); err != nil {
-			return classifyNonJSONError(resp.StatusCode, path)
-		}
-		// Some routes (GET /drives) answer without the envelope: no "data",
-		// "err" or "type" key at the top level.
-		var keys map[string]json.RawMessage
-		if json.Unmarshal(raw, &keys) == nil {
-			_, d := keys["data"]
-			_, e := keys["err"]
-			_, ty := keys["type"]
-			noEnvelope = !d && !e && !ty
+		if !json.Valid(raw) {
+			invalidJSON = true
+		} else {
+			var keys map[string]json.RawMessage
+			if json.Unmarshal(raw, &keys) == nil {
+				bodyHasErr = hasNonNullJSONValue(keys["err"]) || hasNonNullJSONValue(keys["error"])
+				_, hasData := keys["data"]
+				_, hasErrKey := keys["err"]
+				_, hasType := keys["type"]
+				noEnvelope = !hasData && !hasErrKey && !hasType
+				if !noEnvelope {
+					_ = json.Unmarshal(raw, &env)
+				}
+			} else {
+				// Valid non-object JSON (e.g. array/primitive).
+				noEnvelope = true
+			}
 		}
 	}
-	if resp.StatusCode >= 300 || env.Err != nil {
-		code, msg := SanitizeErrorBody(raw)
-		kind := classifyHTTPError(c.authMode, resp.StatusCode, code, msg)
+
+	if invalidJSON {
+		kind := classifyHTTPStatus(c.authMode, resp.StatusCode, "json", "unreadable response")
+		code, msg := "json", "unreadable response"
+		if resp.StatusCode >= 300 {
+			code, msg = defaultStatusCodeMsg(resp.StatusCode)
+		}
 		return &Error{
 			Kind:    kind,
 			Status:  resp.StatusCode,
@@ -514,6 +582,23 @@ func (c *Client) doPrefix(ctx context.Context, prefix, method, path string, in, 
 			Path:    path,
 		}
 	}
+
+	if resp.StatusCode >= 300 || bodyHasErr {
+		code, msg := SanitizeErrorBody(raw)
+		kind := classifyHTTPStatus(c.authMode, resp.StatusCode, code, msg)
+		if bodyHasErr && msg == "" && code == "" {
+			code = "api_error"
+			msg = "NAS returned a non-null error field"
+		}
+		return &Error{
+			Kind:    kind,
+			Status:  resp.StatusCode,
+			Code:    code,
+			Message: msg,
+			Path:    path,
+		}
+	}
+
 	if out != nil {
 		if len(raw) == 0 {
 			return &Error{
@@ -537,7 +622,7 @@ func (c *Client) doPrefix(ctx context.Context, prefix, method, path string, in, 
 			}
 			return nil
 		}
-		if len(env.Data) == 0 || string(env.Data) == "null" {
+		if !hasNonNullJSONValue(env.Data) {
 			return &Error{
 				Kind:    KindContractDrift,
 				Status:  resp.StatusCode,
@@ -578,14 +663,14 @@ func (c *Client) ProbeGET(ctx context.Context, fullPath string) (ProbeResult, er
 
 	if c.authMode == AuthModeSession {
 		c.mu.Lock()
-		loggedIn, gen := c.loggedIn, c.gen
+		loggedIn, gen := c.loggedIn, c.sessionGen
 		c.mu.Unlock()
 		if !loggedIn {
 			if err := c.loginIfStale(ctx, gen); err != nil {
 				return ProbeResult{Path: fullPath}, err
 			}
 			c.mu.Lock()
-			gen = c.gen
+			gen = c.sessionGen
 			c.mu.Unlock()
 		}
 		res, err := c.doProbeGET(ctx, fullPath)
@@ -614,7 +699,7 @@ func (c *Client) doProbeGET(ctx context.Context, fullPath string) (ProbeResult, 
 		c.csrfMu.RLock()
 		defer c.csrfMu.RUnlock()
 	}
-	c.attachAuthHeaders(req)
+	sentGen := c.attachAuthHeaders(req)
 
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -627,7 +712,7 @@ func (c *Client) doProbeGET(ctx context.Context, fullPath string) (ProbeResult, 
 		}
 	}
 	defer func() { _ = resp.Body.Close() }()
-	c.captureCSRF(resp.Header)
+	c.captureCSRF(resp.Header, sentGen)
 
 	raw, err := readBoundedBody(resp.Body, maxResponseBytes)
 	if err != nil {
@@ -667,14 +752,15 @@ func (c *Client) doProbeGET(ctx context.Context, fullPath string) (ProbeResult, 
 			_, e := keys["err"]
 			_, ty := keys["type"]
 			res.HasEnvelope = d || e || ty
+			res.EnvelopeHasError = hasNonNullJSONValue(keys["err"]) || hasNonNullJSONValue(keys["error"])
 			if res.HasEnvelope {
 				var env envelope
 				if json.Unmarshal(raw, &env) == nil {
 					res.EnvelopeType = env.Type
-					if env.Err != nil {
-						res.EnvelopeErrCode, res.EnvelopeErrMsg = SanitizeErrorBody(raw)
-					}
 				}
+			}
+			if res.EnvelopeHasError {
+				res.EnvelopeErrCode, res.EnvelopeErrMsg = SanitizeErrorBody(raw)
 			}
 		}
 	}
@@ -682,26 +768,34 @@ func (c *Client) doProbeGET(ctx context.Context, fullPath string) (ProbeResult, 
 	return res, nil
 }
 
-func (c *Client) attachAuthHeaders(req *http.Request) {
+// attachAuthHeaders sets auth headers on req and returns the sessionGen
+// snapshotted atomically alongside the CSRF token.
+func (c *Client) attachAuthHeaders(req *http.Request) uint64 {
 	if c.authMode == AuthModeAPIKey {
 		req.Header.Set(apiKeyHeader, c.cfg.APIKey)
-		return
+		return 0
 	}
 	c.mu.Lock()
 	csrf := c.csrf
+	gen := c.sessionGen
 	c.mu.Unlock()
 	if csrf != "" {
 		req.Header.Set(csrfHeader, csrf)
 	}
+	return gen
 }
 
-func (c *Client) captureCSRF(h http.Header) {
+// captureCSRF applies a renewed CSRF token only if the response belongs to the
+// currently active session generation.
+func (c *Client) captureCSRF(h http.Header, sentGen uint64) {
 	if c.authMode != AuthModeSession {
 		return
 	}
 	if v := csrfToken(h); v != "" {
 		c.mu.Lock()
-		c.csrf = v
+		if c.loggedIn && c.sessionGen == sentGen {
+			c.csrf = v
+		}
 		c.mu.Unlock()
 	}
 }
@@ -719,26 +813,32 @@ func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
 	return raw, nil
 }
 
-func classifyNonJSONError(status int, path string) *Error {
+func defaultStatusCodeMsg(status int) (string, string) {
 	switch {
 	case status == http.StatusUnauthorized:
-		return &Error{Kind: KindAuthFailed, Status: status, Code: "unauthorized", Message: "authentication required", Path: path}
+		return "unauthorized", "authentication required"
 	case status == http.StatusForbidden:
-		return &Error{Kind: KindAuthFailed, Status: status, Code: "forbidden", Message: "access denied", Path: path}
+		return "forbidden", "access denied"
 	case status == http.StatusNotFound:
-		return &Error{Kind: KindNotFound, Status: status, Code: "not_found", Message: "route or resource not found", Path: path}
-	case status >= 300 && status < 400:
-		return &Error{Kind: KindAuthFailed, Status: status, Code: "redirect", Message: "unexpected redirect", Path: path}
-	case status == http.StatusTooManyRequests || (status >= 500 && status != http.StatusNotImplemented):
-		return &Error{Kind: KindUnavailable, Status: status, Code: "server_error", Message: "upstream NAS error", Path: path}
+		return "not_found", "route or resource not found"
+	case status == http.StatusConflict:
+		return "conflict", "resource conflict"
+	case status == http.StatusPreconditionFailed:
+		return "precondition_failed", "precondition failed"
 	case status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented:
-		return &Error{Kind: KindUnsupported, Status: status, Code: "unsupported", Message: "operation not supported by NAS", Path: path}
+		return "unsupported", "operation not supported by NAS"
+	case status >= 300 && status < 400:
+		return "redirect", "unexpected redirect"
+	case status == http.StatusTooManyRequests || status >= 500:
+		return "server_error", "upstream NAS error"
 	default:
-		return &Error{Kind: KindContractDrift, Status: status, Code: "json", Message: "unreadable response", Path: path}
+		return "json", "unreadable response"
 	}
 }
 
-func classifyHTTPError(mode AuthMode, status int, code, msg string) ErrorKind {
+// classifyHTTPStatus maps HTTP status codes and sanitized error codes/messages
+// to an ErrorKind consistently across both JSON and non-JSON responses.
+func classifyHTTPStatus(mode AuthMode, status int, code, msg string) ErrorKind {
 	lowerMsg := strings.ToLower(msg)
 	lowerCode := strings.ToLower(code)
 	if mode == AuthModeAPIKey && status == http.StatusForbidden && strings.Contains(lowerMsg, "invalid auth user id") {
@@ -764,7 +864,7 @@ func classifyHTTPError(mode AuthMode, status int, code, msg string) ErrorKind {
 	if status >= 300 && status < 400 {
 		return KindAuthFailed
 	}
-	// 2xx with envelope error or 4xx other than the explicit statuses above.
+	// 2xx with envelope error or other 4xx statuses.
 	if strings.Contains(lowerCode, "notfound") || strings.Contains(lowerMsg, "not found") {
 		return KindNotFound
 	}

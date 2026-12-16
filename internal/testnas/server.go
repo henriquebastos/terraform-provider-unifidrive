@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -141,6 +140,7 @@ type Server struct {
 	session       string
 	loginAttempts int
 	logins        int
+	nextDriveSeq  int
 
 	patches      []NFSSettings
 	rawPatches   []string
@@ -154,7 +154,7 @@ type Server struct {
 	expireNextSession    bool
 	failNextCreateArmed  bool
 	failNextCreateStatus int
-	pathFaults           map[string]pathFault
+	pathFaults           map[pathFaultKey]pathFault
 }
 
 // New starts a stateful TLS testnas Server. If t is non-nil, Close is
@@ -170,7 +170,7 @@ func New(t testing.TB, opts ...Option) *Server {
 		nfs:              DefaultNFSSettings(),
 		deviceInfo:       DefaultDeviceInfo(),
 		storage:          DefaultStorageOverview(),
-		pathFaults:       make(map[string]pathFault),
+		pathFaults:       make(map[pathFaultKey]pathFault),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -320,13 +320,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 
 	if r.URL.Path == loginPath {
+		s.loginAttempts++
 		s.requests = append(s.requests, RecordedRequest{
 			Method:   r.Method,
 			Path:     r.URL.Path,
 			RawQuery: r.URL.RawQuery,
 			AuthMode: "none",
 		})
-		if fault, ok := s.lookupPathFaultLocked(r.URL.Path); ok {
+		if fault, ok := s.lookupPathFaultLocked(r.Method, r.URL.Path); ok {
 			writePathFault(w, fault)
 			return
 		}
@@ -345,7 +346,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if fault, ok := s.lookupPathFaultLocked(r.URL.Path); ok {
+	if fault, ok := s.lookupPathFaultLocked(r.Method, r.URL.Path); ok {
 		writePathFault(w, fault)
 		return
 	}
@@ -367,7 +368,6 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLoginLocked(w http.ResponseWriter, r *http.Request) {
-	s.loginAttempts++
 	var creds map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&creds)
 	user, _ := creds["username"].(string)
@@ -441,7 +441,7 @@ func (s *Server) authenticateLocked(w http.ResponseWriter, r *http.Request) (str
 		if strings.HasPrefix(r.URL.Path, v2Prefix) {
 			return "api_key", true
 		}
-		if _, ok := s.lookupPathFaultLocked(r.URL.Path); ok {
+		if _, ok := s.lookupPathFaultLocked(r.Method, r.URL.Path); ok {
 			return "api_key", true
 		}
 		writeRawError(w, http.StatusForbidden, "FORBIDDEN", "invalid auth user ID")
@@ -631,8 +631,10 @@ func (s *Server) handleCreateSharedDriveLocked(w http.ResponseWriter, r *http.Re
 
 	s.creates = append(s.creates, cloneMapAny(payload))
 	s.createdNames = append(s.createdNames, name)
+	s.nextDriveSeq++
+	driveID := fmt.Sprintf("d-new-%d", s.nextDriveSeq)
 	s.drives = append(s.drives, Drive{
-		ID:               "d-new-" + name,
+		ID:               driveID,
 		Name:             name,
 		Type:             "shared",
 		Status:           "active",
@@ -666,10 +668,9 @@ func (s *Server) handleCreateSharedDriveLocked(w http.ResponseWriter, r *http.Re
 }
 
 func (s *Server) handleRenameSharedDriveLocked(w http.ResponseWriter, r *http.Request, path string) {
-	oldName, err := url.PathUnescape(strings.TrimPrefix(path, "/shared/"))
-	if err != nil {
-		oldName = strings.TrimPrefix(path, "/shared/")
-	}
+	// net/http has already percent-decoded r.URL.Path exactly once; do not call
+	// url.PathUnescape again or literal "%20" in a drive name would be decoded twice.
+	oldName := strings.TrimPrefix(path, "/shared/")
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
 		writeEnvelope(w, http.StatusBadRequest, nil, map[string]string{"code": "ErrReadBody", "msg": "failed to read body"})

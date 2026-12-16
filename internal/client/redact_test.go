@@ -10,15 +10,19 @@ func TestSanitizeErrorBody(t *testing.T) {
 	cases := []struct {
 		name     string
 		raw      string
+		opts     RedactOptions
 		wantCode string
 		wantMsg  string
+		exactMsg bool
 		forbid   []string
+		mustKeep []string
 	}{
 		{
 			name:     "envelope err",
 			raw:      `{"err":{"code":"ErrDriveExists","msg":"drive already exists"},"data":{"password":"s3cr3t","token":"abc"}}`,
 			wantCode: "ErrDriveExists",
 			wantMsg:  "drive already exists",
+			exactMsg: true,
 			forbid:   []string{"s3cr3t", "abc"},
 		},
 		{
@@ -26,43 +30,59 @@ func TestSanitizeErrorBody(t *testing.T) {
 			raw:      `{"code":"BAD_REQUEST","message":"invalid shared drive name","users":[{"email":"a@b.com"}]}`,
 			wantCode: "BAD_REQUEST",
 			wantMsg:  "invalid shared drive name",
+			exactMsg: true,
 			forbid:   []string{"a@b.com", "users"},
 		},
 		{
-			name:     "top-level error string with embedded secrets",
-			raw:      `{"error":"Authorization: Bearer supersecretvalue1234567890 failed for user@example.com with Cookie: TOKEN=abc123456"}`,
+			name:     "top-level error string with embedded secrets and multi-pair cookie",
+			raw:      `{"error":"Authorization: Bearer supersecretvalue1234567890 failed for user@example.com with Cookie: TOKEN=abc123456; session=sess_xyz987; extra=priv42"}`,
 			wantCode: "",
-			wantMsg:  "Authorization=[REDACTED] supersecretvalue1234567890", // checked below via forbid
-			forbid:   []string{"user@example.com", "TOKEN=abc123456"},
+			forbid:   []string{"supersecretvalue1234567890", "user@example.com", "TOKEN=abc123456", "sess_xyz987", "priv42"},
+			mustKeep: []string{redactedValue},
+		},
+		{
+			name:     "sanitize error body with RedactIPs enabled",
+			raw:      `{"code":"DENIED","message":"client 192.0.2.55 and ::1 and 2001:db8:: and fe80::1 blocked"}`,
+			opts:     RedactOptions{RedactIPs: true},
+			wantCode: "DENIED",
+			forbid:   []string{"192.0.2.55", "::1", "2001:db8::", "fe80::1"},
+			mustKeep: []string{redactedIPValue, "blocked"},
 		},
 		{
 			name:     "non-allowlisted json produces empty",
 			raw:      `{"token":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123456789","recoveryKey":"rk-12345","html":"<html>oops</html>"}`,
 			wantCode: "",
 			wantMsg:  "",
+			exactMsg: true,
 			forbid:   []string{"eyJ", "rk-12345", "html"},
 		},
 		{
 			name:     "raw html produces empty",
-			raw:      `<html><body>502 Bad Gateway Set-Cookie: TOKEN=secret</body></html>`,
+			raw:      `<html><body>502 Bad Gateway Set-Cookie: TOKEN=secret; Path=/</body></html>`,
 			wantCode: "",
 			wantMsg:  "",
+			exactMsg: true,
 			forbid:   []string{"502", "TOKEN", "secret"},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			code, msg := SanitizeErrorBody([]byte(tc.raw))
+			code, msg := SanitizeErrorBodyWithOptions([]byte(tc.raw), tc.opts)
 			if code != tc.wantCode {
 				t.Fatalf("code = %q, want %q", code, tc.wantCode)
 			}
-			if tc.name != "top-level error string with embedded secrets" && msg != tc.wantMsg {
+			if tc.exactMsg && msg != tc.wantMsg {
 				t.Fatalf("msg = %q, want %q", msg, tc.wantMsg)
 			}
 			for _, f := range tc.forbid {
 				if strings.Contains(code, f) || strings.Contains(msg, f) {
 					t.Fatalf("forbidden string %q leaked in code=%q msg=%q", f, code, msg)
+				}
+			}
+			for _, k := range tc.mustKeep {
+				if !strings.Contains(msg, k) {
+					t.Fatalf("expected %q in msg=%q", k, msg)
 				}
 			}
 		})
@@ -77,21 +97,48 @@ func TestSanitizeErrorBody(t *testing.T) {
 }
 
 func TestRedactJSON(t *testing.T) {
+	opaqueWithSlash := "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+AbCdEf/GhIjKlMnOp=="
+	opaqueAlongsidePath := "secretToken0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	input := `{
 		"id": "550e8400-e29b-41d4-a716-446655440000",
 		"name": "Media",
+		"role": "admin",
+		"permission": "rw",
+		"type": "shared",
+		"status": "active",
+		"raid": "raid1",
 		"quota": 1099511627776,
+		"storage_pool_id": "pool-1",
 		"storagePoolId": "pool-1",
 		"encryptionStatus": "unencrypted",
+		"username": "jdoe",
+		"fullName": "Jane Doe",
+		"first_name": "Jane",
+		"lastName": "Doe",
+		"phone": "+1-555-0100",
+		"mobile": "+1-555-0199",
+		"cert": "CERT-DATA",
+		"certificate": "PEM-CERT-DATA",
+		"privateInfo": "private-val",
+		"salt": "random-salt",
+		"passwordHash": "$2a$10$hash",
+		"pin": "123456",
+		"seed": "totp-seed",
+		"signature": "sig-abc",
+		"oauthState": "oauth-val",
+		"refreshToken": "refresh-val",
 		"password": "my-secret-password",
 		"apiKey": "uk_live_secret_12345",
 		"recovery_key": "REC-1234-5678",
 		"csrfToken": "csrf-secret",
-		"cookie": "TOKEN=session-abc",
+		"cookie": "TOKEN=session-abc; other=def",
 		"ownerEmail": "admin@example.com",
 		"macAddress": "aa:bb:cc:dd:ee:ff",
 		"serialNumber": "UNAS-PRO-9999",
 		"ipAddress": "192.168.1.50",
+		"logLine": "/var/nfs/shared/media failed with ` + opaqueAlongsidePath + `",
+		"blobLine": "` + opaqueWithSlash + `",
+		"headerLine": "Set-Cookie: TOKEN=aaa111; session=bbb222; Path=/; HttpOnly",
 		"notes": "contact ops@example.com mac 00:11:22:33:44:55 jwt eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
 		"nested": {
 			"clientSecret": "super-secret",
@@ -107,6 +154,22 @@ func TestRedactJSON(t *testing.T) {
 
 	// Sensitive values must be absent.
 	for _, secret := range []string{
+		"jdoe",
+		"Jane Doe",
+		"Jane",
+		"Doe",
+		"+1-555-0100",
+		"+1-555-0199",
+		"CERT-DATA",
+		"PEM-CERT-DATA",
+		"private-val",
+		"random-salt",
+		"$2a$10$hash",
+		"123456",
+		"totp-seed",
+		"sig-abc",
+		"oauth-val",
+		"refresh-val",
 		"my-secret-password",
 		"uk_live_secret_12345",
 		"REC-1234-5678",
@@ -115,6 +178,10 @@ func TestRedactJSON(t *testing.T) {
 		"admin@example.com",
 		"aa:bb:cc:dd:ee:ff",
 		"UNAS-PRO-9999",
+		opaqueAlongsidePath,
+		opaqueWithSlash,
+		"aaa111",
+		"bbb222",
 		"ops@example.com",
 		"00:11:22:33:44:55",
 		"eyJhbGci",
@@ -125,14 +192,21 @@ func TestRedactJSON(t *testing.T) {
 		}
 	}
 
-	// Safe operational fields (including UUID, int64 quota, encryptionStatus, IP when RedactIPs=false) must be preserved.
+	// Safe structural Drive fields & path prefix must be preserved.
 	for _, keep := range []string{
 		"550e8400-e29b-41d4-a716-446655440000",
 		`"name": "Media"`,
+		`"role": "admin"`,
+		`"permission": "rw"`,
+		`"type": "shared"`,
+		`"status": "active"`,
+		`"raid": "raid1"`,
 		"1099511627776",
+		`"storage_pool_id": "pool-1"`,
 		`"storagePoolId": "pool-1"`,
 		`"encryptionStatus": "unencrypted"`,
 		`"safeField": "keep-me"`,
+		`/var/nfs/shared/media`,
 		`"ipAddress": "192.168.1.50"`,
 	} {
 		if !strings.Contains(s, keep) {
@@ -140,16 +214,19 @@ func TestRedactJSON(t *testing.T) {
 		}
 	}
 
-	// With RedactIPs enabled, IP keys and embedded IPs are redacted.
-	outNoIP, err := RedactJSONWithOptions([]byte(`{"ipAddress":"192.168.1.50","client":"10.0.0.5","note":"host 2001:db8::1 and 192.0.2.10/24"}`), RedactOptions{RedactIPs: true})
+	// With RedactIPs enabled, IPv4 and compressed IPv6 forms are all redacted.
+	outNoIP, err := RedactJSONWithOptions([]byte(`{"ipAddress":"192.168.1.50","client":"10.0.0.5","note":"hosts ::1 [::1] 2001:db8:: fe80::1 2001:db8::1/64 and 192.0.2.10/24 time 12:34:56"}`), RedactOptions{RedactIPs: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	sNoIP := string(outNoIP)
-	for _, ip := range []string{"192.168.1.50", "10.0.0.5", "2001:db8::1", "192.0.2.10"} {
+	for _, ip := range []string{"192.168.1.50", "10.0.0.5", "::1", "2001:db8::", "fe80::1", "192.0.2.10"} {
 		if strings.Contains(sNoIP, ip) {
 			t.Fatalf("IP %q leaked when RedactIPs=true:\n%s", ip, sNoIP)
 		}
+	}
+	if !strings.Contains(sNoIP, "12:34:56") {
+		t.Fatalf("timestamp 12:34:56 was falsely redacted:\n%s", sNoIP)
 	}
 
 	// Verify output is valid JSON.

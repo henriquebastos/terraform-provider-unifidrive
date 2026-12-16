@@ -46,21 +46,23 @@ func DefaultEndpoints() []EndpointSpec {
 
 // EndpointReport records the sanitized observation of a single GET probe.
 type EndpointReport struct {
-	Name            string   `json:"name"`
-	Category        string   `json:"category"`
-	Path            string   `json:"path"`
-	Status          int      `json:"status"`
-	Supported       bool     `json:"supported"`
-	ContentType     string   `json:"content_type,omitempty"`
-	IsJSON          bool     `json:"is_json"`
-	EnvelopeShape   string   `json:"envelope_shape"`
-	EnvelopeType    string   `json:"envelope_type,omitempty"`
-	EnvelopeErrCode string   `json:"envelope_err_code,omitempty"`
-	EnvelopeErrMsg  string   `json:"envelope_err_msg,omitempty"`
-	TopLevelKeys    []string `json:"top_level_keys,omitempty"`
-	RawSize         int      `json:"raw_size"`
-	FixtureFile     string   `json:"fixture_file,omitempty"`
-	Error           string   `json:"error,omitempty"`
+	Name             string   `json:"name"`
+	Category         string   `json:"category"`
+	Path             string   `json:"path"`
+	Status           int      `json:"status"`
+	Supported        bool     `json:"supported"`
+	ContentType      string   `json:"content_type,omitempty"`
+	IsJSON           bool     `json:"is_json"`
+	EnvelopeShape    string   `json:"envelope_shape"`
+	EnvelopeType     string   `json:"envelope_type,omitempty"`
+	EnvelopeHasError bool     `json:"envelope_has_error,omitempty"`
+	EnvelopeErrCode  string   `json:"envelope_err_code,omitempty"`
+	EnvelopeErrMsg   string   `json:"envelope_err_msg,omitempty"`
+	TopLevelKeys     []string `json:"top_level_keys,omitempty"`
+	RawSize          int      `json:"raw_size"`
+	FixtureFile      string   `json:"fixture_file,omitempty"`
+	Error            string   `json:"error,omitempty"`
+	ArtifactError    string   `json:"artifact_error,omitempty"`
 }
 
 // SummaryReport is written to probe-summary.json and rendered to probe-summary.md.
@@ -88,7 +90,9 @@ type RunOptions struct {
 // probe-summary.json and probe-summary.md.
 //
 // It handles 403/404/500 and per-endpoint errors gracefully without aborting
-// the remaining probes.
+// the remaining probes. Local fixture or summary write failures are tracked
+// separately and returned as an error after all endpoints finish so callers
+// exit non-zero on artifact loss.
 func RunProbe(ctx context.Context, c *client.Client, opts RunOptions) (SummaryReport, error) {
 	if c == nil {
 		return SummaryReport{}, errors.New("unifidrive-probe: nil client")
@@ -106,11 +110,15 @@ func RunProbe(ctx context.Context, c *client.Client, opts RunOptions) (SummaryRe
 		nowFn = time.Now
 	}
 
+	if err := ensureSecureDir(outDir); err != nil {
+		return SummaryReport{}, fmt.Errorf("prepare output directory: %w", err)
+	}
 	fixturesDir := filepath.Join(outDir, "fixtures")
-	if err := os.MkdirAll(fixturesDir, 0o750); err != nil {
-		return SummaryReport{}, fmt.Errorf("create output directory: %w", err)
+	if err := ensureSecureDir(fixturesDir); err != nil {
+		return SummaryReport{}, fmt.Errorf("prepare fixtures directory: %w", err)
 	}
 
+	redactOpts := client.RedactOptions{RedactIPs: opts.RedactIPs}
 	report := SummaryReport{
 		GeneratedAt: nowFn().UTC().Format(time.RFC3339),
 		ToolVersion: fmt.Sprintf("%s (%s)", version, commit),
@@ -121,32 +129,40 @@ func RunProbe(ctx context.Context, c *client.Client, opts RunOptions) (SummaryRe
 		Endpoints:   make([]EndpointReport, 0, len(endpoints)),
 	}
 
+	var artifactErrs []error
 	for _, ep := range endpoints {
-		entry := probeOne(ctx, c, ep, outDir, fixturesDir, opts.RedactIPs)
+		entry, artifactErr := probeOne(ctx, c, ep, outDir, fixturesDir, redactOpts)
 		if entry.Supported {
 			report.Succeeded++
+		}
+		if artifactErr != nil {
+			artifactErrs = append(artifactErrs, fmt.Errorf("%s: %w", ep.Name, artifactErr))
 		}
 		report.Endpoints = append(report.Endpoints, entry)
 	}
 
 	summaryJSON, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {
-		return SummaryReport{}, fmt.Errorf("marshal probe summary: %w", err)
-	}
-	summaryJSON = append(summaryJSON, '\n')
-	if err := os.WriteFile(filepath.Join(outDir, "probe-summary.json"), summaryJSON, 0o600); err != nil {
-		return SummaryReport{}, fmt.Errorf("write probe-summary.json: %w", err)
+		artifactErrs = append(artifactErrs, fmt.Errorf("marshal probe-summary.json: %w", err))
+	} else {
+		summaryJSON = append(summaryJSON, '\n')
+		if writeErr := writeFileAtomic0600(filepath.Join(outDir, "probe-summary.json"), summaryJSON); writeErr != nil {
+			artifactErrs = append(artifactErrs, fmt.Errorf("write probe-summary.json: %w", writeErr))
+		}
 	}
 
 	summaryMD := renderMarkdownSummary(report)
-	if err := os.WriteFile(filepath.Join(outDir, "probe-summary.md"), []byte(summaryMD), 0o600); err != nil {
-		return SummaryReport{}, fmt.Errorf("write probe-summary.md: %w", err)
+	if writeErr := writeFileAtomic0600(filepath.Join(outDir, "probe-summary.md"), []byte(summaryMD)); writeErr != nil {
+		artifactErrs = append(artifactErrs, fmt.Errorf("write probe-summary.md: %w", writeErr))
 	}
 
+	if len(artifactErrs) > 0 {
+		return report, fmt.Errorf("failed to write %d probe artifact(s): %w", len(artifactErrs), errors.Join(artifactErrs...))
+	}
 	return report, nil
 }
 
-func probeOne(ctx context.Context, c *client.Client, ep EndpointSpec, outDir, fixturesDir string, redactIPs bool) EndpointReport {
+func probeOne(ctx context.Context, c *client.Client, ep EndpointSpec, outDir, fixturesDir string, redactOpts client.RedactOptions) (EndpointReport, error) {
 	entry := EndpointReport{
 		Name:          ep.Name,
 		Category:      ep.Category,
@@ -157,18 +173,23 @@ func probeOne(ctx context.Context, c *client.Client, ep EndpointSpec, outDir, fi
 	res, err := c.ProbeGET(ctx, ep.Path)
 	if err != nil {
 		entry.Status = res.Status
-		entry.Error = sanitizeProbeError(err, redactIPs)
-		return entry
+		entry.Error = sanitizeProbeError(err, redactOpts)
+		return entry, nil
 	}
 
 	entry.Status = res.Status
-	entry.ContentType = res.ContentType
+	entry.ContentType = sanitizeSummaryField(res.ContentType, redactOpts)
 	entry.IsJSON = res.IsJSON
-	entry.EnvelopeType = res.EnvelopeType
-	entry.EnvelopeErrCode = res.EnvelopeErrCode
-	entry.EnvelopeErrMsg = res.EnvelopeErrMsg
+	entry.EnvelopeType = sanitizeSummaryField(res.EnvelopeType, redactOpts)
+	entry.EnvelopeHasError = res.EnvelopeHasError
+	if res.IsJSON && len(res.Body) > 0 && (res.HasEnvelope || res.EnvelopeHasError || res.Status >= 400) {
+		entry.EnvelopeErrCode, entry.EnvelopeErrMsg = client.SanitizeErrorBodyWithOptions(res.Body, redactOpts)
+	} else {
+		entry.EnvelopeErrCode = sanitizeSummaryField(res.EnvelopeErrCode, redactOpts)
+		entry.EnvelopeErrMsg = sanitizeSummaryField(res.EnvelopeErrMsg, redactOpts)
+	}
 	entry.RawSize = res.RawSize
-	entry.Supported = res.Status >= 200 && res.Status < 300 && res.EnvelopeErrCode == "" && res.EnvelopeErrMsg == ""
+	entry.Supported = res.Status >= 200 && res.Status < 300 && res.IsJSON && !res.EnvelopeHasError
 
 	switch {
 	case res.RawSize == 0:
@@ -182,19 +203,19 @@ func probeOne(ctx context.Context, c *client.Client, ep EndpointSpec, outDir, fi
 	}
 
 	if res.IsJSON && len(res.Body) > 0 {
-		redacted, redactErr := redactFixture(res.Body, redactIPs)
+		redacted, redactErr := redactFixture(res.Body, redactOpts)
 		if redactErr != nil {
-			entry.Error = "redaction failed: " + sanitizeProbeError(redactErr, redactIPs)
-			return entry
+			entry.ArtifactError = "redaction failed: " + sanitizeProbeError(redactErr, redactOpts)
+			return entry, fmt.Errorf("redaction failed: %w", redactErr)
 		}
 		entry.TopLevelKeys = extractTopLevelKeys(redacted)
 		redacted = append(redacted, '\n')
 
 		fixtureName := safeFilename(ep.Name) + ".json"
 		fixtureAbs := filepath.Join(fixturesDir, fixtureName)
-		if writeErr := os.WriteFile(fixtureAbs, redacted, 0o600); writeErr != nil {
-			entry.Error = "write fixture failed: " + writeErr.Error()
-			return entry
+		if writeErr := writeFileAtomic0600(fixtureAbs, redacted); writeErr != nil {
+			entry.ArtifactError = "write fixture failed: " + sanitizeProbeError(writeErr, redactOpts)
+			return entry, writeErr
 		}
 		if rel, relErr := filepath.Rel(outDir, fixtureAbs); relErr == nil {
 			entry.FixtureFile = filepath.ToSlash(rel)
@@ -203,12 +224,77 @@ func probeOne(ctx context.Context, c *client.Client, ep EndpointSpec, outDir, fi
 		}
 	}
 
-	return entry
+	return entry, nil
 }
 
-func redactFixture(raw []byte, redactIPs bool) ([]byte, error) {
-	if redactIPs {
-		return client.RedactJSONWithOptions(raw, client.RedactOptions{RedactIPs: true})
+func ensureSecureDir(dir string) error {
+	clean := filepath.Clean(dir)
+	info, err := os.Lstat(clean)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to use symlink directory %s", filepath.Base(clean))
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("destination %s exists and is not a directory", filepath.Base(clean))
+		}
+		return os.Chmod(clean, 0o700)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.MkdirAll(clean, 0o700); err != nil {
+		return err
+	}
+	return os.Chmod(clean, 0o700)
+}
+
+func writeFileAtomic0600(dest string, data []byte) error {
+	clean := filepath.Clean(dest)
+	if info, err := os.Lstat(clean); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing to overwrite symlink or non-regular file %s", filepath.Base(clean))
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(clean), ".unifidrive-probe-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, clean); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func redactFixture(raw []byte, opts client.RedactOptions) ([]byte, error) {
+	if opts.RedactIPs {
+		return client.RedactJSONWithOptions(raw, opts)
 	}
 	return client.RedactJSON(raw)
 }
@@ -226,28 +312,22 @@ func extractTopLevelKeys(raw []byte) []string {
 	return keys
 }
 
-func sanitizeProbeError(err error, redactIPs bool) string {
+func sanitizeSummaryField(s string, opts client.RedactOptions) string {
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	// Pass through RedactStringWithOptions so tokens, cookies, emails, MACs,
+	// and (when configured) IPs are consistently redacted across summaries.
+	cleaned := client.RedactStringWithOptions(s, opts)
+	return strings.Join(strings.Fields(cleaned), " ")
+}
+
+func sanitizeProbeError(err error, opts client.RedactOptions) string {
 	var ce *client.Error
 	if errors.As(err, &ce) {
-		// client.Error messages are already sanitized and never include raw credentials.
-		return ce.Error()
+		return sanitizeSummaryField(ce.Error(), opts)
 	}
-	// Redact any accidental secret strings in transport/system errors via RedactJSON.
-	wrapped, marshalErr := json.Marshal(map[string]string{"error": err.Error()})
-	if marshalErr != nil {
-		return "probe error"
-	}
-	cleaned, redactErr := redactFixture(wrapped, redactIPs)
-	if redactErr != nil {
-		return "probe error"
-	}
-	var out struct {
-		Error string `json:"error"`
-	}
-	if json.Unmarshal(cleaned, &out) == nil && out.Error != "" {
-		return out.Error
-	}
-	return "probe error"
+	return sanitizeSummaryField(err.Error(), opts)
 }
 
 func safeFilename(name string) string {
@@ -269,24 +349,30 @@ func safeFilename(name string) string {
 func renderMarkdownSummary(r SummaryReport) string {
 	var b strings.Builder
 	b.WriteString("# UniFi Drive Read-Only Probe Summary\n\n")
-	fmt.Fprintf(&b, "- **Generated at:** %s\n", r.GeneratedAt)
-	fmt.Fprintf(&b, "- **Tool version:** %s\n", r.ToolVersion)
-	fmt.Fprintf(&b, "- **Mode:** strictly read-only (`GET` only; `POST /api/auth/login` when using session auth)\n")
-	fmt.Fprintf(&b, "- **Auth mode:** `%s`\n", r.AuthMode)
+	fmt.Fprintf(&b, "- **Generated at:** %s\n", escapeMDCell(r.GeneratedAt))
+	fmt.Fprintf(&b, "- **Tool version:** %s\n", escapeMDCell(r.ToolVersion))
+	b.WriteString("- **Mode:** strictly read-only (`GET` only; `POST /api/auth/login` when using session auth)\n")
+	fmt.Fprintf(&b, "- **Auth mode:** `%s`\n", escapeMDCell(r.AuthMode))
 	fmt.Fprintf(&b, "- **IP redaction:** `%t`\n", r.RedactIPs)
-	fmt.Fprintf(&b, "- **Supported (2xx without envelope error):** %d / %d\n\n", r.Succeeded, r.Total)
+	fmt.Fprintf(&b, "- **Supported (2xx JSON without envelope error):** %d / %d\n\n", r.Succeeded, r.Total)
 
 	b.WriteString("| Endpoint | Category | Path | HTTP | Shape | Top-Level Keys | Error / Note | Fixture |\n")
 	b.WriteString("|---|---|---|---|---|---|---|---|\n")
 	for _, ep := range r.Endpoints {
 		keys := "-"
 		if len(ep.TopLevelKeys) > 0 {
-			keys = "`" + strings.Join(ep.TopLevelKeys, "`, `") + "`"
+			escapedKeys := make([]string, 0, len(ep.TopLevelKeys))
+			for _, k := range ep.TopLevelKeys {
+				escapedKeys = append(escapedKeys, "`"+escapeMDCell(k)+"`")
+			}
+			keys = strings.Join(escapedKeys, ", ")
 		}
 		note := "-"
 		switch {
 		case ep.Error != "":
 			note = escapeMDCell(ep.Error)
+		case ep.ArtifactError != "":
+			note = escapeMDCell(ep.ArtifactError)
 		case ep.EnvelopeErrCode != "" || ep.EnvelopeErrMsg != "":
 			parts := make([]string, 0, 2)
 			if ep.EnvelopeErrCode != "" {
@@ -296,17 +382,27 @@ func renderMarkdownSummary(r SummaryReport) string {
 				parts = append(parts, ep.EnvelopeErrMsg)
 			}
 			note = escapeMDCell(strings.Join(parts, ": "))
+		case ep.EnvelopeHasError:
+			note = "envelope error"
 		}
 		fixture := "-"
 		if ep.FixtureFile != "" {
-			fixture = "`" + ep.FixtureFile + "`"
+			fixture = "`" + escapeMDCell(ep.FixtureFile) + "`"
 		}
-		shape := ep.EnvelopeShape
+		shape := escapeMDCell(ep.EnvelopeShape)
 		if ep.EnvelopeType != "" {
-			shape += " (" + ep.EnvelopeType + ")"
+			shape += " (" + escapeMDCell(ep.EnvelopeType) + ")"
 		}
 		fmt.Fprintf(&b, "| `%s` | %s | `%s` | %d | %s | %s | %s | %s |\n",
-			ep.Name, ep.Category, ep.Path, ep.Status, shape, keys, note, fixture)
+			escapeMDCell(ep.Name),
+			escapeMDCell(ep.Category),
+			escapeMDCell(ep.Path),
+			ep.Status,
+			shape,
+			keys,
+			note,
+			fixture,
+		)
 	}
 	return b.String()
 }

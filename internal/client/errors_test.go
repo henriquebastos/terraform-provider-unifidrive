@@ -37,14 +37,58 @@ func TestErrorKindsAndMatching(t *testing.T) {
 		}
 	}
 
-	// ErrDriveNotFound matches KindNotFound, and NOT KindIdentityMismatch.
-	notFound := &Error{Kind: KindNotFound, Path: "/drives", Message: "missing"}
-	if !errors.Is(notFound, ErrDriveNotFound) {
-		t.Fatal("expected KindNotFound to match ErrDriveNotFound")
+	// Route-level HTTP 404 (KindNotFound without Cause: ErrDriveNotFound) must NOT match ErrDriveNotFound.
+	route404 := &Error{Kind: KindNotFound, Status: 404, Path: "/drives", Message: "route not found"}
+	if errors.Is(route404, ErrDriveNotFound) {
+		t.Fatal("route-level KindNotFound must NOT match ErrDriveNotFound")
 	}
+
+	// Confirmed absence after a valid inventory read wraps ErrDriveNotFound.
+	confirmedMissing := &Error{Kind: KindNotFound, Path: "/drives", Message: "missing", Cause: ErrDriveNotFound}
+	if !errors.Is(confirmedMissing, ErrDriveNotFound) {
+		t.Fatal("expected confirmed inventory absence to match ErrDriveNotFound")
+	}
+
+	// KindIdentityMismatch must not match ErrDriveNotFound.
 	mismatch := &Error{Kind: KindIdentityMismatch, ConflictingID: "d-2", Path: "/drives", Message: "replaced"}
 	if errors.Is(mismatch, ErrDriveNotFound) {
 		t.Fatal("KindIdentityMismatch must NOT match ErrDriveNotFound")
+	}
+
+	// IsKind traverses the entire wrapped error chain, not just the outermost *Error.
+	inner := &Error{Kind: KindUnavailable, Path: "/shared", Message: "network reset"}
+	outer := &Error{Kind: KindAmbiguousWrite, Path: "/shared", CreatedID: "d-9", Cause: inner}
+	if !IsKind(outer, KindAmbiguousWrite) {
+		t.Fatal("expected IsKind to match outer KindAmbiguousWrite")
+	}
+	if !IsKind(outer, KindUnavailable) {
+		t.Fatal("expected IsKind to traverse Cause and match inner KindUnavailable")
+	}
+
+	// Kind-only target matching must require CreatedID, ConflictingID, and Cause to be empty.
+	if errors.Is(outer, &Error{Kind: KindAmbiguousWrite, CreatedID: "d-other"}) {
+		t.Fatal("target with non-empty CreatedID must not match as a kind-only sentinel")
+	}
+	if errors.Is(mismatch, &Error{Kind: KindIdentityMismatch, ConflictingID: "d-other"}) {
+		t.Fatal("target with non-empty ConflictingID must not match as a kind-only sentinel")
+	}
+	if errors.Is(outer, &Error{Kind: KindAmbiguousWrite, Cause: errors.New("other")}) {
+		t.Fatal("target with non-nil Cause must not match as a kind-only sentinel")
+	}
+
+	// Nil safety: typed nil *Error must not panic on Is, Error, Unwrap, or IsKind.
+	var nilErr *Error
+	if nilErr.Is(&Error{Kind: KindNotFound}) {
+		t.Fatal("typed nil receiver must return false from Is")
+	}
+	if outer.Is(nilErr) {
+		t.Fatal("typed nil target must return false from Is")
+	}
+	if IsKind(nilErr, KindNotFound) {
+		t.Fatal("typed nil error must return false from IsKind")
+	}
+	if nilErr.Unwrap() != nil || nilErr.Error() == "" {
+		t.Fatal("typed nil Unwrap/Error misbehaved")
 	}
 
 	// Unwrap exposes Cause.
@@ -59,7 +103,7 @@ func TestErrorKindsAndMatching(t *testing.T) {
 
 	// Backward-compatible *APIError alias.
 	var apiErr *APIError
-	if !errors.As(notFound, &apiErr) || apiErr.Kind != KindNotFound {
+	if !errors.As(confirmedMissing, &apiErr) || apiErr.Kind != KindNotFound {
 		t.Fatalf("expected *APIError alias to match *Error: %+v", apiErr)
 	}
 }

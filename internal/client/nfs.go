@@ -111,24 +111,86 @@ type NFSPlanResult struct {
 	RemovedExports []RemovedExport
 }
 
-// ReadNFS returns the complete list of NFS clients.
+const nfsPath = "/services/nfs/advanced-settings"
+
+// ReadNFS returns the complete list of NFS clients, validating every inventory
+// entry fail-closed so malformed or partial reads never wipe NAS NFS rules.
 func (c *Client) ReadNFS(ctx context.Context) (NFSSettings, error) {
 	var r NFSSettings
-	if err := c.call(ctx, http.MethodGet, "/services/nfs/advanced-settings", nil, &r); err != nil {
+	if err := c.call(ctx, http.MethodGet, nfsPath, nil, &r); err != nil {
 		return NFSSettings{}, err
 	}
+	if err := validateNFSInventory(r); err != nil {
+		return NFSSettings{}, err
+	}
+	return r, nil
+}
+
+func validateNFSInventory(r NFSSettings) error {
 	// A truly empty list is []; missing or null is a failed read. Taking it
 	// for "no clients" would wipe the whole NAS list on the next PATCH.
 	if r.Connections == nil {
-		return NFSSettings{}, &Error{
+		return &Error{
 			Kind:    KindContractDrift,
 			Status:  http.StatusOK,
 			Code:    "read",
 			Message: "response without connections: read rejected (protects the NFS list)",
-			Path:    "/services/nfs/advanced-settings",
+			Path:    nfsPath,
 		}
 	}
-	return r, nil
+	seenClients := make(map[string]bool, len(r.Connections))
+	for _, conn := range r.Connections {
+		key := normalize(conn.Client)
+		if key == "" {
+			return &Error{
+				Kind:    KindContractDrift,
+				Status:  http.StatusOK,
+				Code:    "invalid_inventory",
+				Message: "NFS connection has empty client name: read rejected",
+				Path:    nfsPath,
+			}
+		}
+		if seenClients[key] {
+			return &Error{
+				Kind:    KindContractDrift,
+				Status:  http.StatusOK,
+				Code:    "invalid_inventory",
+				Message: fmt.Sprintf("duplicate NFS client %q in inventory: read rejected", conn.Client),
+				Path:    nfsPath,
+			}
+		}
+		seenClients[key] = true
+		if conn.SharedDrives == nil {
+			return &Error{
+				Kind:    KindContractDrift,
+				Status:  http.StatusOK,
+				Code:    "invalid_inventory",
+				Message: fmt.Sprintf("NFS client %q missing sharedDrives list: read rejected", conn.Client),
+				Path:    nfsPath,
+			}
+		}
+		for _, sd := range conn.SharedDrives {
+			if strings.TrimSpace(sd.ID) == "" {
+				return &Error{
+					Kind:    KindContractDrift,
+					Status:  http.StatusOK,
+					Code:    "invalid_inventory",
+					Message: fmt.Sprintf("NFS client %q has share entry with empty drive id: read rejected", conn.Client),
+					Path:    nfsPath,
+				}
+			}
+			if sd.Permission != PermissionRW && sd.Permission != PermissionRO {
+				return &Error{
+					Kind:    KindContractDrift,
+					Status:  http.StatusOK,
+					Code:    "invalid_inventory",
+					Message: fmt.Sprintf("NFS client %q share %q has invalid permission %q: read rejected", conn.Client, sd.ID, sd.Permission),
+					Path:    nfsPath,
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // ApplyNFS is a backward-compatible wrapper around ApplyNFSWithOptions with
@@ -144,42 +206,56 @@ func (c *Client) ApplyNFS(ctx context.Context, declared []DeclaredClient) (NFSSe
 // ApplyNFSWithOptions is the serialized NFS write path. Under nfsMu, it reads
 // the live NAS state (NFS clients and drives), checks ExpectedDigest if set,
 // builds and validates the plan via PlanNFSWithOptions, enforces
-// CheckNoIsolation as the final lock, and PATCHes the NAS list.
+// CheckNoIsolation as the final lock, and PATCHes the NAS list. If the PATCH
+// fails with a confirmed pre-execution auth rejection (401 or 403 ErrCSRF), it
+// refreshes the session and re-runs the full guarded read + digest + plan +
+// write under nfsMu.
 func (c *Client) ApplyNFSWithOptions(ctx context.Context, declared []DeclaredClient, opts NFSApplyOptions) (NFSPlanResult, error) {
 	c.nfsMu.Lock()
 	defer c.nfsMu.Unlock()
 
-	current, err := c.ReadNFS(ctx)
-	if err != nil {
-		return NFSPlanResult{}, err
-	}
-	if opts.ExpectedDigest != "" {
-		actual := NFSDigest(current)
-		if actual != opts.ExpectedDigest {
-			return NFSPlanResult{}, &Error{
-				Kind:    KindPreconditionFailed,
-				Code:    "precondition_failed",
-				Path:    "/services/nfs/advanced-settings",
-				Message: fmt.Sprintf("NFS settings changed on the NAS since plan (expected digest %s, got %s)", opts.ExpectedDigest, actual),
-				Detail:  "Re-run plan to refresh state before applying.",
+	const maxGuardedAuthAttempts = 4
+	for attempt := 0; attempt < maxGuardedAuthAttempts; attempt++ {
+		current, err := c.ReadNFS(ctx)
+		if err != nil {
+			return NFSPlanResult{}, err
+		}
+		if opts.ExpectedDigest != "" {
+			actual := NFSDigest(current)
+			if actual != opts.ExpectedDigest {
+				return NFSPlanResult{}, &Error{
+					Kind:    KindPreconditionFailed,
+					Code:    "precondition_failed",
+					Path:    nfsPath,
+					Message: fmt.Sprintf("NFS settings changed on the NAS since plan (expected digest %s, got %s)", opts.ExpectedDigest, actual),
+					Detail:  "Re-run plan to refresh state before applying.",
+				}
 			}
 		}
+		drives, err := c.ListDrives(ctx)
+		if err != nil {
+			return NFSPlanResult{}, err
+		}
+		res, err := PlanNFSWithOptions(current, drives, declared, opts)
+		if err != nil {
+			return NFSPlanResult{}, err
+		}
+		if err := CheckNoIsolation(current, drives, res.Payload); err != nil {
+			return NFSPlanResult{}, err
+		}
+		seenGen := c.currentSessionGen()
+		if err := c.call(ctx, http.MethodPatch, nfsPath, res.Payload, nil); err != nil {
+			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(err) {
+				if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
+					return NFSPlanResult{}, loginErr
+				}
+				continue
+			}
+			return NFSPlanResult{}, err
+		}
+		return res, nil
 	}
-	drives, err := c.ListDrives(ctx)
-	if err != nil {
-		return NFSPlanResult{}, err
-	}
-	res, err := PlanNFSWithOptions(current, drives, declared, opts)
-	if err != nil {
-		return NFSPlanResult{}, err
-	}
-	if err := CheckNoIsolation(current, drives, res.Payload); err != nil {
-		return NFSPlanResult{}, err
-	}
-	if err := c.call(ctx, http.MethodPatch, "/services/nfs/advanced-settings", res.Payload, nil); err != nil {
-		return NFSPlanResult{}, err
-	}
-	return res, nil
+	return NFSPlanResult{}, nil
 }
 
 // DeclaredClient is what the user declares for one NFS client.
@@ -288,8 +364,26 @@ func PlanNFSWithOptions(current NFSSettings, drives []Drive, declared []Declared
 			allowRemove[k] = true
 		}
 	}
+	seenCurrent := map[string]bool{}
 	for _, c := range current.Connections {
 		key := normalize(c.Client)
+		if key == "" {
+			return NFSPlanResult{}, &Error{
+				Kind:    KindContractDrift,
+				Code:    "invalid_inventory",
+				Path:    nfsPath,
+				Message: "current NFS state contains empty client name",
+			}
+		}
+		if seenCurrent[key] {
+			return NFSPlanResult{}, &Error{
+				Kind:    KindContractDrift,
+				Code:    "invalid_inventory",
+				Path:    nfsPath,
+				Message: fmt.Sprintf("current NFS state contains duplicate client %q", c.Client),
+			}
+		}
+		seenCurrent[key] = true
 		if !seen[key] && !allowRemove[key] {
 			problems = append(problems, fmt.Sprintf("client %s exists on the NAS but is not declared: it would lose its access", c.Client))
 		}
@@ -364,7 +458,7 @@ func CheckNoIsolation(_ NFSSettings, drives []Drive, payload NFSSettings) error 
 				return &Error{
 					Kind:    KindUnsupported,
 					Code:    "nfs_isolation_blocked",
-					Path:    "/services/nfs/advanced-settings",
+					Path:    nfsPath,
 					Message: "rejected: noRootSquash=true on drive " + p.ID + " would switch it to NFS Isolated mode PERMANENTLY",
 				}
 			}

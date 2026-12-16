@@ -561,3 +561,185 @@ func TestOptionsAndStateInspectionHelpers(t *testing.T) {
 	srv.Close()
 	srv.Close()
 }
+
+func TestCreateRenameRecreateUniqueDriveIDs(t *testing.T) {
+	srv := testnas.New(t)
+	c := newTLSClient(t, srv.CAPEM())
+	status, csrf := loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
+	if status != http.StatusOK {
+		t.Fatalf("login failed: %d", status)
+	}
+
+	doJSON := func(method, path, body string) int {
+		t.Helper()
+		req, err := http.NewRequest(method, srv.URL()+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", csrf)
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if next := resp.Header.Get("X-Updated-Csrf-Token"); next != "" {
+			csrf = next
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// 1. Create "alpha".
+	if code := doJSON(http.MethodPost, "/proxy/drive/api/v1/shared", `{"name":"alpha","storagePoolId":"pool-1","quota":-1,"members":[],"groups":[],"security":"none","sambaRecycleEnabled":false,"isDuplicate":false}`); code != http.StatusOK {
+		t.Fatalf("create alpha failed: %d", code)
+	}
+	var firstID string
+	for _, d := range srv.Drives() {
+		if d.Name == "alpha" {
+			firstID = d.ID
+		}
+	}
+	if firstID == "" {
+		t.Fatal("alpha not found after create")
+	}
+
+	// 2. Rename "alpha" -> "beta".
+	if code := doJSON(http.MethodPatch, "/proxy/drive/api/v1/shared/alpha", `{"name":"beta"}`); code != http.StatusOK {
+		t.Fatalf("rename alpha->beta failed: %d", code)
+	}
+
+	// 3. Create "alpha" again — must allocate a new unique ID without colliding with firstID.
+	if code := doJSON(http.MethodPost, "/proxy/drive/api/v1/shared", `{"name":"alpha","storagePoolId":"pool-1","quota":-1,"members":[],"groups":[],"security":"none","sambaRecycleEnabled":false,"isDuplicate":false}`); code != http.StatusOK {
+		t.Fatalf("recreate alpha failed: %d", code)
+	}
+
+	var betaID, secondAlphaID string
+	seenIDs := map[string]bool{}
+	for _, d := range srv.Drives() {
+		if seenIDs[d.ID] {
+			t.Fatalf("duplicate drive ID %q found in %+v", d.ID, srv.Drives())
+		}
+		seenIDs[d.ID] = true
+		switch d.Name {
+		case "beta":
+			betaID = d.ID
+		case "alpha":
+			secondAlphaID = d.ID
+		}
+	}
+	if betaID != firstID {
+		t.Fatalf("renamed drive ID changed: got %q, want %q", betaID, firstID)
+	}
+	if secondAlphaID == "" || secondAlphaID == firstID {
+		t.Fatalf("expected new unique ID for recreated alpha, got first=%q second=%q", firstID, secondAlphaID)
+	}
+}
+
+func TestRenameSinglePathDecodeSpacesAndLiteralPercent20(t *testing.T) {
+	srv := testnas.New(t, testnas.WithDrives([]testnas.Drive{
+		{ID: "d-space", Name: "My Docs", Type: "shared", Status: "active", NFSIsolated: testnas.BoolPtr(false)},
+		{ID: "d-pct20", Name: "My%20Docs", Type: "shared", Status: "active", NFSIsolated: testnas.BoolPtr(false)},
+	}))
+	c := newTLSClient(t, srv.CAPEM())
+	status, csrf := loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
+	if status != http.StatusOK {
+		t.Fatalf("login failed: %d", status)
+	}
+
+	patchRename := func(escapedName, newName string) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPatch, srv.URL()+"/proxy/drive/api/v1/shared/"+escapedName, strings.NewReader(`{"name":"`+newName+`"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", csrf)
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if next := resp.Header.Get("X-Updated-Csrf-Token"); next != "" {
+			csrf = next
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Single decode: %2520 -> literal %20, targeting ONLY d-pct20.
+	if code := patchRename("My%2520Docs", "LiteralRenamed"); code != http.StatusOK {
+		t.Fatalf("rename literal %%20 drive failed: %d", code)
+	}
+	for _, d := range srv.Drives() {
+		if d.ID == "d-space" && d.Name != "My Docs" {
+			t.Fatalf("space drive was unexpectedly modified: %+v", d)
+		}
+		if d.ID == "d-pct20" && d.Name != "LiteralRenamed" {
+			t.Fatalf("literal %%20 drive was not renamed: %+v", d)
+		}
+	}
+
+	// Single decode: %20 -> space, targeting ONLY d-space.
+	if code := patchRename("My%20Docs", "SpaceRenamed"); code != http.StatusOK {
+		t.Fatalf("rename space drive failed: %d", code)
+	}
+	for _, d := range srv.Drives() {
+		if d.ID == "d-space" && d.Name != "SpaceRenamed" {
+			t.Fatalf("space drive was not renamed: %+v", d)
+		}
+	}
+}
+
+func TestLoginFaultCountsAttemptAndMethodSpecificFaults(t *testing.T) {
+	srv := testnas.New(t)
+	c := newTLSClient(t, srv.CAPEM())
+
+	// Login fault must still increment LoginAttempts.
+	srv.InjectStatus("/api/auth/login", http.StatusServiceUnavailable)
+	status, _ := loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on faulted login, got %d", status)
+	}
+	if srv.LoginAttempts() != 1 || srv.LoginCount() != 0 {
+		t.Fatalf("attempts=%d logins=%d, want 1/0", srv.LoginAttempts(), srv.LoginCount())
+	}
+
+	srv.ClearPathFault("/api/auth/login")
+	status, csrf := loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
+	if status != http.StatusOK {
+		t.Fatalf("login after ClearPathFault failed: %d", status)
+	}
+	if srv.LoginAttempts() != 2 || srv.LoginCount() != 1 {
+		t.Fatalf("attempts=%d logins=%d, want 2/1", srv.LoginAttempts(), srv.LoginCount())
+	}
+
+	// Method-specific GET fault does not swallow PATCH requests on the same path.
+	srv.InjectMethodRawBody(http.MethodGet, "/proxy/drive/api/v1/services/nfs/advanced-settings", http.StatusOK, `{"broken":true}`)
+	resp, err := c.Get(srv.URL() + "/proxy/drive/api/v1/services/nfs/advanced-settings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next := resp.Header.Get("X-Updated-Csrf-Token"); next != "" {
+		csrf = next
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != `{"broken":true}` {
+		t.Fatalf("expected GET fault body, got %s", body)
+	}
+
+	patchReq, err := http.NewRequest(http.MethodPatch, srv.URL()+"/proxy/drive/api/v1/services/nfs/advanced-settings",
+		strings.NewReader(`{"connections":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchReq.Header.Set("X-CSRF-Token", csrf)
+	patchResp, err := c.Do(patchReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = patchResp.Body.Close()
+	if patchResp.StatusCode != http.StatusOK || len(srv.Patches()) != 1 {
+		t.Fatalf("expected PATCH to bypass GET-only fault, status=%d patches=%d", patchResp.StatusCode, len(srv.Patches()))
+	}
+}

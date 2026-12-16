@@ -68,6 +68,28 @@ func (c *Client) ListDrives(ctx context.Context) ([]Drive, error) {
 			Path:    "/drives",
 		}
 	}
+	seenIDs := make(map[string]bool, len(r.Drives))
+	for _, d := range r.Drives {
+		if strings.TrimSpace(d.ID) == "" {
+			return nil, &Error{
+				Kind:    KindContractDrift,
+				Status:  http.StatusOK,
+				Code:    "invalid_inventory",
+				Message: "drive inventory entry has empty id: read rejected",
+				Path:    "/drives",
+			}
+		}
+		if seenIDs[d.ID] {
+			return nil, &Error{
+				Kind:    KindContractDrift,
+				Status:  http.StatusOK,
+				Code:    "invalid_inventory",
+				Message: fmt.Sprintf("duplicate drive id %q in inventory: read rejected", d.ID),
+				Path:    "/drives",
+			}
+		}
+		seenIDs[d.ID] = true
+	}
 	return r.Drives, nil
 }
 
@@ -325,6 +347,22 @@ func ValidateSharedDriveName(name string) error {
 	return nil
 }
 
+// isSafeRenamePathSegment verifies that a drive's current name can safely be
+// addressed as a single path segment in PATCH /shared/<current.Name>. Spaces
+// are preserved (pre-existing NAS drives may contain spaces such as "My Docs").
+func isSafeRenamePathSegment(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	if strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return false
+	}
+	return true
+}
+
 // RenameSharedDrive renames a shared drive without a digest precondition.
 //
 // Route used by the web UI: PATCH /api/v1/shared/<current name>
@@ -340,8 +378,10 @@ func (c *Client) RenameSharedDrive(ctx context.Context, id, newName string) erro
 // RenameSharedDriveWithOptions renames a shared drive under a per-drive lock.
 // When expectedDigest is non-empty, it verifies DriveDigest(current) before
 // sending the PATCH and aborts with KindPreconditionFailed if the drive drifted
-// on the NAS. After PATCH succeeds, it re-reads the NAS inventory to confirm
-// the rename converged.
+// on the NAS. If the PATCH fails with a confirmed pre-execution auth rejection
+// (401 or 403 ErrCSRF), it refreshes the session and re-runs the full guarded
+// read + digest/safety check + write under the drive lock. After PATCH
+// succeeds, it re-reads the NAS inventory to confirm the rename converged.
 func (c *Client) RenameSharedDriveWithOptions(ctx context.Context, id, newName, expectedDigest string) error {
 	if err := ValidateSharedDriveName(newName); err != nil {
 		return err
@@ -350,95 +390,124 @@ func (c *Client) RenameSharedDriveWithOptions(ctx context.Context, id, newName, 
 	mu.Lock()
 	defer mu.Unlock()
 
-	ds, err := c.ListDrives(ctx)
-	if err != nil {
-		return err
-	}
-	var current *Drive
-	for i := range ds {
-		if ds[i].ID == id {
-			current = &ds[i]
-			break
+	const maxGuardedAuthAttempts = 4
+	for attempt := 0; attempt < maxGuardedAuthAttempts; attempt++ {
+		ds, err := c.ListDrives(ctx)
+		if err != nil {
+			return err
 		}
-	}
-	if current == nil {
-		return &Error{
-			Kind:    KindNotFound,
-			Code:    "not_found",
-			Path:    "/drives",
-			Message: fmt.Sprintf("drive id %q not found", id),
-			Cause:   ErrDriveNotFound,
+		var current *Drive
+		for i := range ds {
+			if ds[i].ID == id {
+				current = &ds[i]
+				break
+			}
 		}
-	}
-	if expectedDigest != "" {
-		actual := DriveDigest(*current)
-		if actual != expectedDigest {
+		if current == nil {
 			return &Error{
-				Kind:    KindPreconditionFailed,
-				Code:    "precondition_failed",
-				Path:    "/shared/" + url.PathEscape(current.Name),
-				Message: fmt.Sprintf("drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", current.Name, id, expectedDigest, actual),
-				Detail:  "Re-run plan to refresh state before applying.",
+				Kind:    KindNotFound,
+				Code:    "not_found",
+				Path:    "/drives",
+				Message: fmt.Sprintf("drive id %q not found", id),
+				Cause:   ErrDriveNotFound,
 			}
 		}
-	}
-	if current.Type != "shared" {
-		return &Error{
-			Kind:    KindUnsupported,
-			Code:    "not_shared",
-			Path:    "/shared",
-			Message: fmt.Sprintf("%s is not a shared drive (type %q): rename rejected", id, current.Type),
+		if expectedDigest != "" {
+			actual := DriveDigest(*current)
+			if actual != expectedDigest {
+				return &Error{
+					Kind:    KindPreconditionFailed,
+					Code:    "precondition_failed",
+					Path:    "/shared/" + url.PathEscape(current.Name),
+					Message: fmt.Sprintf("drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", current.Name, id, expectedDigest, actual),
+					Detail:  "Re-run plan to refresh state before applying.",
+				}
+			}
 		}
-	}
-	if current.Name == newName {
-		return nil
-	}
-	for _, d := range ds {
-		if d.ID != id && strings.EqualFold(d.Name, newName) {
+		if current.Type != "shared" {
 			return &Error{
-				Kind:          KindConflict,
-				Code:          "already_exists",
-				Path:          "/shared",
-				ConflictingID: d.ID,
-				Message:       fmt.Sprintf("a drive named %q already exists", d.Name),
+				Kind:    KindUnsupported,
+				Code:    "not_shared",
+				Path:    "/shared",
+				Message: fmt.Sprintf("%s is not a shared drive (type %q): rename rejected", id, current.Type),
 			}
 		}
-	}
-	patchPath := "/shared/" + url.PathEscape(current.Name)
-	if err := c.call(ctx, http.MethodPatch, patchPath, map[string]string{"name": newName}, nil); err != nil {
-		return err
-	}
-
-	// Confirm the rename converged on the NAS.
-	after, err := c.ListDrives(ctx)
-	if err != nil {
-		return &Error{
-			Kind:    KindAmbiguousWrite,
-			Code:    "rename_readback_failed",
-			Path:    patchPath,
-			Message: fmt.Sprintf("rename of drive %s to %q sent, but confirming the new name failed", id, newName),
-			Cause:   err,
+		if current.Name == newName {
+			return nil
 		}
-	}
-	for _, d := range after {
-		if d.ID == id {
-			if d.Name == newName {
-				return nil
-			}
+		if !isSafeRenamePathSegment(current.Name) {
 			return &Error{
 				Kind:    KindContractDrift,
-				Code:    "rename_not_converged",
-				Path:    patchPath,
-				Message: fmt.Sprintf("rename of drive %s to %q did not converge (observed name %q)", id, newName, d.Name),
+				Code:    "unsafe_drive_name",
+				Path:    "/shared",
+				Message: fmt.Sprintf("drive %s has unsafe current name %q for path-addressed rename", id, current.Name),
 			}
 		}
+		for _, d := range ds {
+			if d.ID != id && d.Type == "shared" && strings.EqualFold(d.Name, current.Name) {
+				return &Error{
+					Kind:          KindConflict,
+					Code:          "ambiguous_current_name",
+					Path:          "/shared",
+					ConflictingID: d.ID,
+					Message:       fmt.Sprintf("cannot safely rename drive %s: another shared drive (%s) also has name %q", id, d.ID, d.Name),
+				}
+			}
+			if d.ID != id && strings.EqualFold(d.Name, newName) {
+				return &Error{
+					Kind:          KindConflict,
+					Code:          "already_exists",
+					Path:          "/shared",
+					ConflictingID: d.ID,
+					Message:       fmt.Sprintf("a drive named %q already exists", d.Name),
+				}
+			}
+		}
+
+		seenGen := c.currentSessionGen()
+		patchPath := "/shared/" + url.PathEscape(current.Name)
+		if err := c.call(ctx, http.MethodPatch, patchPath, map[string]string{"name": newName}, nil); err != nil {
+			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(err) {
+				if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
+					return loginErr
+				}
+				continue
+			}
+			return err
+		}
+
+		// Confirm the rename converged on the NAS.
+		after, err := c.ListDrives(ctx)
+		if err != nil {
+			return &Error{
+				Kind:    KindAmbiguousWrite,
+				Code:    "rename_readback_failed",
+				Path:    patchPath,
+				Message: fmt.Sprintf("rename of drive %s to %q sent, but confirming the new name failed", id, newName),
+				Cause:   err,
+			}
+		}
+		for _, d := range after {
+			if d.ID == id {
+				if d.Name == newName {
+					return nil
+				}
+				return &Error{
+					Kind:    KindContractDrift,
+					Code:    "rename_not_converged",
+					Path:    patchPath,
+					Message: fmt.Sprintf("rename of drive %s to %q did not converge (observed name %q)", id, newName, d.Name),
+				}
+			}
+		}
+		return &Error{
+			Kind:    KindContractDrift,
+			Code:    "rename_not_converged",
+			Path:    patchPath,
+			Message: fmt.Sprintf("drive %s disappeared after rename to %q", id, newName),
+		}
 	}
-	return &Error{
-		Kind:    KindContractDrift,
-		Code:    "rename_not_converged",
-		Path:    patchPath,
-		Message: fmt.Sprintf("drive %s disappeared after rename to %q", id, newName),
-	}
+	return nil
 }
 
 // createBody: ALLOW LIST of the POST /shared body, as sent by the creation
@@ -501,77 +570,148 @@ func PlanCreateSharedDrive(ds []Drive, name, pool string) (string, Drive, error)
 }
 
 // CreateSharedDrive creates an empty shared drive under createDriveMu, then
-// reads it back by name. Route used by the web UI: POST /api/v1/shared.
+// reads it back and verifies the created drive's ID is new, on the selected
+// pool, and unique. Route used by the web UI: POST /api/v1/shared.
 //
-// If POST /shared fails with an ambiguous transport/timeout/5xx/EOF error,
-// CreateSharedDrive performs ONE reconciliation ListDrives call. If a shared
-// drive with the requested name now exists on the NAS, it returns
-// *Error{Kind: KindAmbiguousWrite, CreatedID: d.ID} with import guidance so
-// callers never duplicate the drive on retry.
+// If POST /shared fails with a confirmed pre-execution auth rejection (401 or
+// 403 ErrCSRF), CreateSharedDrive refreshes the session and re-runs the full
+// guarded live-read + plan + write under createDriveMu.
+//
+// If POST /shared fails with an ambiguous transport/timeout/5xx/EOF error
+// (never 4xx, including 429), CreateSharedDrive performs ONE reconciliation
+// ListDrives call: if a new shared drive matching name and pool now exists, it
+// returns *Error{Kind: KindAmbiguousWrite, CreatedID: d.ID} with import
+// guidance; if the reconciliation read itself fails, it returns
+// *Error{Kind: KindAmbiguousWrite} to preserve the unknown write outcome.
 func (c *Client) CreateSharedDrive(ctx context.Context, name, pool string) (Drive, error) {
 	c.createDriveMu.Lock()
 	defer c.createDriveMu.Unlock()
 
-	ds, err := c.ListDrives(ctx)
-	if err != nil {
-		return Drive{}, err
-	}
-	pool, template, err := PlanCreateSharedDrive(ds, name, pool)
-	if err != nil {
-		return Drive{}, err
-	}
-	body := createBody{
-		Name: name, StoragePoolID: pool, Quota: -1,
-		Members: []string{}, Groups: []string{}, Security: "none",
-		DataSync: template.DataSync, RecordSize: template.RecordSize,
-		CompressionLevel: template.CompressionLevel, Deduplication: template.Deduplication,
-	}
-	if err := c.call(ctx, http.MethodPost, "/shared", body, nil); err != nil {
-		if isAmbiguousWriteError(err) {
-			checkCtx := ctx
-			var cancel context.CancelFunc
-			if ctx.Err() != nil {
-				checkCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer cancel()
+	const maxGuardedAuthAttempts = 4
+	for attempt := 0; attempt < maxGuardedAuthAttempts; attempt++ {
+		ds, err := c.ListDrives(ctx)
+		if err != nil {
+			return Drive{}, err
+		}
+		preflightIDs := make(map[string]bool, len(ds))
+		for _, d := range ds {
+			preflightIDs[d.ID] = true
+		}
+
+		chosenPool, template, err := PlanCreateSharedDrive(ds, name, pool)
+		if err != nil {
+			return Drive{}, err
+		}
+		body := createBody{
+			Name: name, StoragePoolID: chosenPool, Quota: -1,
+			Members: []string{}, Groups: []string{}, Security: "none",
+			DataSync: template.DataSync, RecordSize: template.RecordSize,
+			CompressionLevel: template.CompressionLevel, Deduplication: template.Deduplication,
+		}
+		seenGen := c.currentSessionGen()
+		if err := c.call(ctx, http.MethodPost, "/shared", body, nil); err != nil {
+			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(err) {
+				if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
+					return Drive{}, loginErr
+				}
+				continue
 			}
-			if after, listErr := c.ListDrives(checkCtx); listErr == nil {
-				for _, d := range after {
-					if d.Type == "shared" && strings.EqualFold(d.Name, name) {
-						return Drive{}, &Error{
-							Kind:      KindAmbiguousWrite,
-							Code:      "ambiguous_write",
-							Path:      "/shared",
-							CreatedID: d.ID,
-							Message:   fmt.Sprintf("shared drive %q was created (id %s) despite an ambiguous POST /shared error", d.Name, d.ID),
-							Detail:    fmt.Sprintf("Do not retry creation; import the created drive with id %q.", d.ID),
-							Cause:     err,
-						}
+			if isAmbiguousWriteError(err) {
+				checkCtx := ctx
+				var cancel context.CancelFunc
+				if ctx.Err() != nil {
+					checkCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					defer cancel()
+				}
+				after, listErr := c.ListDrives(checkCtx)
+				if listErr != nil {
+					return Drive{}, &Error{
+						Kind:    KindAmbiguousWrite,
+						Code:    "ambiguous_write_unverified",
+						Path:    "/shared",
+						Message: fmt.Sprintf("POST /shared for %q failed ambiguously and reconciling NAS inventory also failed", name),
+						Detail:  "Inspect the NAS before retrying creation to avoid creating a duplicate drive.",
+						Cause:   errors.Join(err, listErr),
+					}
+				}
+				created, found, matchErr := matchCreatedDrive(after, preflightIDs, name, chosenPool)
+				if matchErr != nil {
+					return Drive{}, matchErr
+				}
+				if found {
+					return Drive{}, &Error{
+						Kind:      KindAmbiguousWrite,
+						Code:      "ambiguous_write",
+						Path:      "/shared",
+						CreatedID: created.ID,
+						Message:   fmt.Sprintf("shared drive %q was created (id %s) despite an ambiguous POST /shared error", created.Name, created.ID),
+						Detail:    fmt.Sprintf("Do not retry creation; import the created drive with id %q.", created.ID),
+						Cause:     err,
 					}
 				}
 			}
+			return Drive{}, err
 		}
-		return Drive{}, err
-	}
-	ds, err = c.ListDrives(ctx)
-	if err != nil {
+
+		after, err := c.ListDrives(ctx)
+		if err != nil {
+			return Drive{}, &Error{
+				Kind:    KindAmbiguousWrite,
+				Code:    "readback_failed",
+				Path:    "/shared",
+				Message: fmt.Sprintf("shared drive %q created, but reading it back failed", name),
+				Cause:   err,
+			}
+		}
+		created, found, matchErr := matchCreatedDrive(after, preflightIDs, name, chosenPool)
+		if matchErr != nil {
+			return Drive{}, matchErr
+		}
+		if found {
+			return created, nil
+		}
 		return Drive{}, &Error{
-			Kind:    KindAmbiguousWrite,
-			Code:    "readback_failed",
+			Kind:    KindContractDrift,
+			Code:    "readback_missing",
 			Path:    "/shared",
-			Message: fmt.Sprintf("shared drive %q created, but reading it back failed", name),
-			Cause:   err,
+			Message: fmt.Sprintf("shared drive %q created on pool %q but not found as a new drive when reading it back", name, chosenPool),
 		}
 	}
-	for _, d := range ds {
-		if d.Name == name && d.Type == "shared" {
-			return d, nil
+	return Drive{}, nil
+}
+
+// matchCreatedDrive locates the unique newly created shared drive in after
+// whose ID did not exist in preflightIDs and whose name and storage pool match
+// the creation request.
+func matchCreatedDrive(after []Drive, preflightIDs map[string]bool, name, pool string) (Drive, bool, error) {
+	var matches []Drive
+	for _, d := range after {
+		if d.Type != "shared" {
+			continue
 		}
+		if preflightIDs[d.ID] {
+			continue
+		}
+		if !strings.EqualFold(d.Name, name) {
+			continue
+		}
+		if d.StoragePoolID != pool {
+			continue
+		}
+		matches = append(matches, d)
 	}
-	return Drive{}, &Error{
-		Kind:    KindContractDrift,
-		Code:    "readback_missing",
-		Path:    "/shared",
-		Message: fmt.Sprintf("shared drive %q created but not found when reading it back", name),
+	switch len(matches) {
+	case 0:
+		return Drive{}, false, nil
+	case 1:
+		return matches[0], true, nil
+	default:
+		return Drive{}, false, &Error{
+			Kind:    KindContractDrift,
+			Code:    "ambiguous_readback",
+			Path:    "/shared",
+			Message: fmt.Sprintf("found %d newly created shared drives named %q on pool %q", len(matches), name, pool),
+		}
 	}
 }
 
@@ -579,15 +719,19 @@ func isAmbiguousWriteError(err error) bool {
 	if err == nil {
 		return false
 	}
+	var e *Error
+	if errors.As(err, &e) {
+		// Any known 4xx HTTP response (including 429) means the NAS rejected
+		// the request prior to creating the resource; never reconcile as ambiguous.
+		if e.Status >= 400 && e.Status < 500 {
+			return false
+		}
+		if e.Status >= 500 {
+			return true
+		}
+	}
 	if IsKind(err, KindUnavailable) {
 		return true
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return true
-	}
-	var e *Error
-	if errors.As(err, &e) && e.Status >= 500 {
-		return true
-	}
-	return false
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }

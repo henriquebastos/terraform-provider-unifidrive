@@ -376,3 +376,172 @@ func TestProbeGETNonJSONAnd404(t *testing.T) {
 		t.Fatalf("unexpected non-JSON probe result: %s", b)
 	}
 }
+
+func TestBaseURLStrictOriginValidation(t *testing.T) {
+	bad := []struct {
+		raw  string
+		want string
+	}{
+		{"https://user:pass@192.0.2.10", "userinfo"},
+		{"https://user@192.0.2.10", "userinfo"},
+		{"https://192.0.2.10/custom/path", "non-root path"},
+		{"https://192.0.2.10?foo=bar", "query"},
+		{"https://192.0.2.10?", "query"},
+		{"https://192.0.2.10#frag", "fragment"},
+		{"https://", "invalid HTTPS URL"},
+	}
+	for _, tc := range bad {
+		if _, err := New(Config{URL: tc.raw, APIKey: "k"}); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("URL %q: expected error containing %q, got %v", tc.raw, tc.want, err)
+		}
+	}
+
+	c, err := New(Config{URL: "HTTPS://192.0.2.10:8443/", APIKey: "k"})
+	if err != nil {
+		t.Fatalf("expected valid origin with trailing slash, got %v", err)
+	}
+	if c.url != "https://192.0.2.10:8443" {
+		t.Fatalf("normalized origin = %q, want https://192.0.2.10:8443", c.url)
+	}
+}
+
+func TestLoginResponseValidation(t *testing.T) {
+	// Login 200 without Set-Cookie must fail with KindContractDrift and NOT set loggedIn.
+	noCookieSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-CSRF-Token", "csrf-1")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(noCookieSrv.Close)
+
+	c1, err := New(Config{URL: noCookieSrv.URL, Username: "u", Password: "p", InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c1.Login(context.Background()); !IsKind(err, KindContractDrift) || !strings.Contains(err.Error(), "cookie") {
+		t.Fatalf("expected KindContractDrift for missing session cookie, got %v", err)
+	}
+	if c1.loggedIn {
+		t.Fatal("loggedIn must remain false when no session cookie was stored")
+	}
+
+	// Login response exceeding 1 MiB must fail with KindContractDrift.
+	hugeLoginSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "sess", Path: "/"})
+		w.Header().Set("X-CSRF-Token", "csrf-1")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(make([]byte, (1<<20)+128))
+	}))
+	t.Cleanup(hugeLoginSrv.Close)
+
+	c2, err := New(Config{URL: hugeLoginSrv.URL, Username: "u", Password: "p", InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.Login(context.Background()); !IsKind(err, KindContractDrift) || !strings.Contains(err.Error(), "1 MiB") {
+		t.Fatalf("expected KindContractDrift for >1 MiB login body, got %v", err)
+	}
+}
+
+func TestCaptureCSRFIgnoresStaleSessionGen(t *testing.T) {
+	c, err := New(Config{URL: "https://192.0.2.10", Username: "u", Password: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	c.loggedIn = true
+	c.sessionGen = 2
+	c.csrf = "csrf-gen2"
+	c.mu.Unlock()
+
+	h := http.Header{}
+	h.Set("X-Updated-Csrf-Token", "csrf-stale-gen1")
+	c.captureCSRF(h, 1)
+	if c.csrf != "csrf-gen2" {
+		t.Fatalf("stale sessionGen overwrote csrf: got %q", c.csrf)
+	}
+
+	h2 := http.Header{}
+	h2.Set("X-Updated-Csrf-Token", "csrf-gen2-next")
+	c.captureCSRF(h2, 2)
+	if c.csrf != "csrf-gen2-next" {
+		t.Fatalf("current sessionGen failed to update csrf: got %q", c.csrf)
+	}
+}
+
+func TestSharedHTTPClassificationAnd2xxNonNullErrors(t *testing.T) {
+	srv := testnas.New(t)
+	// 2xx write response with non-null "error" field must fail even when out == nil.
+	srv.InjectRawBody("/proxy/drive/api/v2/err200", http.StatusOK, `{"error":{"code":"FAILED","msg":"boom"}}`)
+	// 2xx write response with non-null boolean "err" field must fail even without string msg.
+	srv.InjectRawBody("/proxy/drive/api/v2/errbool", http.StatusOK, `{"err":true,"type":"single","data":null}`)
+	// 2xx write response with invalid JSON must fail even when out == nil.
+	srv.InjectRawBody("/proxy/drive/api/v2/badjson200", http.StatusOK, `<html>unexpected</html>`)
+	// Non-JSON 409 and 412 preserve KindConflict and KindPreconditionFailed.
+	srv.InjectRawBody("/proxy/drive/api/v2/conflict409", http.StatusConflict, `conflict`)
+	srv.InjectRawBody("/proxy/drive/api/v2/precond412", http.StatusPreconditionFailed, `precondition failed`)
+
+	c, err := New(Config{URL: srv.URL(), APIKey: testnas.DefaultAPIKey, CAPEM: srv.CAPEM()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	if err := c.callV2(ctx, http.MethodPost, "/err200", map[string]string{"a": "b"}, nil); !IsKind(err, KindContractDrift) {
+		t.Fatalf("expected error on 200 with non-null error field, got %v", err)
+	}
+	if err := c.callV2(ctx, http.MethodPost, "/errbool", map[string]string{"a": "b"}, nil); !IsKind(err, KindContractDrift) {
+		t.Fatalf("expected error on 200 with err:true, got %v", err)
+	}
+	if err := c.callV2(ctx, http.MethodPost, "/badjson200", map[string]string{"a": "b"}, nil); !IsKind(err, KindContractDrift) {
+		t.Fatalf("expected KindContractDrift on 200 invalid JSON, got %v", err)
+	}
+	if err := c.callV2(ctx, http.MethodGet, "/conflict409", nil, nil); !IsKind(err, KindConflict) {
+		t.Fatalf("expected KindConflict on non-JSON 409, got %v", err)
+	}
+	if err := c.callV2(ctx, http.MethodGet, "/precond412", nil, nil); !IsKind(err, KindPreconditionFailed) {
+		t.Fatalf("expected KindPreconditionFailed on non-JSON 412, got %v", err)
+	}
+
+	// ProbeGET sets EnvelopeHasError even when err is non-string / boolean.
+	res, err := c.ProbeGET(ctx, "/proxy/drive/api/v2/errbool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.EnvelopeHasError {
+		t.Fatalf("expected EnvelopeHasError=true for err:true, got %+v", res)
+	}
+	res2, err := c.ProbeGET(ctx, "/proxy/drive/api/v2/err200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res2.EnvelopeHasError || res2.EnvelopeErrCode != "FAILED" || res2.EnvelopeErrMsg != "boom" {
+		t.Fatalf("unexpected ProbeResult for top-level error object: %+v", res2)
+	}
+}
+
+func TestTransportDoesNotBlindlyReplayMutations(t *testing.T) {
+	srv := testnas.New(t)
+	c := newTestClient(t, srv, testnas.DefaultPassword)
+	ctx := context.Background()
+	if err := c.Login(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Expire session so POST gets 401; transport callV1 must NOT replay POST.
+	srv.ExpireSession()
+	err := c.callV1(ctx, http.MethodPost, "/shared", map[string]string{"name": "nope"}, nil)
+	if !IsKind(err, KindAuthFailed) {
+		t.Fatalf("expected KindAuthFailed on 401 POST without transport replay, got %v", err)
+	}
+	if srv.LoginCount() != 1 {
+		t.Fatalf("transport unexpectedly re-logged in on POST: loginCount=%d", srv.LoginCount())
+	}
+
+	// Arbitrary 403 mentioning "csrf" without Code=="ErrCSRF" is NOT a pre-exec CSRF rejection.
+	if c.isPreExecAuthRejection(&Error{Kind: KindAuthFailed, Status: http.StatusForbidden, Code: "FORBIDDEN", Message: "csrf policy denied"}) {
+		t.Fatal("arbitrary 403 mentioning csrf must not be treated as ErrCSRF")
+	}
+	if !c.isPreExecAuthRejection(&Error{Kind: KindAuthFailed, Status: http.StatusForbidden, Code: "ErrCSRF", Message: "CSRF"}) {
+		t.Fatal("expected exact ErrCSRF 403 to be recognized as pre-exec auth rejection")
+	}
+}

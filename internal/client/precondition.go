@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"sort"
-	"strings"
 )
 
 // DriveDigest returns a deterministic SHA-256 digest of a Drive's state for
@@ -41,9 +40,10 @@ func DriveDigest(d Drive) string {
 	})
 }
 
-// NFSDigest returns a deterministic SHA-256 digest of NFSSettings, sorting
-// connections and shared drives so identical NAS configurations always yield
-// the same digest regardless of wire ordering or volatile read-only fields.
+// NFSDigest returns a deterministic SHA-256 digest of NFSSettings, using a
+// strict total order over connections and shared drives so identical NAS
+// configurations always yield the same digest regardless of wire ordering or
+// volatile read-only fields.
 func NFSDigest(n NFSSettings) string {
 	type canonicalShare struct {
 		ID           string `json:"id"`
@@ -61,8 +61,8 @@ func NFSDigest(n NFSSettings) string {
 		shares := make([]canonicalShare, 0, len(c.SharedDrives))
 		for _, sd := range c.SharedDrives {
 			shares = append(shares, canonicalShare{
-				ID:           strings.TrimSpace(sd.ID),
-				Permission:   strings.TrimSpace(sd.Permission),
+				ID:           sd.ID,
+				Permission:   sd.Permission,
 				NoRootSquash: sd.NoRootSquash,
 			})
 		}
@@ -85,7 +85,26 @@ func NFSDigest(n NFSSettings) string {
 		if conns[i].Client != conns[j].Client {
 			return conns[i].Client < conns[j].Client
 		}
-		return !conns[i].Async && conns[j].Async
+		if conns[i].Async != conns[j].Async {
+			return !conns[i].Async && conns[j].Async
+		}
+		a, b := conns[i].SharedDrives, conns[j].SharedDrives
+		minLen := len(a)
+		if len(b) < minLen {
+			minLen = len(b)
+		}
+		for k := 0; k < minLen; k++ {
+			if a[k].ID != b[k].ID {
+				return a[k].ID < b[k].ID
+			}
+			if a[k].Permission != b[k].Permission {
+				return a[k].Permission < b[k].Permission
+			}
+			if a[k].NoRootSquash != b[k].NoRootSquash {
+				return !a[k].NoRootSquash && b[k].NoRootSquash
+			}
+		}
+		return len(a) < len(b)
 	})
 	return canonicalSHA256(struct {
 		Connections []canonicalConn `json:"connections"`

@@ -2,11 +2,15 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
@@ -77,7 +81,7 @@ func TestCreateSharedDrive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.ID != "d-new-projects" || d.Type != "shared" {
+	if d.ID == "" || d.Name != "projects" || d.Type != "shared" {
 		t.Fatalf("drive read back: %+v", d)
 	}
 	creates := srv.Creates()
@@ -267,25 +271,36 @@ func TestCreateSharedDriveAmbiguousWriteReconciles(t *testing.T) {
 		name        string
 		setup       func(*testnas.Server)
 		wantKind    ErrorKind
-		wantCreated string
+		wantCreated bool
+		wantLists   int
 	}{
 		{
 			name:        "502_but_created",
 			setup:       func(s *testnas.Server) { s.FailNextCreateAfterWrite(http.StatusBadGateway) },
 			wantKind:    KindAmbiguousWrite,
-			wantCreated: "d-new-projects",
+			wantCreated: true,
+			wantLists:   2,
 		},
 		{
 			name:        "eof_but_created",
 			setup:       func(s *testnas.Server) { s.FailNextCreateAfterWrite(0) },
 			wantKind:    KindAmbiguousWrite,
-			wantCreated: "d-new-projects",
+			wantCreated: true,
+			wantLists:   2,
 		},
 		{
 			name:        "502_not_created",
 			setup:       func(s *testnas.Server) { s.InjectStatus("/proxy/drive/api/v1/shared", http.StatusBadGateway) },
 			wantKind:    KindUnavailable,
-			wantCreated: "",
+			wantCreated: false,
+			wantLists:   2,
+		},
+		{
+			name:        "429_never_reconciled_as_ambiguous",
+			setup:       func(s *testnas.Server) { s.InjectStatus("/proxy/drive/api/v1/shared", http.StatusTooManyRequests) },
+			wantKind:    KindUnavailable,
+			wantCreated: false,
+			wantLists:   1,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -298,23 +313,204 @@ func TestCreateSharedDriveAmbiguousWriteReconciles(t *testing.T) {
 			if !errors.As(err, &ce) || ce.Kind != tc.wantKind {
 				t.Fatalf("expected kind %q, got %v", tc.wantKind, err)
 			}
-			if ce.CreatedID != tc.wantCreated {
-				t.Fatalf("CreatedID = %q, want %q", ce.CreatedID, tc.wantCreated)
+			if tc.wantCreated {
+				var wantID string
+				for _, dr := range srv.Drives() {
+					if dr.Name == "projects" && dr.Type == "shared" {
+						wantID = dr.ID
+					}
+				}
+				if wantID == "" || ce.CreatedID != wantID {
+					t.Fatalf("CreatedID = %q, want %q", ce.CreatedID, wantID)
+				}
+				if !strings.Contains(ce.Detail, "import") {
+					t.Fatalf("expected import guidance in Detail, got %q", ce.Detail)
+				}
+			} else if ce.CreatedID != "" {
+				t.Fatalf("expected empty CreatedID, got %q", ce.CreatedID)
 			}
-			if tc.wantCreated != "" && !strings.Contains(ce.Detail, "import") {
-				t.Fatalf("expected import guidance in Detail, got %q", ce.Detail)
-			}
-			// Exactly 2 ListDrives calls: 1 pre-flight + 1 reconciliation check.
 			listCalls := 0
 			for _, req := range srv.Requests() {
 				if req.Method == http.MethodGet && req.Path == "/proxy/drive/api/v1/drives" {
 					listCalls++
 				}
 			}
-			if listCalls != 2 {
-				t.Fatalf("expected exactly 2 ListDrives calls (pre-flight + 1 check), got %d", listCalls)
+			if listCalls != tc.wantLists {
+				t.Fatalf("expected %d ListDrives calls, got %d", tc.wantLists, listCalls)
 			}
 		})
+	}
+}
+
+func TestListDrivesInventoryValidationAndRoute404(t *testing.T) {
+	// Route-level HTTP 404 on /drives must NOT match ErrDriveNotFound.
+	srv404 := testnas.New(t)
+	srv404.InjectStatus("/proxy/drive/api/v1/drives", http.StatusNotFound)
+	c404 := newTestClient(t, srv404, testnas.DefaultPassword)
+	_, err := c404.LookupDriveByID(context.Background(), "d-media", "Media")
+	if !IsKind(err, KindNotFound) {
+		t.Fatalf("expected KindNotFound for HTTP 404 on /drives, got %v", err)
+	}
+	if errors.Is(err, ErrDriveNotFound) {
+		t.Fatal("HTTP 404 on /drives inventory route must NOT match ErrDriveNotFound")
+	}
+
+	// Empty drive ID rejected with KindContractDrift.
+	srvEmpty := testnas.New(t)
+	srvEmpty.InjectRawBody("/proxy/drive/api/v1/drives", http.StatusOK, `{"drives":[{"id":"","name":"bad","type":"shared"}]}`)
+	cEmpty := newTestClient(t, srvEmpty, testnas.DefaultPassword)
+	if _, err := cEmpty.ListDrives(context.Background()); !IsKind(err, KindContractDrift) {
+		t.Fatalf("expected KindContractDrift for empty drive ID, got %v", err)
+	}
+
+	// Duplicate drive ID rejected with KindContractDrift.
+	srvDup := testnas.New(t)
+	srvDup.InjectRawBody("/proxy/drive/api/v1/drives", http.StatusOK, `{"drives":[{"id":"d-1","name":"A","type":"shared"},{"id":"d-1","name":"B","type":"shared"}]}`)
+	cDup := newTestClient(t, srvDup, testnas.DefaultPassword)
+	if _, err := cDup.ListDrives(context.Background()); !IsKind(err, KindContractDrift) {
+		t.Fatalf("expected KindContractDrift for duplicate drive ID, got %v", err)
+	}
+}
+
+func TestRenameCurrentNameSafety(t *testing.T) {
+	// Unsafe current name containing "/" or ".." is rejected with KindContractDrift.
+	for _, badName := range []string{"../etc", "a/b", `a\b`, "."} {
+		srv := testnas.New(t, testnas.WithDrives([]testnas.Drive{
+			{ID: "d-bad", Name: badName, Type: "shared", Status: "active", NFSIsolated: testnas.BoolPtr(false)},
+		}))
+		c := newTestClient(t, srv, testnas.DefaultPassword)
+		if err := c.RenameSharedDrive(context.Background(), "d-bad", "SafeName"); !IsKind(err, KindContractDrift) {
+			t.Fatalf("current name %q: expected KindContractDrift, got %v", badName, err)
+		}
+		if len(srv.Renames()) != 0 {
+			t.Fatalf("PATCH sent for unsafe current name %q", badName)
+		}
+	}
+
+	// Duplicate current name among shared drives is rejected with KindConflict.
+	srvDup := testnas.New(t, testnas.WithDrives([]testnas.Drive{
+		{ID: "d-1", Name: "Shared", Type: "shared", Status: "active", NFSIsolated: testnas.BoolPtr(false)},
+		{ID: "d-2", Name: "shared", Type: "shared", Status: "active", NFSIsolated: testnas.BoolPtr(false)},
+	}))
+	cDup := newTestClient(t, srvDup, testnas.DefaultPassword)
+	var ce *Error
+	err := cDup.RenameSharedDrive(context.Background(), "d-1", "UniqueName")
+	if !errors.As(err, &ce) || ce.Kind != KindConflict || ce.ConflictingID != "d-2" {
+		t.Fatalf("expected KindConflict with ConflictingID=d-2, got %v", err)
+	}
+	if len(srvDup.Renames()) != 0 {
+		t.Fatal("PATCH sent despite duplicate current name")
+	}
+}
+
+func TestCreateAmbiguousReconciliationFailurePreservesAmbiguousWrite(t *testing.T) {
+	// End-to-end: preflight GET /drives succeeds, POST /shared returns 502,
+	// and reconciliation GET /drives returns 503 -> must return KindAmbiguousWrite.
+	var listCalls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/auth/login":
+			http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "s1", Path: "/"})
+			w.Header().Set("X-CSRF-Token", "c1")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{}`)
+		case r.URL.Path == "/proxy/drive/api/v1/drives" && r.Method == http.MethodGet:
+			if listCalls.Add(1) == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"drives": []Drive{
+					{ID: "d-media", Name: "Media", Type: "shared", Status: "active", NFSIsolated: ptr(false), StoragePoolID: "pool-1"},
+				}})
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case r.URL.Path == "/proxy/drive/api/v1/shared" && r.Method == http.MethodPost:
+			w.WriteHeader(http.StatusBadGateway)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	c, err := New(Config{URL: srv.URL, Username: "u", Password: "p", InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.CreateSharedDrive(context.Background(), "projects", "pool-1")
+	if !IsKind(err, KindAmbiguousWrite) {
+		t.Fatalf("expected KindAmbiguousWrite when reconciliation GET fails, got %v", err)
+	}
+	if !IsKind(err, KindUnavailable) {
+		t.Fatalf("expected wrapped KindUnavailable in chain, got %v", err)
+	}
+
+	// Verify matchCreatedDrive rejects preflight IDs, wrong pools, and duplicate matches.
+	preflight := map[string]bool{"d-existing": true}
+	if _, found, err := matchCreatedDrive([]Drive{
+		{ID: "d-existing", Name: "projects", Type: "shared", StoragePoolID: "pool-1"},
+		{ID: "d-wrong-pool", Name: "projects", Type: "shared", StoragePoolID: "pool-2"},
+	}, preflight, "projects", "pool-1"); err != nil || found {
+		t.Fatalf("expected no match for preflight ID / wrong pool, got found=%v err=%v", found, err)
+	}
+	if _, _, err := matchCreatedDrive([]Drive{
+		{ID: "d-new-1", Name: "projects", Type: "shared", StoragePoolID: "pool-1"},
+		{ID: "d-new-2", Name: "projects", Type: "shared", StoragePoolID: "pool-1"},
+	}, preflight, "projects", "pool-1"); !IsKind(err, KindContractDrift) {
+		t.Fatalf("expected KindContractDrift for duplicate newly created drives, got %v", err)
+	}
+}
+
+func TestRenameGuardedAuthRetryRechecksDigest(t *testing.T) {
+	// If PATCH returns 401 (expired session) and the drive mutated on the NAS
+	// before re-attempting, RenameSharedDriveWithOptions must abort with
+	// KindPreconditionFailed instead of replaying a stale PATCH.
+	var (
+		mu         sync.Mutex
+		quota      int64 = -1
+		patchCalls int
+	)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.URL.Path == "/api/auth/login":
+			http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "s-fresh", Path: "/"})
+			w.Header().Set("X-CSRF-Token", "c-fresh")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{}`)
+		case r.URL.Path == "/proxy/drive/api/v1/drives" && r.Method == http.MethodGet:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"drives": []Drive{
+				{ID: "d-1", Name: "Media", Type: "shared", Status: "active", Quota: quota, NFSIsolated: ptr(false), StoragePoolID: "pool-1"},
+			}})
+		case strings.HasPrefix(r.URL.Path, "/proxy/drive/api/v1/shared/") && r.Method == http.MethodPatch:
+			patchCalls++
+			// First PATCH sees expired session AND concurrent external drift on NAS.
+			quota = 999999
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	c, err := New(Config{URL: srv.URL, Username: "u", Password: "p", InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	d, err := c.DriveByID(ctx, "d-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.RenameSharedDriveWithOptions(ctx, "d-1", "Media2", DriveDigest(d))
+	if !IsKind(err, KindPreconditionFailed) {
+		t.Fatalf("expected KindPreconditionFailed when NAS mutated before guarded retry, got %v", err)
+	}
+	mu.Lock()
+	gotPatches := patchCalls
+	mu.Unlock()
+	if gotPatches != 1 {
+		t.Fatalf("expected exactly 1 PATCH before precondition abort, got %d", gotPatches)
 	}
 }
 

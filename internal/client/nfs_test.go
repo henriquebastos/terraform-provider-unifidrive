@@ -165,9 +165,9 @@ func TestFailedReadNoPatch(t *testing.T) {
 		for _, target := range []string{"nfs", "drives"} {
 			srv := testnas.New(t)
 			if target == "nfs" {
-				srv.InjectRawBody("/proxy/drive/api/v1/services/nfs/advanced-settings", http.StatusOK, body)
+				srv.InjectMethodRawBody(http.MethodGet, "/proxy/drive/api/v1/services/nfs/advanced-settings", http.StatusOK, body)
 			} else {
-				srv.InjectRawBody("/proxy/drive/api/v1/drives", http.StatusOK, body)
+				srv.InjectMethodRawBody(http.MethodGet, "/proxy/drive/api/v1/drives", http.StatusOK, body)
 			}
 			c := newTestClient(t, srv, testnas.DefaultPassword)
 			_, err := c.ApplyNFS(context.Background(), []DeclaredClient{
@@ -178,6 +178,11 @@ func TestFailedReadNoPatch(t *testing.T) {
 			}
 			if len(srv.Patches()) != 0 {
 				t.Fatalf("%s, body %q: PATCH sent", target, body)
+			}
+			for _, req := range srv.Requests() {
+				if req.Method == http.MethodPatch {
+					t.Fatalf("%s, body %q: unexpected PATCH request recorded: %+v", target, body, req)
+				}
 			}
 		}
 	}
@@ -330,5 +335,39 @@ func TestConcurrentApplyNFSRaceSafe(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatal(err)
+	}
+}
+
+func TestReadNFSInventoryValidation(t *testing.T) {
+	invalidBodies := []struct {
+		name string
+		body string
+	}{
+		{"empty_client", `{"err":null,"type":"single","data":{"connections":[{"client":" ","async":false,"sharedDrives":[]}]}}`},
+		{"duplicate_client", `{"err":null,"type":"single","data":{"connections":[{"client":"192.0.2.10","sharedDrives":[]},{"client":" 192.0.2.10 ","sharedDrives":[]}]}}`},
+		{"null_shared_drives", `{"err":null,"type":"single","data":{"connections":[{"client":"192.0.2.10","sharedDrives":null}]}}`},
+		{"missing_shared_drives", `{"err":null,"type":"single","data":{"connections":[{"client":"192.0.2.10"}]}}`},
+		{"empty_share_id", `{"err":null,"type":"single","data":{"connections":[{"client":"192.0.2.10","sharedDrives":[{"id":"","permission":"rw"}]}]}}`},
+		{"bad_share_perm", `{"err":null,"type":"single","data":{"connections":[{"client":"192.0.2.10","sharedDrives":[{"id":"d-media","permission":"admin"}]}]}}`},
+	}
+	for _, tc := range invalidBodies {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := testnas.New(t)
+			srv.InjectRawBody("/proxy/drive/api/v1/services/nfs/advanced-settings", http.StatusOK, tc.body)
+			c := newTestClient(t, srv, testnas.DefaultPassword)
+			if _, err := c.ReadNFS(context.Background()); !IsKind(err, KindContractDrift) {
+				t.Fatalf("%s: expected KindContractDrift, got %v", tc.name, err)
+			}
+		})
+	}
+
+	// Explicitly empty sharedDrives [] on a client is valid and preserved.
+	srvOK := testnas.New(t)
+	srvOK.InjectRawBody("/proxy/drive/api/v1/services/nfs/advanced-settings", http.StatusOK,
+		`{"err":null,"type":"single","data":{"connections":[{"client":"192.0.2.10","async":false,"sharedDrives":[]}]}}`)
+	cOK := newTestClient(t, srvOK, testnas.DefaultPassword)
+	got, err := cOK.ReadNFS(context.Background())
+	if err != nil || len(got.Connections) != 1 || got.Connections[0].SharedDrives == nil || len(got.Connections[0].SharedDrives) != 0 {
+		t.Fatalf("expected explicitly empty sharedDrives [] to be accepted, got %+v, %v", got, err)
 	}
 }

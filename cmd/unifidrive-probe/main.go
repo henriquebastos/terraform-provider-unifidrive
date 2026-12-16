@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -38,6 +39,24 @@ const (
 	envTimeout            = "UNIFIDRIVE_TIMEOUT"
 )
 
+const usageText = `Usage: unifidrive-probe [flags]
+
+Strictly read-only UniFi Drive / UniFi OS contract probe.
+
+Flags:
+  --out <dir>         output directory for redacted JSON fixtures and summaries (default "./probe-output")
+  --redact-ips        redact IP addresses in captured JSON fixtures and summaries (default true)
+  --timeout <dur>     per-request timeout (5s..300s, overrides UNIFIDRIVE_TIMEOUT)
+  --version           print version information and exit
+
+Environment:
+  UNIFIDRIVE_URL
+  UNIFIDRIVE_USERNAME / UNIFIDRIVE_PASSWORD  (or UNIFIDRIVE_API_KEY)
+  UNIFIDRIVE_CA_CERT_FILE                    (or UNIFIDRIVE_CA_CERT_PEM)
+  UNIFIDRIVE_INSECURE_SKIP_VERIFY
+  UNIFIDRIVE_TIMEOUT
+`
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -46,7 +65,9 @@ func main() {
 
 func run(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("unifidrive-probe", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	// Suppress flag package stderr output so invalid flag values (which could
+	// contain secrets accidentally passed on the CLI) are never echoed.
+	fs.SetOutput(io.Discard)
 
 	var (
 		outDir      string
@@ -60,10 +81,15 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	fs.BoolVar(&showVersion, "version", false, "print version information and exit")
 
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			_, _ = io.WriteString(stderr, usageText)
+			return 2
+		}
+		_, _ = io.WriteString(stderr, "invalid command-line flags (run with --help for usage)\n")
 		return 2
 	}
 	if fs.NArg() > 0 {
-		_, _ = fmt.Fprintf(stderr, "unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		_, _ = fmt.Fprintf(stderr, "unexpected positional arguments (count=%d; run with --help for usage)\n", fs.NArg())
 		return 2
 	}
 	if showVersion {
@@ -71,7 +97,14 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return 0
 	}
 
-	cfg, err := buildClientConfig(getenv, timeoutFlag)
+	timeoutSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "timeout" {
+			timeoutSet = true
+		}
+	})
+
+	cfg, err := buildClientConfig(getenv, timeoutFlag, timeoutSet)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "configuration error: %v\n", err)
 		return 1
@@ -114,7 +147,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	return 0
 }
 
-func buildClientConfig(getenv func(string) string, timeoutOverride time.Duration) (client.Config, error) {
+func buildClientConfig(getenv func(string) string, timeoutOverride time.Duration, timeoutSet bool) (client.Config, error) {
 	cfg := client.Config{
 		URL:      strings.TrimSpace(getenv(envURL)),
 		Username: strings.TrimSpace(getenv(envUsername)),
@@ -130,7 +163,7 @@ func buildClientConfig(getenv func(string) string, timeoutOverride time.Duration
 	if caFile != "" {
 		data, err := os.ReadFile(filepath.Clean(caFile)) //nolint:gosec // user-configured CA certificate path
 		if err != nil {
-			return client.Config{}, fmt.Errorf("read %s: %w", envCACertFile, err)
+			return client.Config{}, fmt.Errorf("failed to read CA certificate file configured in %s", envCACertFile)
 		}
 		cfg.CAPEM = data
 	} else if caPEM != "" {
@@ -140,17 +173,23 @@ func buildClientConfig(getenv func(string) string, timeoutOverride time.Duration
 	if rawInsecure := strings.TrimSpace(getenv(envInsecureSkipVerify)); rawInsecure != "" {
 		v, err := strconv.ParseBool(rawInsecure)
 		if err != nil {
-			return client.Config{}, fmt.Errorf("invalid %s value %q: %w", envInsecureSkipVerify, rawInsecure, err)
+			return client.Config{}, fmt.Errorf("invalid boolean value for %s", envInsecureSkipVerify)
 		}
 		cfg.InsecureSkipVerify = v
 	}
 
-	if timeoutOverride > 0 {
+	if timeoutSet {
+		if timeoutOverride < client.MinTimeout || timeoutOverride > client.MaxTimeout {
+			return client.Config{}, fmt.Errorf("--timeout must be between %s and %s", client.MinTimeout, client.MaxTimeout)
+		}
 		cfg.Timeout = timeoutOverride
 	} else if rawTimeout := strings.TrimSpace(getenv(envTimeout)); rawTimeout != "" {
 		d, err := time.ParseDuration(rawTimeout)
 		if err != nil {
-			return client.Config{}, fmt.Errorf("invalid %s value %q: %w", envTimeout, rawTimeout, err)
+			return client.Config{}, fmt.Errorf("invalid duration value for %s", envTimeout)
+		}
+		if d < client.MinTimeout || d > client.MaxTimeout {
+			return client.Config{}, fmt.Errorf("%s must be between %s and %s", envTimeout, client.MinTimeout, client.MaxTimeout)
 		}
 		cfg.Timeout = d
 	}
