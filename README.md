@@ -33,31 +33,42 @@ Ubiquiti Inc. "UniFi" is a trademark of Ubiquiti Inc.
 
 The provider protects your data first:
 
+- **Fail-closed refresh.** If a tracked `unifidrive_shared_drive` disappears
+  from the NAS or another drive takes the same name under a different ID,
+  `Read` keeps the resource in state and fails with explicit recovery guidance
+  (`removed { lifecycle { destroy = false } }`, `state rm`, or `import`) instead
+  of silently proposing an empty recreate.
 - **No deletion, ever.** Removing a `unifidrive_shared_drive` block only
-  removes it from the Terraform state. Deleting a shared drive deletes its
-  data: do it yourself in the UniFi Drive web application.
-- **Rename is opt-in.** A rename also changes the NFS export path and breaks
-  existing mounts. It is refused at plan time unless `allow_rename = true`.
+  removes it from state. Deleting a shared drive deletes its data: do it
+  yourself in the UniFi Drive web application.
+- **TOCTOU precondition checks.** Planned updates capture a canonical SHA-256
+  digest of the live drive or NFS state and abort before mutating the NAS if
+  the target changed between `plan` and `apply`.
+- **Rename is opt-in.** A rename also changes the NFS export path and
+  SMB/Time Machine paths, breaking existing mounts. It is refused at plan time
+  unless `allow_rename = true`, and warns with affected NFS clients.
 - **The NFS list is replaced as a whole** by the NAS on each write. The
-  provider reads the NAS during the plan, and refuses any plan that would
-  remove a client that exists on the NAS but is missing from your code.
+  provider reads the NAS during the plan (even when share IDs are unknown) and
+  refuses any plan that would remove an existing client unless it is explicitly
+  listed in `allow_client_removal`.
 - **The NFS "Isolated" mode is never sent.** On a shared drive, this mode is
   permanent. The provider copies the current state of each drive and never
   changes it.
 - **Strict name rules.** Shared drive names are checked at plan time with the
   same rules as the Drive web application (no hyphen, no space, 63 bytes at
   most, no reserved system name).
-- Only the fields the provider manages are sent (allow list). The password
-  never appears in errors or logs.
+- Only the fields the provider manages are sent (allow list). Passwords, API
+  keys, cookies, and tokens are redacted from errors and diagnostics.
 
 ## Requirements
 
-- [Terraform](https://developer.hashicorp.com/terraform/downloads) >= 1.11
-  ([OpenTofu](https://opentofu.org/) is expected to work, but is not tested)
+- [OpenTofu](https://opentofu.org/) >= 1.11 (primary target) or
+  [Terraform](https://developer.hashicorp.com/terraform/downloads) >= 1.11
 - A UniFi NAS with the UniFi Drive application (tested: UNAS Pro, UniFi OS
   6.0.20)
 - A **local** UniFi OS account with the Drive admin role only, **without MFA**
-  (the API key of UniFi OS is not accepted by Drive)
+  (Drive v1 endpoints do not accept UniFi OS API keys; `api_key` fails closed
+  with an explicit diagnostic on session-only routes)
 - [Go](https://go.dev/doc/install) (see `go.mod`) to build from source
 
 ## Installation
@@ -70,14 +81,15 @@ cd terraform-provider-unifidrive
 go install .
 ```
 
-Then point Terraform to the binary with a
-[development override](https://developer.hashicorp.com/terraform/cli/config/config-file#development-overrides-for-provider-developers)
-in your CLI configuration (for example `~/.terraformrc`):
+Then point OpenTofu (`~/.tofurc`) or Terraform (`~/.terraformrc`) to the binary
+with a
+[development override](https://opentofu.org/docs/cli/config/config-file/#development-overrides-for-provider-developers):
 
 ```hcl
 provider_installation {
   dev_overrides {
-    "registry.opentofu.org/henriquebastos/unifidrive" = "/path/to/your/go/bin"
+    "registry.opentofu.org/henriquebastos/unifidrive"  = "/path/to/your/go/bin"
+    "registry.terraform.io/henriquebastos/unifidrive"  = "/path/to/your/go/bin"
   }
   direct {}
 }
@@ -131,8 +143,8 @@ import {
 | UniFi OS | 6.0.20 |
 | UniFi Drive web application | 4.6.4 |
 | Hardware | UNAS Pro |
+| OpenTofu | 1.11, 1.12 (CI & local) |
 | Terraform | 1.11, 1.13, 1.14 (CI) |
-| OpenTofu | not tested |
 
 Other versions may work, but are not tested. Please open an issue with your
 versions if something breaks.
@@ -151,11 +163,13 @@ versions if something breaks.
 ## Development
 
 ```shell
-make build      # build the provider
-make test       # unit tests with the race detector (fake NAS, no hardware)
-make lint       # golangci-lint
-make generate   # format examples and regenerate docs/ with tfplugindocs
-make testacc    # acceptance tests against a real NAS (TF_ACC=1, read-only)
+make build         # build the provider
+make test-tofu     # unit & provider tests with OpenTofu and race detector (offline testnas)
+make test-upgrade  # OpenTofu/Terraform CLI E2E tests (TOCTOU, upstream v0 upgrade, exit codes)
+make lint          # golangci-lint
+make generate      # format examples and regenerate docs/ with tfplugindocs
+make probe         # run read-only endpoint discovery probe against a NAS
+make test-acc      # acceptance tests against a real NAS (TF_ACC=1, read-only)
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). To report a vulnerability, see

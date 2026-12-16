@@ -1,4 +1,4 @@
-// Package provider exposes the UniFi Drive client to Terraform.
+// Package provider exposes the UniFi Drive client to OpenTofu and Terraform.
 //
 // Data sources (read-only): unifidrive_drives, unifidrive_nfs_clients.
 // Resources: unifidrive_nfs_clients (the whole NFS client list) and
@@ -9,12 +9,16 @@ import (
 	"context"
 	"os"
 	"strconv"
+	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
@@ -24,9 +28,16 @@ import (
 const (
 	envURL                = "UNIFIDRIVE_URL"
 	envUsername           = "UNIFIDRIVE_USERNAME"
-	envPassword           = "UNIFIDRIVE_PASSWORD" //nolint:gosec // G101: an environment variable name, not a credential.
+	envPassword           = "UNIFIDRIVE_PASSWORD" //nolint:gosec // G101: environment variable name, not a credential.
+	envAPIKey             = "UNIFIDRIVE_API_KEY"  //nolint:gosec // G101: environment variable name, not a credential.
 	envCACertFile         = "UNIFIDRIVE_CA_CERT_FILE"
+	envCACertPEM          = "UNIFIDRIVE_CA_CERT_PEM"
 	envInsecureSkipVerify = "UNIFIDRIVE_INSECURE_SKIP_VERIFY"
+	envTimeoutSeconds     = "UNIFIDRIVE_TIMEOUT_SECONDS"
+
+	minTimeoutSeconds     = int64(client.MinTimeout / time.Second)
+	maxTimeoutSeconds     = int64(client.MaxTimeout / time.Second)
+	defaultTimeoutSeconds = int64(client.DefaultTimeout / time.Second)
 )
 
 var _ provider.Provider = (*unifiDriveProvider)(nil)
@@ -42,8 +53,11 @@ type providerModel struct {
 	URL                types.String `tfsdk:"url"`
 	Username           types.String `tfsdk:"username"`
 	Password           types.String `tfsdk:"password"`
+	APIKey             types.String `tfsdk:"api_key"`
 	CACertFile         types.String `tfsdk:"ca_cert_file"`
+	CACertPEM          types.String `tfsdk:"ca_cert_pem"`
 	InsecureSkipVerify types.Bool   `tfsdk:"insecure_skip_verify"`
+	TimeoutSeconds     types.Int64  `tfsdk:"timeout_seconds"`
 }
 
 func (p *unifiDriveProvider) Metadata(_ context.Context, _ provider.MetadataRequest, r *provider.MetadataResponse) {
@@ -54,23 +68,72 @@ func (p *unifiDriveProvider) Metadata(_ context.Context, _ provider.MetadataRequ
 func (p *unifiDriveProvider) Schema(_ context.Context, _ provider.SchemaRequest, r *provider.SchemaResponse) {
 	const (
 		descProvider = "Manages the shared drives and NFS permissions of a UniFi Drive NAS through the private, " +
-			"undocumented API of the UniFi Drive web application, using the session of a local UniFi OS account. " +
-			"The API may change with any firmware update."
-		descURL      = "Base URL of the NAS, for example `https://192.0.2.10`. Must use HTTPS. Can also be set with the `UNIFIDRIVE_URL` environment variable."
-		descUsername = "Local UniFi OS account used to log in. Use a dedicated account that is an administrator of the Drive application only, without MFA. Can also be set with the `UNIFIDRIVE_USERNAME` environment variable."
-		descPassword = "Password of the account. Prefer the `UNIFIDRIVE_PASSWORD` environment variable over writing it in a `.tf` file."
-		descCA       = "Path to a PEM file with the certificate authority that signs the NAS certificate. Defaults to the system trust store. Can also be set with the `UNIFIDRIVE_CA_CERT_FILE` environment variable."
-		descInsecure = "Skip verification of the NAS TLS certificate. Not recommended: prefer `ca_cert_file`. Can also be set with the `UNIFIDRIVE_INSECURE_SKIP_VERIFY` environment variable (`true` or `1`). Defaults to `false`."
+			"undocumented API of the UniFi Drive web application, using the session of a local UniFi OS account " +
+			"(or an API key on supported v2 endpoints). The API may change with any firmware update."
+		descURL      = "Base URL of the NAS, for example `https://192.0.2.10`. Must use HTTPS and specify an origin only. Can also be set with the `UNIFIDRIVE_URL` environment variable."
+		descUsername = "Local UniFi OS account used to log in. Use a dedicated account that is an administrator of the Drive application only, without MFA. Mutually exclusive with `api_key`. Can also be set with the `UNIFIDRIVE_USERNAME` environment variable."
+		descPassword = "Password of the account. Prefer the `UNIFIDRIVE_PASSWORD` environment variable over writing it in a `.tf` file. Mutually exclusive with `api_key`."
+		descAPIKey   = "UniFi OS API key (`X-API-KEY`) for read-only v2 endpoints that accept it. Mutually exclusive with `username` and `password`. Drive v1 endpoints require a local session and fail explicitly with an unsupported-auth diagnostic when using `api_key`. Can also be set with the `UNIFIDRIVE_API_KEY` environment variable."
+		descCAFile   = "Path to a PEM file with the certificate authority that signs the NAS certificate. Mutually exclusive with `ca_cert_pem`. Defaults to the system trust store. Can also be set with the `UNIFIDRIVE_CA_CERT_FILE` environment variable."
+		descCAPEM    = "Inline PEM-encoded certificate authority bundle that signs the NAS certificate. Mutually exclusive with `ca_cert_file`. Defaults to the system trust store. Can also be set with the `UNIFIDRIVE_CA_CERT_PEM` environment variable."
+		descInsecure = "Skip verification of the NAS TLS certificate. Not recommended: prefer `ca_cert_file` or `ca_cert_pem`. Emits a warning when enabled. Can also be set with the `UNIFIDRIVE_INSECURE_SKIP_VERIFY` environment variable (`true` or `1`). Defaults to `false`."
+		descTimeout  = "Per-request HTTP timeout in seconds (between 5 and 300). Defaults to `30`. Can also be set with the `UNIFIDRIVE_TIMEOUT_SECONDS` environment variable."
 	)
 	r.Schema = schema.Schema{
 		Description:         descProvider,
 		MarkdownDescription: descProvider,
 		Attributes: map[string]schema.Attribute{
-			"url":                  schema.StringAttribute{Optional: true, Description: descURL, MarkdownDescription: descURL},
-			"username":             schema.StringAttribute{Optional: true, Description: descUsername, MarkdownDescription: descUsername},
-			"password":             schema.StringAttribute{Optional: true, Sensitive: true, Description: descPassword, MarkdownDescription: descPassword},
-			"ca_cert_file":         schema.StringAttribute{Optional: true, Description: descCA, MarkdownDescription: descCA},
-			"insecure_skip_verify": schema.BoolAttribute{Optional: true, Description: descInsecure, MarkdownDescription: descInsecure},
+			"url": schema.StringAttribute{
+				Optional:            true,
+				Description:         descURL,
+				MarkdownDescription: descURL,
+			},
+			"username": schema.StringAttribute{
+				Optional:            true,
+				Description:         descUsername,
+				MarkdownDescription: descUsername,
+			},
+			"password": schema.StringAttribute{
+				Optional:            true,
+				Sensitive:           true,
+				Description:         descPassword,
+				MarkdownDescription: descPassword,
+			},
+			"api_key": schema.StringAttribute{
+				Optional:            true,
+				Sensitive:           true,
+				Description:         descAPIKey,
+				MarkdownDescription: descAPIKey,
+				Validators: []validator.String{
+					stringvalidator.ConflictsWith(path.MatchRoot("username"), path.MatchRoot("password")),
+				},
+			},
+			"ca_cert_file": schema.StringAttribute{
+				Optional:            true,
+				Description:         descCAFile,
+				MarkdownDescription: descCAFile,
+			},
+			"ca_cert_pem": schema.StringAttribute{
+				Optional:            true,
+				Description:         descCAPEM,
+				MarkdownDescription: descCAPEM,
+				Validators: []validator.String{
+					stringvalidator.ConflictsWith(path.MatchRoot("ca_cert_file")),
+				},
+			},
+			"insecure_skip_verify": schema.BoolAttribute{
+				Optional:            true,
+				Description:         descInsecure,
+				MarkdownDescription: descInsecure,
+			},
+			"timeout_seconds": schema.Int64Attribute{
+				Optional:            true,
+				Description:         descTimeout,
+				MarkdownDescription: descTimeout,
+				Validators: []validator.Int64{
+					int64validator.Between(minTimeoutSeconds, maxTimeoutSeconds),
+				},
+			},
 		},
 	}
 }
@@ -90,7 +153,14 @@ func (p *unifiDriveProvider) Configure(ctx context.Context, req provider.Configu
 	}
 	// A value still unknown (computed later) must not silently fall back to
 	// the environment variable.
-	for name, v := range map[string]types.String{"url": m.URL, "username": m.Username, "password": m.Password, "ca_cert_file": m.CACertFile} {
+	for name, v := range map[string]types.String{
+		"url":          m.URL,
+		"username":     m.Username,
+		"password":     m.Password,
+		"api_key":      m.APIKey,
+		"ca_cert_file": m.CACertFile,
+		"ca_cert_pem":  m.CACertPEM,
+	} {
 		if v.IsUnknown() {
 			r.Diagnostics.AddAttributeError(path.Root(name), "Unknown value", "The value of "+name+" must be known at plan time.")
 		}
@@ -98,38 +168,92 @@ func (p *unifiDriveProvider) Configure(ctx context.Context, req provider.Configu
 	if m.InsecureSkipVerify.IsUnknown() {
 		r.Diagnostics.AddAttributeError(path.Root("insecure_skip_verify"), "Unknown value", "The value of insecure_skip_verify must be known at plan time.")
 	}
+	if m.TimeoutSeconds.IsUnknown() {
+		r.Diagnostics.AddAttributeError(path.Root("timeout_seconds"), "Unknown value", "The value of timeout_seconds must be known at plan time.")
+	}
 	if r.Diagnostics.HasError() {
 		return
 	}
+
 	insecure := m.InsecureSkipVerify.ValueBool()
 	if m.InsecureSkipVerify.IsNull() {
 		if v := os.Getenv(envInsecureSkipVerify); v != "" {
 			b, err := strconv.ParseBool(v)
 			if err != nil {
 				r.Diagnostics.AddAttributeError(path.Root("insecure_skip_verify"), "Invalid environment variable",
-					envInsecureSkipVerify+" must be true, false, 1 or 0, got "+strconv.Quote(v)+".")
+					envInsecureSkipVerify+" must be a valid boolean (true, false, 1, or 0).")
 				return
 			}
 			insecure = b
 		}
 	}
-	cfg := client.Config{
-		URL:                stringOrEnv(m.URL, envURL),
-		Username:           stringOrEnv(m.Username, envUsername),
-		Password:           stringOrEnv(m.Password, envPassword),
-		InsecureSkipVerify: insecure,
+	if insecure {
+		r.Diagnostics.AddAttributeWarning(
+			path.Root("insecure_skip_verify"),
+			"TLS certificate verification disabled",
+			"insecure_skip_verify is enabled; the NAS TLS certificate will not be verified. Prefer ca_cert_file or ca_cert_pem instead.",
+		)
 	}
-	if f := stringOrEnv(m.CACertFile, envCACertFile); f != "" {
-		pem, err := os.ReadFile(f) //nolint:gosec // path chosen by the user
-		if err != nil {
-			r.Diagnostics.AddAttributeError(path.Root("ca_cert_file"), "Unreadable CA certificate", err.Error())
+
+	timeoutSecs := defaultTimeoutSeconds
+	if !m.TimeoutSeconds.IsNull() {
+		timeoutSecs = m.TimeoutSeconds.ValueInt64()
+	} else if v := os.Getenv(envTimeoutSeconds); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < minTimeoutSeconds || n > maxTimeoutSeconds {
+			r.Diagnostics.AddAttributeError(path.Root("timeout_seconds"), "Invalid environment variable",
+				envTimeoutSeconds+" must be an integer between "+strconv.FormatInt(minTimeoutSeconds, 10)+" and "+strconv.FormatInt(maxTimeoutSeconds, 10)+".")
 			return
 		}
-		cfg.CAPEM = pem
+		timeoutSecs = n
 	}
+
+	username := stringOrEnv(m.Username, envUsername)
+	password := stringOrEnv(m.Password, envPassword)
+	apiKey := stringOrEnv(m.APIKey, envAPIKey)
+	if (username != "" || password != "") && apiKey != "" {
+		r.Diagnostics.AddAttributeError(
+			path.Root("api_key"),
+			"Conflicting authentication configuration",
+			"api_key (or "+envAPIKey+") is mutually exclusive with username/password (or "+envUsername+"/"+envPassword+").",
+		)
+		return
+	}
+
+	caFile := stringOrEnv(m.CACertFile, envCACertFile)
+	caPEM := stringOrEnv(m.CACertPEM, envCACertPEM)
+	if caFile != "" && caPEM != "" {
+		r.Diagnostics.AddAttributeError(
+			path.Root("ca_cert_pem"),
+			"Conflicting CA certificate configuration",
+			"ca_cert_pem (or "+envCACertPEM+") is mutually exclusive with ca_cert_file (or "+envCACertFile+").",
+		)
+		return
+	}
+
+	cfg := client.Config{
+		URL:                stringOrEnv(m.URL, envURL),
+		Username:           username,
+		Password:           password,
+		APIKey:             apiKey,
+		InsecureSkipVerify: insecure,
+		Timeout:            time.Duration(timeoutSecs) * time.Second,
+	}
+	switch {
+	case caFile != "":
+		pemBytes, err := os.ReadFile(caFile) //nolint:gosec // path chosen by the user
+		if err != nil {
+			r.Diagnostics.AddAttributeError(path.Root("ca_cert_file"), "Unreadable CA certificate", redactDiagText(err.Error()))
+			return
+		}
+		cfg.CAPEM = pemBytes
+	case caPEM != "":
+		cfg.CAPEM = []byte(caPEM)
+	}
+
 	c, err := client.New(cfg)
 	if err != nil {
-		r.Diagnostics.AddError("Incomplete UniFi Drive configuration", err.Error())
+		r.Diagnostics.AddError("Incomplete UniFi Drive configuration", redactDiagText(err.Error()))
 		return
 	}
 	r.DataSourceData = c

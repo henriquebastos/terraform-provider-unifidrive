@@ -1,13 +1,21 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
 )
 
 // The initial state of the fake NAS, written in HCL: importing it must give
@@ -21,9 +29,9 @@ resource "unifidrive_nfs_clients" "all" {
 }
 `
 
-func patchCountIs(f *fakeNAS, want int) resource.TestCheckFunc {
+func patchCountIs(srv *testnas.Server, want int) resource.TestCheckFunc {
 	return func(*terraform.State) error {
-		if n := f.patchCount(); n != want {
+		if n := len(srv.Patches()); n != want {
 			return fmt.Errorf("%d PATCH sent, %d expected", n, want)
 		}
 		return nil
@@ -31,14 +39,14 @@ func patchCountIs(f *fakeNAS, want int) resource.TestCheckFunc {
 }
 
 func TestNFSImportThenEmptyPlanWithoutWrite(t *testing.T) {
-	f, srv := start(t)
+	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
 		// The final destroy of the test must send nothing to the NAS.
-		CheckDestroy: patchCountIs(f, 0),
+		CheckDestroy: patchCountIs(srv, 0),
 		Steps: []resource.TestStep{
 			{
-				Config:             providerConfig(srv.URL) + hclInitialState,
+				Config:             providerConfig(srv) + hclInitialState,
 				ResourceName:       "unifidrive_nfs_clients.all",
 				ImportState:        true,
 				ImportStateId:      "nfs",
@@ -46,22 +54,22 @@ func TestNFSImportThenEmptyPlanWithoutWrite(t *testing.T) {
 			},
 			{
 				// Empty plan expected: PlanOnly fails on any difference.
-				Config:   providerConfig(srv.URL) + hclInitialState,
+				Config:   providerConfig(srv) + hclInitialState,
 				PlanOnly: true,
 			},
 		},
 	})
-	if f.patchCount() != 0 {
-		t.Fatalf("import or plan wrote: %d PATCH", f.patchCount())
+	if len(srv.Patches()) != 0 {
+		t.Fatalf("import or plan wrote: %d PATCH", len(srv.Patches()))
 	}
 }
 
 func TestNFSPlanRejectsForgottenClient(t *testing.T) {
-	f, srv := start(t)
+	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
 		Steps: []resource.TestStep{{
-			Config: providerConfig(srv.URL) + `
+			Config: providerConfig(srv) + `
 resource "unifidrive_nfs_clients" "all" {
   clients = [{ client = "192.0.2.20", shares = { "d-backups" = "rw" } }]
 }
@@ -70,14 +78,63 @@ resource "unifidrive_nfs_clients" "all" {
 			ExpectError: regexp.MustCompile(`NFS plan rejected[\s\S]*192\.0\.2\.10[\s\S]*would\s+lose\s+its\s+access`),
 		}},
 	})
-	if f.patchCount() != 0 {
-		t.Fatalf("PATCH sent despite the rejection: %d", f.patchCount())
+	if len(srv.Patches()) != 0 {
+		t.Fatalf("PATCH sent despite the rejection: %d", len(srv.Patches()))
 	}
 }
 
+func TestNFSAllowClientRemoval(t *testing.T) {
+	srv := startNAS(t)
+	hclRemoveOne := providerConfig(srv) + `
+resource "unifidrive_nfs_clients" "all" {
+  allow_client_removal = ["192.0.2.10"]
+  clients = [
+    { client = "192.0.2.20", shares = { "d-backups" = "rw" } },
+  ]
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		CheckDestroy:             patchCountIs(srv, 1),
+		Steps: []resource.TestStep{
+			{
+				// Still fails if an unlisted client (192.0.2.20) is omitted.
+				Config: providerConfig(srv) + `
+resource "unifidrive_nfs_clients" "all" {
+  allow_client_removal = ["192.0.2.10"]
+  clients              = []
+}
+`,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`NFS plan rejected[\s\S]*192\.0\.2\.20[\s\S]*would\s+lose\s+its\s+access`),
+			},
+			{
+				Config: hclRemoveOne,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("unifidrive_nfs_clients.all", "clients.#", "1"),
+					resource.TestCheckResourceAttr("unifidrive_nfs_clients.all", "allow_client_removal.#", "1"),
+					patchCountIs(srv, 1),
+					func(*terraform.State) error {
+						live := srv.NFS()
+						if len(live.Connections) != 1 || live.Connections[0].Client != "192.0.2.20" {
+							return fmt.Errorf("unexpected live NFS connections: %+v", live.Connections)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				// Empty plan afterwards: allow_client_removal must not drift on Read.
+				Config:   hclRemoveOne,
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
 func TestNFSUpdateCopiesIsolationAndDeleteWithoutWrite(t *testing.T) {
-	f, srv := start(t)
-	hcl := providerConfig(srv.URL) + `
+	srv := startNAS(t)
+	hcl := providerConfig(srv) + `
 resource "unifidrive_nfs_clients" "all" {
   clients = [
     { client = "192.0.2.10", async = true, shares = { "d-media" = "rw", "d-isolated" = "rw" } },
@@ -88,7 +145,7 @@ resource "unifidrive_nfs_clients" "all" {
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
 		// A single PATCH (the apply); the destroy adds none.
-		CheckDestroy: patchCountIs(f, 1),
+		CheckDestroy: patchCountIs(srv, 1),
 		Steps: []resource.TestStep{
 			{
 				Config: hcl,
@@ -102,12 +159,11 @@ resource "unifidrive_nfs_clients" "all" {
 						"client": "192.0.2.10", "shares.d-isolated": "rw", "shares.d-media": "rw",
 					}),
 					func(*terraform.State) error {
-						f.mu.Lock()
-						defer f.mu.Unlock()
-						if len(f.patches) != 1 {
-							return fmt.Errorf("expected 1 PATCH, got %d", len(f.patches))
+						raw := srv.RawPatches()
+						if len(raw) != 1 {
+							return fmt.Errorf("expected 1 PATCH, got %d", len(raw))
 						}
-						p := f.patches[0]
+						p := raw[0]
 						// d-isolated is already isolated: noRootSquash copied as true; never elsewhere.
 						if !strings.Contains(p, `{"id":"d-isolated","permission":"rw","noRootSquash":true}`) {
 							return fmt.Errorf("isolation of d-isolated not copied: %s", p)
@@ -130,12 +186,12 @@ resource "unifidrive_nfs_clients" "all" {
 }
 
 func TestNFSPersonalDriveAndBadPermissionRejected(t *testing.T) {
-	f, srv := start(t)
+	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
 		Steps: []resource.TestStep{
 			{
-				Config: providerConfig(srv.URL) + `
+				Config: providerConfig(srv) + `
 resource "unifidrive_nfs_clients" "all" {
   clients = [
     { client = "192.0.2.10", async = true, shares = { "d-media" = "rw", "d-backups" = "ro", "d-personal" = "rw" } },
@@ -147,7 +203,7 @@ resource "unifidrive_nfs_clients" "all" {
 				ExpectError: regexp.MustCompile(`NFS plan rejected[\s\S]*drive\s+d-personal\s+unknown`),
 			},
 			{
-				Config: providerConfig(srv.URL) + `
+				Config: providerConfig(srv) + `
 resource "unifidrive_nfs_clients" "all" {
   clients = [
     { client = "192.0.2.10", async = true, shares = { "d-media" = "rx", "d-backups" = "ro" } },
@@ -156,21 +212,21 @@ resource "unifidrive_nfs_clients" "all" {
 }
 `,
 				PlanOnly:    true,
-				ExpectError: regexp.MustCompile(`Invalid permission[\s\S]*rx\s+\(expected\s+rw\s+or\s+ro\)`),
+				ExpectError: regexp.MustCompile(`value must be one of:.*rw.*ro`),
 			},
 		},
 	})
-	if f.patchCount() != 0 {
-		t.Fatalf("PATCH sent despite the rejection: %d", f.patchCount())
+	if len(srv.Patches()) != 0 {
+		t.Fatalf("PATCH sent despite the rejection: %d", len(srv.Patches()))
 	}
 }
 
 func TestNFSInvalidClientRejected(t *testing.T) {
-	f, srv := start(t)
+	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
 		Steps: []resource.TestStep{{
-			Config: providerConfig(srv.URL) + `
+			Config: providerConfig(srv) + `
 resource "unifidrive_nfs_clients" "all" {
   clients = [{ client = "192.0.2.10 192.0.2.20", shares = { "d-media" = "rw" } }]
 }
@@ -179,17 +235,17 @@ resource "unifidrive_nfs_clients" "all" {
 			ExpectError: regexp.MustCompile(`Invalid client`),
 		}},
 	})
-	if f.patchCount() != 0 {
-		t.Fatalf("PATCH sent despite the rejection: %d", f.patchCount())
+	if len(srv.Patches()) != 0 {
+		t.Fatalf("PATCH sent despite the rejection: %d", len(srv.Patches()))
 	}
 }
 
 func TestNFSImportInvalidID(t *testing.T) {
-	_, srv := start(t)
+	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
 		Steps: []resource.TestStep{{
-			Config:        providerConfig(srv.URL) + hclInitialState,
+			Config:        providerConfig(srv) + hclInitialState,
 			ResourceName:  "unifidrive_nfs_clients.all",
 			ImportState:   true,
 			ImportStateId: "other",
@@ -199,12 +255,11 @@ func TestNFSImportInvalidID(t *testing.T) {
 }
 
 // Regression: a share key that references a unifidrive_shared_drive created
-// in the same apply is unknown at plan time; the provider used to crash with
-// "Value Conversion Error". It must plan, then write once at apply, with the
-// real id.
+// in the same apply is unknown at plan time; the provider must plan cleanly
+// and write once at apply with the real drive ID.
 func TestNFSShareKeyUnknownAtPlan(t *testing.T) {
-	f, srv := start(t)
-	hcl := providerConfig(srv.URL) + `
+	srv := startNAS(t)
+	hcl := providerConfig(srv) + `
 resource "unifidrive_shared_drive" "new" {
   name            = "projects"
   storage_pool_id = "pool-1"
@@ -218,25 +273,24 @@ resource "unifidrive_nfs_clients" "all" {
 `
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
-		CheckDestroy:             patchCountIs(f, 1),
+		CheckDestroy:             patchCountIs(srv, 1),
 		Steps: []resource.TestStep{
 			{
 				Config: hcl,
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckTypeSetElemNestedAttrs("unifidrive_nfs_clients.all", "clients.*", map[string]string{
-						"client": "192.0.2.20", "shares.d-backups": "rw", "shares.d-new-projects": "ro",
+						"client": "192.0.2.20", "shares.d-backups": "rw", "shares.d-new-1": "ro",
 					}),
 					func(*terraform.State) error {
-						f.mu.Lock()
-						defer f.mu.Unlock()
-						if strings.Join(f.created, ",") != "projects" {
-							return fmt.Errorf("creations: %v", f.created)
+						if strings.Join(srv.CreatedNames(), ",") != "projects" {
+							return fmt.Errorf("creations: %v", srv.CreatedNames())
 						}
-						if len(f.patches) != 1 || !strings.Contains(f.patches[0], `{"id":"d-new-projects","permission":"ro","noRootSquash":false}`) {
-							return fmt.Errorf("expected a PATCH with d-new-projects as ro: %v", f.patches)
+						raw := srv.RawPatches()
+						if len(raw) != 1 || !strings.Contains(raw[0], `{"id":"d-new-1","permission":"ro","noRootSquash":false}`) {
+							return fmt.Errorf("expected a PATCH with d-new-1 as ro: %v", raw)
 						}
-						if !strings.Contains(f.patches[0], `"client":"192.0.2.10"`) {
-							return fmt.Errorf("client 192.0.2.10 missing from the PATCH: %s", f.patches[0])
+						if !strings.Contains(raw[0], `"client":"192.0.2.10"`) {
+							return fmt.Errorf("client 192.0.2.10 missing from the PATCH: %s", raw[0])
 						}
 						return nil
 					},
@@ -247,14 +301,15 @@ resource "unifidrive_nfs_clients" "all" {
 	})
 }
 
-// A forgotten client is still rejected when a key is unknown at plan time:
-// the check then runs at apply, BEFORE any NFS write.
-func TestNFSUnknownKeyForgottenClientRejectedAtApply(t *testing.T) {
-	f, srv := start(t)
+// Even when a share key is unknown at plan time (referencing a new drive),
+// ModifyPlan catches a forgotten NAS client at plan time before any drive is
+// created or any NFS PATCH is sent.
+func TestNFSUnknownKeyForgottenClientRejectedAtPlan(t *testing.T) {
+	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
 		Steps: []resource.TestStep{{
-			Config: providerConfig(srv.URL) + `
+			Config: providerConfig(srv) + `
 resource "unifidrive_shared_drive" "new" {
   name            = "projects"
   storage_pool_id = "pool-1"
@@ -263,10 +318,96 @@ resource "unifidrive_nfs_clients" "all" {
   clients = [{ client = "192.0.2.20", shares = { "d-backups" = "rw", (unifidrive_shared_drive.new.id) = "ro" } }]
 }
 `,
-			ExpectError: regexp.MustCompile(`192\.0\.2\.10[\s\S]*would\s+lose\s+its\s+access`),
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile(`NFS plan rejected[\s\S]*192\.0\.2\.10[\s\S]*would\s+lose\s+its\s+access`),
 		}},
 	})
-	if f.patchCount() != 0 {
-		t.Fatalf("NFS PATCH sent despite the forgotten client: %d", f.patchCount())
+	if len(srv.CreatedNames()) != 0 {
+		t.Fatalf("drive created despite plan rejection: %v", srv.CreatedNames())
+	}
+	if len(srv.Patches()) != 0 {
+		t.Fatalf("NFS PATCH sent despite the forgotten client: %d", len(srv.Patches()))
+	}
+}
+
+// ModifyPlan emits explicit warnings when an existing NFS client loses a share export.
+func TestNFSRemovedExportWarning(t *testing.T) {
+	srv := startNAS(t)
+	c, err := client.New(client.Config{
+		URL:      srv.URL(),
+		Username: testnas.DefaultUsername,
+		Password: testnas.DefaultPassword,
+		CAPEM:    srv.CAPEM(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	r := &nfsClientsResource{c: c}
+	var schemaResp fwresource.SchemaResponse
+	r.Schema(ctx, fwresource.SchemaRequest{}, &schemaResp)
+	objType := schemaResp.Schema.Type().TerraformType(ctx)
+
+	clientObjType := tftypes.Object{
+		AttributeTypes: map[string]tftypes.Type{
+			"client": tftypes.String,
+			"async":  tftypes.Bool,
+			"shares": tftypes.Map{ElementType: tftypes.String},
+		},
+	}
+
+	mkPlan := func(c10Shares map[string]tftypes.Value) tftypes.Value {
+		return tftypes.NewValue(objType, map[string]tftypes.Value{
+			"id":                   tftypes.NewValue(tftypes.String, nfsResourceID),
+			"allow_client_removal": tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, nil),
+			"clients": tftypes.NewValue(tftypes.Set{ElementType: clientObjType}, []tftypes.Value{
+				tftypes.NewValue(clientObjType, map[string]tftypes.Value{
+					"client": tftypes.NewValue(tftypes.String, "192.0.2.10"),
+					"async":  tftypes.NewValue(tftypes.Bool, true),
+					"shares": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, c10Shares),
+				}),
+				tftypes.NewValue(clientObjType, map[string]tftypes.Value{
+					"client": tftypes.NewValue(tftypes.String, "192.0.2.20"),
+					"async":  tftypes.NewValue(tftypes.Bool, false),
+					"shares": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, map[string]tftypes.Value{
+						"d-backups": tftypes.NewValue(tftypes.String, "rw"),
+					}),
+				}),
+			}),
+		})
+	}
+
+	stateVal := mkPlan(map[string]tftypes.Value{
+		"d-media":   tftypes.NewValue(tftypes.String, "rw"),
+		"d-backups": tftypes.NewValue(tftypes.String, "ro"),
+	})
+	// Drop d-backups from 192.0.2.10.
+	planVal := mkPlan(map[string]tftypes.Value{
+		"d-media": tftypes.NewValue(tftypes.String, "rw"),
+	})
+
+	var resp fwresource.ModifyPlanResponse
+	resp.Plan = tfsdk.Plan{Schema: schemaResp.Schema, Raw: planVal}
+	r.ModifyPlan(ctx, fwresource.ModifyPlanRequest{
+		State: tfsdk.State{Schema: schemaResp.Schema, Raw: stateVal},
+		Plan:  resp.Plan,
+	}, &resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", resp.Diagnostics)
+	}
+	found := false
+	for _, d := range resp.Diagnostics {
+		if d.Severity() == diag.SeverityWarning &&
+			d.Summary() == "NFS share export will be removed" &&
+			strings.Contains(d.Detail(), "192.0.2.10") &&
+			strings.Contains(d.Detail(), "d-backups") &&
+			strings.Contains(d.Detail(), "ro") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected RemovedExports warning for 192.0.2.10 / d-backups, got: %v", resp.Diagnostics)
 	}
 }

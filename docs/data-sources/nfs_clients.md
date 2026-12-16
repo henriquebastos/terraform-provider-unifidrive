@@ -41,6 +41,7 @@ Read-Only:
 
 Read-Only:
 
+- `export_path` (String) Expected NFS export path (`/var/nfs/shared/<name>`) when the drive name is non-empty; null otherwise.
 - `id` (String) Drive id.
 - `name` (String) Drive name.
 - `permission` (String) Permission of the client on the drive: `rw` (read-write) or `ro` (read-only).

@@ -2,18 +2,24 @@ package provider
 
 import (
 	"context"
-	"errors"
+	"fmt"
+	"sort"
+	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
 )
+
+const privateKeyDriveDigest = "drive_digest"
 
 var (
 	_ resource.ResourceWithConfigure      = (*sharedDriveResource)(nil)
@@ -27,23 +33,28 @@ var (
 // Scope, by design:
 //   - creation of an empty shared drive (no quota, no encryption, no
 //     member), on the storage pool of the existing shared drives;
-//   - import and read of an existing shared drive;
-//   - rename only, and rejected unless allow_rename = true (it changes the
-//     NFS export path and breaks existing mounts);
+//   - import and fail-closed read of an existing shared drive;
+//   - rename only, rejected unless allow_rename = true, guarded by a
+//     plan-time DriveDigest TOCTOU precondition;
 //   - deletion is NEVER sent to the NAS: deleting a shared drive erases its
-//     data. Removing the resource only removes it from the Terraform state.
+//     data. Removing the resource only removes it from state.
 type sharedDriveResource struct{ c *client.Client }
 
 type sharedDriveResourceModel struct {
-	ID               types.String `tfsdk:"id"`
-	Name             types.String `tfsdk:"name"`
-	Type             types.String `tfsdk:"type"`
-	Status           types.String `tfsdk:"status"`
-	NFSIsolated      types.Bool   `tfsdk:"nfs_isolated"`
-	Quota            types.Int64  `tfsdk:"quota"`
-	EncryptionStatus types.String `tfsdk:"encryption_status"`
-	AllowRename      types.Bool   `tfsdk:"allow_rename"`
-	StoragePoolID    types.String `tfsdk:"storage_pool_id"`
+	ID                     types.String `tfsdk:"id"`
+	Name                   types.String `tfsdk:"name"`
+	Type                   types.String `tfsdk:"type"`
+	Status                 types.String `tfsdk:"status"`
+	NFSIsolated            types.Bool   `tfsdk:"nfs_isolated"`
+	Quota                  types.Int64  `tfsdk:"quota"`
+	ObservedQuotaBytes     types.Int64  `tfsdk:"observed_quota_bytes"`
+	ObservedQuotaUnlimited types.Bool   `tfsdk:"observed_quota_unlimited"`
+	ObservedQuotaKnown     types.Bool   `tfsdk:"observed_quota_known"`
+	EncryptionStatus       types.String `tfsdk:"encryption_status"`
+	SnapshotEnabled        types.Bool   `tfsdk:"snapshot_enabled"`
+	RemoteBackupEnabled    types.Bool   `tfsdk:"remote_backup_enabled"`
+	AllowRename            types.Bool   `tfsdk:"allow_rename"`
+	StoragePoolID          types.String `tfsdk:"storage_pool_id"`
 }
 
 func newSharedDriveResource() resource.Resource { return &sharedDriveResource{} }
@@ -57,19 +68,26 @@ func (r *sharedDriveResource) Schema(_ context.Context, _ resource.SchemaRequest
 		descResource = "A UniFi Drive shared drive, managed through the private, undocumented API of the UniFi Drive web application.\n\n" +
 			"Creating the resource creates an empty shared drive (no quota, no encryption, no member, not exported to any NFS client) " +
 			"on the storage pool of the existing shared drives. Existing shared drives can be imported by id.\n\n" +
-			"**Deletion never deletes data**: destroying the resource or removing its block only removes it from the Terraform state; " +
+			"**Fail-closed refresh**: if a tracked shared drive disappears from the NAS or is replaced by another drive with the same name, " +
+			"`Read` keeps the resource in state and fails with recovery instructions instead of proposing an empty recreate.\n\n" +
+			"**Deletion never deletes data**: destroying the resource or removing its block only removes it from state; " +
 			"the shared drive and its data stay on the NAS. Delete a shared drive from the UniFi Drive web UI if you really mean to.\n\n" +
 			"**Renaming** is rejected unless `allow_rename = true`. A rename changes the NFS export path " +
-			"(`/var/nfs/shared/<name>`) and breaks existing NFS mounts."
-		descID       = "Drive id. Import an existing shared drive with `terraform import unifidrive_shared_drive.<name> <id>`."
-		descName     = "Name of the shared drive. Changing it RENAMES the drive and changes its NFS export path (`/var/nfs/shared/<name>`): rejected unless `allow_rename = true`. Allowed characters: letters, digits, `_` and `.` (no leading dot, no `..`, no hyphen, at most 63 bytes, not a reserved system name)."
-		descAllow    = "Allow renaming the shared drive. Defaults to `false`. Set it only for a reviewed change: a rename breaks the NFS mounts that use the old path."
-		descType     = "Drive type, always `shared`."
-		descStatus   = "Drive status as reported by the NAS."
-		descIsolated = "Whether the drive is in NFS Isolated mode (read-only; this provider never enables it, as it is permanent on the NAS)."
-		descQuota    = "Quota as reported by the NAS (read-only)."
-		descEnc      = "Encryption status as reported by the NAS."
-		descPool     = "Storage pool of the drive. On creation, defaults to the pool of the existing shared drives when there is exactly one. Cannot be changed afterwards."
+			"(`/var/nfs/shared/<name>`) as well as SMB and Time Machine share paths."
+		descID                     = "Drive id. Import an existing shared drive with `tofu import unifidrive_shared_drive.<name> <id>` (or `terraform import`)."
+		descName                   = "Name of the shared drive. Changing it RENAMES the drive and changes its NFS export path (`/var/nfs/shared/<name>`) and SMB/Time Machine path: rejected unless `allow_rename = true`. Allowed characters: letters, digits, `_` and `.` (no leading dot, no `..`, no hyphen, at most 63 bytes, not a reserved system name)."
+		descAllow                  = "Allow renaming the shared drive. Defaults to `false`. Set it only for a reviewed change: a rename breaks NFS, SMB, and Time Machine clients using the old path."
+		descType                   = "Drive type, always `shared`."
+		descStatus                 = "Drive status as reported by the NAS."
+		descIsolated               = "Whether the drive is in NFS Isolated mode (read-only; this provider never enables it, as it is permanent on the NAS)."
+		descQuota                  = "Raw quota value as reported by the NAS (read-only). Deprecated: use `observed_quota_bytes` and `observed_quota_unlimited` instead."
+		descObservedQuotaBytes     = "Observed quota limit in bytes when limited; null when unlimited or unknown."
+		descObservedQuotaUnlimited = "Whether the drive quota is observed as unlimited (`-1` on the NAS); null when unknown."
+		descObservedQuotaKnown     = "Whether the NAS reported a known quota state (`observed_quota_bytes` or `observed_quota_unlimited`)."
+		descEnc                    = "Encryption status as reported by the NAS."
+		descSnapshot               = "Whether snapshots are enabled on the drive as reported by the NAS."
+		descRemoteBackup           = "Whether remote backup is enabled on the drive as reported by the NAS."
+		descPool                   = "Storage pool of the drive. On creation, defaults to the pool of the existing shared drives when there is exactly one. Cannot be changed afterwards."
 	)
 	computed := func(d string) schema.StringAttribute {
 		return schema.StringAttribute{Computed: true, Description: d, MarkdownDescription: d,
@@ -79,19 +97,44 @@ func (r *sharedDriveResource) Schema(_ context.Context, _ resource.SchemaRequest
 		Description:         descResource,
 		MarkdownDescription: descResource,
 		Attributes: map[string]schema.Attribute{
-			"id":   computed(descID),
-			"name": schema.StringAttribute{Required: true, Description: descName, MarkdownDescription: descName},
-			"allow_rename": schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(false),
-				Description: descAllow, MarkdownDescription: descAllow},
-			"type":              computed(descType),
-			"status":            computed(descStatus),
-			"nfs_isolated":      schema.BoolAttribute{Computed: true, Description: descIsolated, MarkdownDescription: descIsolated},
-			"quota":             schema.Int64Attribute{Computed: true, Description: descQuota, MarkdownDescription: descQuota},
-			"encryption_status": computed(descEnc),
-			"storage_pool_id": schema.StringAttribute{Optional: true, Computed: true,
+			"id": computed(descID),
+			"name": schema.StringAttribute{
+				Required:            true,
+				Description:         descName,
+				MarkdownDescription: descName,
+				Validators: []validator.String{
+					stringvalidator.LengthBetween(1, 63),
+				},
+			},
+			"allow_rename": schema.BoolAttribute{
+				Optional:            true,
+				Computed:            true,
+				Default:             booldefault.StaticBool(false),
+				Description:         descAllow,
+				MarkdownDescription: descAllow,
+			},
+			"type":         computed(descType),
+			"status":       computed(descStatus),
+			"nfs_isolated": schema.BoolAttribute{Computed: true, Description: descIsolated, MarkdownDescription: descIsolated},
+			"quota": schema.Int64Attribute{
+				Computed:            true,
+				DeprecationMessage:  "Use observed_quota_bytes and observed_quota_unlimited instead.",
+				Description:         descQuota,
+				MarkdownDescription: descQuota,
+			},
+			"observed_quota_bytes":     schema.Int64Attribute{Computed: true, Description: descObservedQuotaBytes, MarkdownDescription: descObservedQuotaBytes},
+			"observed_quota_unlimited": schema.BoolAttribute{Computed: true, Description: descObservedQuotaUnlimited, MarkdownDescription: descObservedQuotaUnlimited},
+			"observed_quota_known":     schema.BoolAttribute{Computed: true, Description: descObservedQuotaKnown, MarkdownDescription: descObservedQuotaKnown},
+			"encryption_status":        computed(descEnc),
+			"snapshot_enabled":         schema.BoolAttribute{Computed: true, Description: descSnapshot, MarkdownDescription: descSnapshot},
+			"remote_backup_enabled":    schema.BoolAttribute{Computed: true, Description: descRemoteBackup, MarkdownDescription: descRemoteBackup},
+			"storage_pool_id": schema.StringAttribute{
+				Optional:            true,
+				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 				Description:         descPool,
-				MarkdownDescription: descPool},
+				MarkdownDescription: descPool,
+			},
 		},
 	}
 }
@@ -113,46 +156,27 @@ func (r *sharedDriveResource) ValidateConfig(ctx context.Context, req resource.V
 	}
 }
 
-// ModifyPlan: checks creation at plan time (free name, known pool), warns
-// on removal, and rejects a pool change or a rename without allow_rename.
+// ModifyPlan checks creation at plan time (free name, known pool), warns on
+// removal, rejects pool changes and renames without allow_rename, captures a
+// TOCTOU drive digest on updates, and reports NFS/SMB/Time Machine rename impact.
 func (r *sharedDriveResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	switch {
 	case req.Plan.Raw.IsNull():
 		resp.Diagnostics.AddWarning("The shared drive will not be deleted",
-			"unifidrive_shared_drive will only be removed from the Terraform state. The shared drive and its data stay on the NAS. "+
+			"unifidrive_shared_drive will only be removed from state. The shared drive and its data stay untouched on the NAS. "+
 				"To delete a shared drive, use the UniFi Drive web UI.")
 	case req.State.Raw.IsNull():
 		r.planCreate(ctx, req, resp)
 	default:
-		var before, after sharedDriveResourceModel
-		resp.Diagnostics.Append(req.State.Get(ctx, &before)...)
-		resp.Diagnostics.Append(req.Plan.Get(ctx, &after)...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-		if !after.StoragePoolID.IsUnknown() && !after.StoragePoolID.IsNull() && !before.StoragePoolID.IsNull() &&
-			after.StoragePoolID.ValueString() != before.StoragePoolID.ValueString() {
-			resp.Diagnostics.AddAttributeError(path.Root("storage_pool_id"), "Storage pool change rejected",
-				"A shared drive cannot be moved to another storage pool by this provider (current pool: "+before.StoragePoolID.ValueString()+").")
-			return
-		}
-		if !after.Name.IsUnknown() && after.Name.ValueString() != before.Name.ValueString() {
-			if !after.AllowRename.ValueBool() {
-				resp.Diagnostics.AddAttributeError(path.Root("name"), "Rename rejected",
-					`"`+before.Name.ValueString()+`" -> "`+after.Name.ValueString()+`": renaming changes the NFS export path `+
-						"and breaks existing mounts. To rename anyway, set allow_rename = true.")
-				return
-			}
-			resp.Diagnostics.AddWarning("Renaming a shared drive",
-				`"`+before.Name.ValueString()+`" will become "`+after.Name.ValueString()+`". `+
-					"The NFS export path will change too (/var/nfs/shared/"+after.Name.ValueString()+"): "+
-					"mounts that use the old path will break.")
-		}
+		r.planUpdate(ctx, req, resp)
 	}
 }
 
 // planCreate reads the NAS (read-only), rejects at plan time a name already
-// taken or an unknown pool, and sets the chosen pool in the plan.
+// taken or an unknown pool, sets the chosen pool in the plan, and warns about
+// empty creation and the fundamental state-loss limit.
+// CreateRequest has no Private field in Plugin Framework v1.19.0, so resp.Private
+// is deliberately not touched here.
 func (r *sharedDriveResource) planCreate(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	var plan sharedDriveResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -166,18 +190,132 @@ func (r *sharedDriveResource) planCreate(ctx context.Context, req resource.Modif
 	}
 	ds, err := r.c.ListDrives(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Unable to read drives", err.Error())
+		appendClientError(&resp.Diagnostics, diagContext{Action: "read drives", ResourceType: "unifidrive_shared_drive", ResourceName: plan.Name.ValueString()}, err)
 		return
 	}
 	pool, _, err := client.PlanCreateSharedDrive(ds, plan.Name.ValueString(), configuredPool.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddAttributeError(path.Root("name"), "Creation rejected", err.Error())
+		if client.IsKind(err, client.KindConflict) {
+			appendClientAttributeError(&resp.Diagnostics, path.Root("name"), diagContext{
+				Action:       "create shared drive",
+				ResourceType: "unifidrive_shared_drive",
+				ResourceName: plan.Name.ValueString(),
+			}, err)
+			return
+		}
+		resp.Diagnostics.AddAttributeError(path.Root("name"), "Creation rejected", redactDiagText(err.Error()))
 		return
 	}
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("storage_pool_id"), pool)...)
 	resp.Diagnostics.AddWarning("Creating a shared drive",
-		`"`+plan.Name.ValueString()+`" will be created empty on pool `+pool+": no quota, no encryption, no member, "+
-			"and not exported to any NFS client. If a shared drive with this name disappeared from the NAS, it is created again, empty.")
+		fmt.Sprintf("%q will be created empty on pool %s: no quota, no encryption, no member, and not exported to any NFS client. "+
+			"Note: if both state and a previously managed drive with this name disappeared from the NAS, the provider cannot detect prior history and will create a new empty drive.",
+			plan.Name.ValueString(), pool))
+}
+
+func (r *sharedDriveResource) planUpdate(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	var before, after sharedDriveResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &before)...)
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &after)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !after.StoragePoolID.IsUnknown() && !after.StoragePoolID.IsNull() && !before.StoragePoolID.IsNull() &&
+		after.StoragePoolID.ValueString() != before.StoragePoolID.ValueString() {
+		resp.Diagnostics.AddAttributeError(path.Root("storage_pool_id"), "Storage pool change rejected",
+			"A shared drive cannot be moved to another storage pool by this provider (current pool: "+before.StoragePoolID.ValueString()+").")
+		return
+	}
+
+	nameChanged := !after.Name.IsUnknown() && after.Name.ValueString() != before.Name.ValueString()
+	if nameChanged && !after.AllowRename.ValueBool() {
+		resp.Diagnostics.AddAttributeError(path.Root("name"), "Rename rejected",
+			`"`+before.Name.ValueString()+`" -> "`+after.Name.ValueString()+`": renaming changes the NFS export path `+
+				"and SMB/Time Machine paths, breaking existing mounts. To rename anyway, set allow_rename = true.")
+		return
+	}
+
+	if r.c == nil || before.ID.IsNull() || before.ID.IsUnknown() {
+		return
+	}
+
+	live, err := r.c.LookupDriveByID(ctx, before.ID.ValueString(), before.Name.ValueString())
+	if err != nil {
+		appendClientError(&resp.Diagnostics, diagContext{
+			Action:       "read shared drive",
+			ResourceType: "unifidrive_shared_drive",
+			ResourceID:   before.ID.ValueString(),
+			ResourceName: before.Name.ValueString(),
+		}, err)
+		return
+	}
+	if live.Type != "shared" {
+		resp.Diagnostics.AddError("Not a shared drive", "unifidrive_shared_drive only manages shared drives; "+before.ID.ValueString()+" is of type "+live.Type+".")
+		return
+	}
+
+	liveDigest := client.DriveDigest(live)
+	priorDigest := getPrivateString(ctx, req.Private, privateKeyDriveDigest, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if priorDigest != "" && liveDigest != priorDigest {
+		appendClientError(&resp.Diagnostics, diagContext{
+			Action:       "plan shared drive update",
+			ResourceType: "unifidrive_shared_drive",
+			ResourceID:   before.ID.ValueString(),
+			ResourceName: before.Name.ValueString(),
+		}, &client.Error{
+			Kind:    client.KindPreconditionFailed,
+			Code:    "precondition_failed",
+			Path:    "/drives",
+			Message: fmt.Sprintf("drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", live.Name, before.ID.ValueString(), priorDigest, liveDigest),
+			Detail:  "Re-run plan to refresh state before applying.",
+		})
+		return
+	}
+
+	// Persist the verified live digest in PlannedPrivate for Update's TOCTOU check.
+	if !req.Plan.Raw.Equal(req.State.Raw) {
+		setPrivateString(ctx, resp.Private, privateKeyDriveDigest, liveDigest, &resp.Diagnostics)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+	}
+
+	if nameChanged && after.AllowRename.ValueBool() {
+		r.warnRenameImpact(ctx, before.ID.ValueString(), before.Name.ValueString(), after.Name.ValueString(), resp)
+	}
+}
+
+func (r *sharedDriveResource) warnRenameImpact(ctx context.Context, driveID, oldName, newName string, resp *resource.ModifyPlanResponse) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%q will be renamed to %q.\n", oldName, newName)
+	fmt.Fprintf(&b, "- NFS export path change: %s%s -> %s%s (mounts using the old path will break).\n", nfsExportPathPrefix, oldName, nfsExportPathPrefix, newName)
+	b.WriteString("- SMB / Time Machine impact: clients mounting this share by name or backing up via Time Machine must be reconfigured for the new share name.\n")
+
+	nfs, err := r.c.ReadNFS(ctx)
+	if err != nil {
+		fmt.Fprintf(&b, "- Affected NFS clients: unable to inspect live NFS exports (%s); verify NFS mounts manually before applying.", redactDiagText(err.Error()))
+	} else {
+		var affected []string
+		for _, conn := range nfs.Connections {
+			for _, sd := range conn.SharedDrives {
+				if sd.ID == driveID {
+					affected = append(affected, fmt.Sprintf("%s (%s)", conn.Client, sd.Permission))
+					break
+				}
+			}
+		}
+		sort.Strings(affected)
+		if len(affected) == 0 {
+			b.WriteString("- Affected NFS clients: none currently export this drive.")
+		} else {
+			fmt.Fprintf(&b, "- Affected NFS clients: %s.", strings.Join(affected, ", "))
+		}
+	}
+
+	resp.Diagnostics.AddWarning("Renaming a shared drive", b.String())
 }
 
 func (r *sharedDriveResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -192,11 +330,16 @@ func (r *sharedDriveResource) Create(ctx context.Context, req resource.CreateReq
 	}
 	d, err := r.c.CreateSharedDrive(ctx, plan.Name.ValueString(), plan.StoragePoolID.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddError("Shared drive creation rejected or failed", err.Error())
+		appendClientError(&resp.Diagnostics, diagContext{
+			Action:       "create shared drive",
+			ResourceType: "unifidrive_shared_drive",
+			ResourceName: plan.Name.ValueString(),
+		}, err)
 		return
 	}
 	m := modelFromDrive(d)
 	m.AllowRename = plan.AllowRename
+	setPrivateString(ctx, resp.Private, privateKeyDriveDigest, client.DriveDigest(d), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
 
@@ -206,28 +349,25 @@ func (r *sharedDriveResource) Read(ctx context.Context, req resource.ReadRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	r.read(ctx, m.ID.ValueString(), &m, resp)
-	if resp.Diagnostics.HasError() || m.ID.IsNull() {
-		return
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
-}
-
-func (r *sharedDriveResource) read(ctx context.Context, id string, m *sharedDriveResourceModel, resp *resource.ReadResponse) {
 	if r.c == nil {
 		resp.Diagnostics.AddError(errNotConfigured, errNotConfiguredDetail)
 		return
 	}
-	d, err := r.c.DriveByID(ctx, id)
-	if errors.Is(err, client.ErrDriveNotFound) {
-		// Gone from the NAS: remove it from the state; the next plan will
-		// then offer to create it again, empty (with a warning at plan time).
-		resp.State.RemoveResource(ctx)
-		m.ID = types.StringNull()
-		return
+	id := m.ID.ValueString()
+	expectedName := ""
+	if !m.Name.IsNull() && !m.Name.IsUnknown() {
+		expectedName = m.Name.ValueString()
 	}
+	// Fail-closed: NEVER call resp.State.RemoveResource(ctx) on vanished or
+	// replaced drives. Keep the resource in state and surface recovery guidance.
+	d, err := r.c.LookupDriveByID(ctx, id, expectedName)
 	if err != nil {
-		resp.Diagnostics.AddError("Unable to read the shared drive", err.Error())
+		appendClientError(&resp.Diagnostics, diagContext{
+			Action:       "read shared drive",
+			ResourceType: "unifidrive_shared_drive",
+			ResourceID:   id,
+			ResourceName: expectedName,
+		}, err)
 		return
 	}
 	if d.Type != "shared" {
@@ -235,11 +375,13 @@ func (r *sharedDriveResource) read(ctx context.Context, id string, m *sharedDriv
 		return
 	}
 	keep := m.AllowRename
-	*m = modelFromDrive(d)
+	m = modelFromDrive(d)
 	m.AllowRename = keep
 	if m.AllowRename.IsNull() || m.AllowRename.IsUnknown() {
 		m.AllowRename = types.BoolValue(false) // after an import
 	}
+	setPrivateString(ctx, resp.Private, privateKeyDriveDigest, client.DriveDigest(d), &resp.Diagnostics)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
 
 func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -253,28 +395,84 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
+	expectedDigest := getPrivateString(ctx, req.Private, privateKeyDriveDigest, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	id := state.ID.ValueString()
+	renaming := plan.Name.ValueString() != state.Name.ValueString()
 	switch {
-	case !plan.AllowRename.ValueBool() && plan.Name.ValueString() != state.Name.ValueString():
+	case renaming && !plan.AllowRename.ValueBool():
 		// Already rejected at plan time; second lock.
 		resp.Diagnostics.AddError("Rename rejected", "allow_rename = true is required to rename a shared drive.")
 		return
-	case !plan.AllowRename.ValueBool():
-		// Without allow_rename, no write at all, even if the state is stale
-		// (apply -refresh=false after a manual rename): just read again.
-	default:
-		if err := r.c.RenameSharedDrive(ctx, state.ID.ValueString(), plan.Name.ValueString()); err != nil {
-			resp.Diagnostics.AddError("Rename rejected or failed", err.Error())
+
+	case renaming && plan.AllowRename.ValueBool():
+		if err := r.c.RenameSharedDriveWithOptions(ctx, id, plan.Name.ValueString(), expectedDigest); err != nil {
+			appendClientError(&resp.Diagnostics, diagContext{
+				Action:       "rename shared drive",
+				ResourceType: "unifidrive_shared_drive",
+				ResourceID:   id,
+				ResourceName: state.Name.ValueString(),
+			}, err)
 			return
 		}
+		d, err := r.c.LookupDriveByID(ctx, id, plan.Name.ValueString())
+		if err != nil {
+			appendClientError(&resp.Diagnostics, diagContext{
+				Action:       "read shared drive after update",
+				ResourceType: "unifidrive_shared_drive",
+				ResourceID:   id,
+				ResourceName: plan.Name.ValueString(),
+			}, err)
+			return
+		}
+		setPrivateString(ctx, resp.Private, privateKeyDriveDigest, client.DriveDigest(d), &resp.Diagnostics)
+		m := modelFromDrive(d)
+		m.AllowRename = plan.AllowRename
+		resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
+
+	default:
+		// Non-renaming update (e.g. toggling allow_rename true -> false): never
+		// mutate the NAS, but verify live drive presence and digest precondition.
+		live, err := r.c.LookupDriveByID(ctx, id, state.Name.ValueString())
+		if err != nil {
+			appendClientError(&resp.Diagnostics, diagContext{
+				Action:       "verify shared drive before update",
+				ResourceType: "unifidrive_shared_drive",
+				ResourceID:   id,
+				ResourceName: state.Name.ValueString(),
+			}, err)
+			return
+		}
+		if live.Type != "shared" {
+			resp.Diagnostics.AddError("Not a shared drive", "unifidrive_shared_drive only manages shared drives; "+id+" is of type "+live.Type+".")
+			return
+		}
+		if expectedDigest != "" {
+			if actual := client.DriveDigest(live); actual != expectedDigest {
+				appendClientError(&resp.Diagnostics, diagContext{
+					Action:       "update shared drive",
+					ResourceType: "unifidrive_shared_drive",
+					ResourceID:   id,
+					ResourceName: state.Name.ValueString(),
+				}, &client.Error{
+					Kind:    client.KindPreconditionFailed,
+					Code:    "precondition_failed",
+					Path:    "/drives",
+					Message: fmt.Sprintf("drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", live.Name, id, expectedDigest, actual),
+					Detail:  "Re-run plan to refresh state before applying.",
+				})
+				return
+			}
+		}
+		setPrivateString(ctx, resp.Private, privateKeyDriveDigest, client.DriveDigest(live), &resp.Diagnostics)
+		m := modelFromDrive(live)
+		m.AllowRename = plan.AllowRename
+		resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 	}
-	d, err := r.c.DriveByID(ctx, state.ID.ValueString())
-	if err != nil {
-		resp.Diagnostics.AddError("Unable to read the shared drive after the update", err.Error())
-		return
-	}
-	m := modelFromDrive(d)
-	m.AllowRename = plan.AllowRename
-	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
 
 // Delete deliberately makes no call to the NAS.
@@ -290,10 +488,20 @@ func modelFromDrive(d client.Drive) sharedDriveResourceModel {
 	if d.NFSIsolated != nil {
 		iso = types.BoolValue(*d.NFSIsolated)
 	}
+	quotaBytes, quotaUnlimited, quotaKnown := observeQuota(d.Quota)
 	return sharedDriveResourceModel{
-		ID: types.StringValue(d.ID), Name: types.StringValue(d.Name), Type: types.StringValue(d.Type),
-		Status: types.StringValue(d.Status), NFSIsolated: iso, Quota: types.Int64Value(d.Quota),
-		EncryptionStatus: types.StringValue(d.Protections.EncryptionStatus),
-		StoragePoolID:    types.StringValue(d.StoragePoolID),
+		ID:                     types.StringValue(d.ID),
+		Name:                   types.StringValue(d.Name),
+		Type:                   types.StringValue(d.Type),
+		Status:                 types.StringValue(d.Status),
+		NFSIsolated:            iso,
+		Quota:                  types.Int64Value(d.Quota),
+		ObservedQuotaBytes:     quotaBytes,
+		ObservedQuotaUnlimited: quotaUnlimited,
+		ObservedQuotaKnown:     quotaKnown,
+		EncryptionStatus:       types.StringValue(d.Protections.EncryptionStatus),
+		SnapshotEnabled:        types.BoolValue(d.Protections.SnapshotEnabled),
+		RemoteBackupEnabled:    types.BoolValue(d.Protections.RemoteBackupEnabled),
+		StoragePoolID:          types.StringValue(d.StoragePoolID),
 	}
 }

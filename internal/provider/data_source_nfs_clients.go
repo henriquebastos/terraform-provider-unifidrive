@@ -15,6 +15,7 @@ import (
 const (
 	errNotConfigured       = "Provider not configured"
 	errNotConfiguredDetail = "The UniFi Drive client is missing."
+	nfsExportPathPrefix    = "/var/nfs/shared/"
 )
 
 var _ datasource.DataSourceWithConfigure = (*nfsClientsDataSource)(nil)
@@ -28,6 +29,7 @@ type nfsShareModel struct {
 	ID         types.String `tfsdk:"id"`
 	Name       types.String `tfsdk:"name"`
 	Permission types.String `tfsdk:"permission"`
+	ExportPath types.String `tfsdk:"export_path"`
 }
 
 type nfsClientModel struct {
@@ -56,6 +58,7 @@ func (d *nfsClientsDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 		descShareID    = "Drive id."
 		descShareName  = "Drive name."
 		descPermission = "Permission of the client on the drive: `rw` (read-write) or `ro` (read-only)."
+		descExportPath = "Expected NFS export path (`/var/nfs/shared/<name>`) when the drive name is non-empty; null otherwise."
 	)
 	str := func(desc string) schema.StringAttribute {
 		return schema.StringAttribute{Computed: true, Description: desc, MarkdownDescription: desc}
@@ -76,9 +79,10 @@ func (d *nfsClientsDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 						Description:         descShares,
 						MarkdownDescription: descShares,
 						NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
-							"id":         str(descShareID),
-							"name":       str(descShareName),
-							"permission": str(descPermission),
+							"id":          str(descShareID),
+							"name":        str(descShareName),
+							"permission":  str(descPermission),
+							"export_path": str(descExportPath),
 						}},
 					},
 				}},
@@ -98,7 +102,7 @@ func (d *nfsClientsDataSource) Read(ctx context.Context, _ datasource.ReadReques
 	}
 	n, err := d.c.ReadNFS(ctx)
 	if err != nil {
-		r.Diagnostics.AddError("Unable to read NFS permissions", err.Error())
+		appendClientError(&r.Diagnostics, diagContext{Action: "read NFS permissions"}, err)
 		return
 	}
 	cs := append([]client.NFSConnection(nil), n.Connections...)
@@ -109,7 +113,16 @@ func (d *nfsClientsDataSource) Read(ctx context.Context, _ datasource.ReadReques
 		sort.Slice(ps, func(i, j int) bool { return ps[i].ID < ps[j].ID })
 		mc := nfsClientModel{Client: types.StringValue(c.Client), Async: types.BoolValue(c.Async), Shares: make([]nfsShareModel, 0, len(ps))}
 		for _, p := range ps {
-			mc.Shares = append(mc.Shares, nfsShareModel{ID: types.StringValue(p.ID), Name: types.StringValue(p.Name), Permission: types.StringValue(p.Permission)})
+			exportPath := types.StringNull()
+			if p.Name != "" {
+				exportPath = types.StringValue(nfsExportPathPrefix + p.Name)
+			}
+			mc.Shares = append(mc.Shares, nfsShareModel{
+				ID:         types.StringValue(p.ID),
+				Name:       types.StringValue(p.Name),
+				Permission: types.StringValue(p.Permission),
+				ExportPath: exportPath,
+			})
 		}
 		m.Clients = append(m.Clients, mc)
 	}

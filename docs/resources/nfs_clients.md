@@ -4,20 +4,20 @@ page_title: "unifidrive_nfs_clients Resource - unifidrive"
 subcategory: ""
 description: |-
   The WHOLE list of NFS clients of the NAS and their permission on each shared drive, managed through the private, undocumented API of the UniFi Drive web application.
-  The NAS replaces the entire list on every write, so this resource manages the whole list: declare every client. A client present on the NAS but missing from the configuration makes the plan fail instead of silently losing its access. There can be only one instance of this resource per NAS; import the current list with terraform import unifidrive_nfs_clients.<name> nfs.
+  The NAS replaces the entire list on every write, so this resource manages the whole list: declare every client. A client present on the NAS but missing from the configuration makes the plan fail instead of silently losing its access, unless that client is explicitly listed in allow_client_removal. There can be only one instance of this resource per NAS; import the current list with tofu import unifidrive_nfs_clients.<name> nfs (or terraform import).
   The NFS Isolated mode (no root squash) is never enabled by this provider, because it is permanent on the NAS: drives that are already isolated stay isolated.
-  Deletion never changes the NAS: destroying the resource or removing its block only removes it from the Terraform state; the NFS list on the NAS stays as it is.
+  Deletion never changes the NAS: destroying the resource or removing its block only removes it from state; the NFS list on the NAS stays as it is.
 ---
 
 # unifidrive_nfs_clients (Resource)
 
 The WHOLE list of NFS clients of the NAS and their permission on each shared drive, managed through the private, undocumented API of the UniFi Drive web application.
 
-The NAS replaces the entire list on every write, so this resource manages the whole list: declare every client. A client present on the NAS but missing from the configuration makes the plan fail instead of silently losing its access. There can be only one instance of this resource per NAS; import the current list with `terraform import unifidrive_nfs_clients.<name> nfs`.
+The NAS replaces the entire list on every write, so this resource manages the whole list: declare every client. A client present on the NAS but missing from the configuration makes the plan fail instead of silently losing its access, unless that client is explicitly listed in `allow_client_removal`. There can be only one instance of this resource per NAS; import the current list with `tofu import unifidrive_nfs_clients.<name> nfs` (or `terraform import`).
 
 The NFS Isolated mode (no root squash) is never enabled by this provider, because it is permanent on the NAS: drives that are already isolated stay isolated.
 
-**Deletion never changes the NAS**: destroying the resource or removing its block only removes it from the Terraform state; the NFS list on the NAS stays as it is.
+**Deletion never changes the NAS**: destroying the resource or removing its block only removes it from state; the NFS list on the NAS stays as it is.
 
 ## Example Usage
 
@@ -53,6 +53,10 @@ resource "unifidrive_shared_drive" "media" {
 ### Required
 
 - `clients` (Attributes Set) Every NFS client of the NAS and its permissions. (see [below for nested schema](#nestedatt--clients))
+
+### Optional
+
+- `allow_client_removal` (Set of String) Optional set of existing NAS NFS client addresses or host names explicitly permitted to be omitted from `clients` and removed from the NAS. Any other undeclared NAS client still fails the plan.
 
 ### Read-Only
 

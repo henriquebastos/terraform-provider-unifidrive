@@ -5,8 +5,9 @@ subcategory: ""
 description: |-
   A UniFi Drive shared drive, managed through the private, undocumented API of the UniFi Drive web application.
   Creating the resource creates an empty shared drive (no quota, no encryption, no member, not exported to any NFS client) on the storage pool of the existing shared drives. Existing shared drives can be imported by id.
-  Deletion never deletes data: destroying the resource or removing its block only removes it from the Terraform state; the shared drive and its data stay on the NAS. Delete a shared drive from the UniFi Drive web UI if you really mean to.
-  Renaming is rejected unless allow_rename = true. A rename changes the NFS export path (/var/nfs/shared/<name>) and breaks existing NFS mounts.
+  Fail-closed refresh: if a tracked shared drive disappears from the NAS or is replaced by another drive with the same name, Read keeps the resource in state and fails with recovery instructions instead of proposing an empty recreate.
+  Deletion never deletes data: destroying the resource or removing its block only removes it from state; the shared drive and its data stay on the NAS. Delete a shared drive from the UniFi Drive web UI if you really mean to.
+  Renaming is rejected unless allow_rename = true. A rename changes the NFS export path (/var/nfs/shared/<name>) as well as SMB and Time Machine share paths.
 ---
 
 # unifidrive_shared_drive (Resource)
@@ -15,9 +16,11 @@ A UniFi Drive shared drive, managed through the private, undocumented API of the
 
 Creating the resource creates an empty shared drive (no quota, no encryption, no member, not exported to any NFS client) on the storage pool of the existing shared drives. Existing shared drives can be imported by id.
 
-**Deletion never deletes data**: destroying the resource or removing its block only removes it from the Terraform state; the shared drive and its data stay on the NAS. Delete a shared drive from the UniFi Drive web UI if you really mean to.
+**Fail-closed refresh**: if a tracked shared drive disappears from the NAS or is replaced by another drive with the same name, `Read` keeps the resource in state and fails with recovery instructions instead of proposing an empty recreate.
 
-**Renaming** is rejected unless `allow_rename = true`. A rename changes the NFS export path (`/var/nfs/shared/<name>`) and breaks existing NFS mounts.
+**Deletion never deletes data**: destroying the resource or removing its block only removes it from state; the shared drive and its data stay on the NAS. Delete a shared drive from the UniFi Drive web UI if you really mean to.
+
+**Renaming** is rejected unless `allow_rename = true`. A rename changes the NFS export path (`/var/nfs/shared/<name>`) as well as SMB and Time Machine share paths.
 
 ## Example Usage
 
@@ -47,19 +50,24 @@ resource "unifidrive_shared_drive" "archive" {
 
 ### Required
 
-- `name` (String) Name of the shared drive. Changing it RENAMES the drive and changes its NFS export path (`/var/nfs/shared/<name>`): rejected unless `allow_rename = true`. Allowed characters: letters, digits, `_` and `.` (no leading dot, no `..`, no hyphen, at most 63 bytes, not a reserved system name).
+- `name` (String) Name of the shared drive. Changing it RENAMES the drive and changes its NFS export path (`/var/nfs/shared/<name>`) and SMB/Time Machine path: rejected unless `allow_rename = true`. Allowed characters: letters, digits, `_` and `.` (no leading dot, no `..`, no hyphen, at most 63 bytes, not a reserved system name).
 
 ### Optional
 
-- `allow_rename` (Boolean) Allow renaming the shared drive. Defaults to `false`. Set it only for a reviewed change: a rename breaks the NFS mounts that use the old path.
+- `allow_rename` (Boolean) Allow renaming the shared drive. Defaults to `false`. Set it only for a reviewed change: a rename breaks NFS, SMB, and Time Machine clients using the old path.
 - `storage_pool_id` (String) Storage pool of the drive. On creation, defaults to the pool of the existing shared drives when there is exactly one. Cannot be changed afterwards.
 
 ### Read-Only
 
 - `encryption_status` (String) Encryption status as reported by the NAS.
-- `id` (String) Drive id. Import an existing shared drive with `terraform import unifidrive_shared_drive.<name> <id>`.
+- `id` (String) Drive id. Import an existing shared drive with `tofu import unifidrive_shared_drive.<name> <id>` (or `terraform import`).
 - `nfs_isolated` (Boolean) Whether the drive is in NFS Isolated mode (read-only; this provider never enables it, as it is permanent on the NAS).
-- `quota` (Number) Quota as reported by the NAS (read-only).
+- `observed_quota_bytes` (Number) Observed quota limit in bytes when limited; null when unlimited or unknown.
+- `observed_quota_known` (Boolean) Whether the NAS reported a known quota state (`observed_quota_bytes` or `observed_quota_unlimited`).
+- `observed_quota_unlimited` (Boolean) Whether the drive quota is observed as unlimited (`-1` on the NAS); null when unknown.
+- `quota` (Number, Deprecated) Raw quota value as reported by the NAS (read-only). Deprecated: use `observed_quota_bytes` and `observed_quota_unlimited` instead.
+- `remote_backup_enabled` (Boolean) Whether remote backup is enabled on the drive as reported by the NAS.
+- `snapshot_enabled` (Boolean) Whether snapshots are enabled on the drive as reported by the NAS.
 - `status` (String) Drive status as reported by the NAS.
 - `type` (String) Drive type, always `shared`.
 

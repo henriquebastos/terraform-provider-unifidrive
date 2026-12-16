@@ -38,13 +38,21 @@ test-tf:
 
 test-upgrade:
 	@if [ -n "$(TOFU)" ]; then \
-		TF_ACC_TERRAFORM_PATH="$(TOFU)" TF_ACC_PROVIDER_HOST="registry.opentofu.org" \
-			go test -race -count=1 -v -run '^TestCLI' ./internal/provider/...; \
+		TF_BIN="$(TOFU)"; TF_HOST="registry.opentofu.org"; \
 	elif [ -n "$(TERRAFORM)" ]; then \
-		TF_ACC_TERRAFORM_PATH="$(TERRAFORM)" TF_ACC_PROVIDER_HOST="registry.terraform.io" \
-			go test -race -count=1 -v -run '^TestCLI' ./internal/provider/...; \
+		TF_BIN="$(TERRAFORM)"; TF_HOST="registry.terraform.io"; \
 	else \
 		echo "neither tofu nor terraform found in PATH" >&2; exit 1; \
+	fi; \
+	out="$$(mktemp)"; \
+	trap 'rm -f "$$out"' EXIT; \
+	TF_ACC_TERRAFORM_PATH="$$TF_BIN" TF_ACC_PROVIDER_HOST="$$TF_HOST" \
+		go test -race -count=1 -v -run '^TestCLI' ./internal/provider/... >"$$out" 2>&1; \
+	rc=$$?; \
+	cat "$$out"; \
+	if [ "$$rc" -ne 0 ]; then exit "$$rc"; fi; \
+	if ! grep -q '^--- PASS: TestCLI' "$$out"; then \
+		echo "error: zero TestCLI tests executed or passed" >&2; exit 1; \
 	fi
 
 # Read-only acceptance tests against a real NAS (needs UNIFIDRIVE_URL,
