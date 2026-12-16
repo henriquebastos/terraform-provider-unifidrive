@@ -7,7 +7,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
-	"github.com/KDTheory/terraform-provider-unifidrive/internal/client"
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
 )
 
 var _ datasource.DataSourceWithConfigure = (*drivesDataSource)(nil)

@@ -1,4 +1,4 @@
-# https://goreleaser.com — layout expected by the Terraform Registry.
+# https://goreleaser.com — layout expected by the OpenTofu Registry and Terraform Registry.
 version: 2
 project_name: terraform-provider-unifidrive
 before:
@@ -12,7 +12,7 @@ builds:
     flags:
       - -trimpath
     ldflags:
-      - "-s -w -X main.version={{.Version}}"
+      - "-s -w -X main.version={{.Version}} -X main.commit={{.ShortCommit}}"
     goos:
       - freebsd
       - windows
@@ -51,6 +51,9 @@ signs:
       - "--detach-sign"
       - "${artifact}"
 release:
+  github:
+    owner: henriquebastos
+    name: terraform-provider-unifidrive
   extra_files:
     - glob: "terraform-registry-manifest.json"
       name_template: "{{ .ProjectName }}_{{ .Version }}_manifest.json"

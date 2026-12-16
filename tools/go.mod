@@ -1,6 +1,6 @@
-module github.com/KDTheory/terraform-provider-unifidrive/tools
+module github.com/henriquebastos/terraform-provider-unifidrive/tools
 
-go 1.27.5
+go 1.26
 
 require github.com/hashicorp/terraform-plugin-docs v0.25.0
 

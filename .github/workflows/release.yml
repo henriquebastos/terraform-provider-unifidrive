@@ -1,11 +1,11 @@
 # Release workflow: a tag vX.Y.Z builds, signs and publishes the release.
 #
-# GPG signing (required by the Terraform Registry):
+# GPG signing (required by the OpenTofu Registry and Terraform Registry):
 #   1. Create a dedicated GPG key for releases.
 #   2. Add two repository secrets:
 #        GPG_PRIVATE_KEY  the ASCII-armored private key
 #        PASSPHRASE       its passphrase
-#   3. Add the public key to your Terraform Registry account.
+#   3. Add the public key to your OpenTofu Registry / Terraform Registry configuration.
 # Until these secrets exist, the "Import GPG key" step fails and nothing is
 # published.
 name: Release
@@ -28,7 +28,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: "go.mod"
+          go-version: "1.26.x"
           cache: true
       - name: Import GPG key
         uses: crazy-max/ghaction-import-gpg@a5df6135843fedd691afbe38f541d68ee155b7fb # v7.1.0

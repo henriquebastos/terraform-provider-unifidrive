@@ -1,7 +1,7 @@
 terraform {
   required_providers {
     unifidrive = {
-      source = "kdtheory/unifidrive"
+      source = "henriquebastos/unifidrive"
     }
   }
 }

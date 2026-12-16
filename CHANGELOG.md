@@ -26,4 +26,4 @@ First public release, planned as 0.1.0.
 - The NFS "Isolated" mode is never sent.
 - Only managed fields are sent to the API (allow list).
 
-[Unreleased]: https://github.com/KDTheory/terraform-provider-unifidrive/commits/main
+[Unreleased]: https://github.com/henriquebastos/terraform-provider-unifidrive/commits/main

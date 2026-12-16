@@ -7,5 +7,5 @@ In short: be respectful, be welcoming, and assume good intent. Harassment of
 any kind is not accepted.
 
 To report unacceptable behavior, use the private
-[security advisory form](https://github.com/KDTheory/terraform-provider-unifidrive/security/advisories/new)
+[security advisory form](https://github.com/henriquebastos/terraform-provider-unifidrive/security/advisories/new)
 of this repository. Reports are handled confidentially by the maintainer.

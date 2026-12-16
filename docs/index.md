@@ -15,7 +15,7 @@ Manages the shared drives and NFS permissions of a UniFi Drive NAS through the p
 terraform {
   required_providers {
     unifidrive = {
-      source = "kdtheory/unifidrive"
+      source = "henriquebastos/unifidrive"
     }
   }
 }

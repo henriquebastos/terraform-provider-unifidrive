@@ -1,9 +1,9 @@
 # Terraform Provider for UniFi Drive
 
-[![Tests](https://github.com/KDTheory/terraform-provider-unifidrive/actions/workflows/test.yml/badge.svg)](https://github.com/KDTheory/terraform-provider-unifidrive/actions/workflows/test.yml)
-[![Security](https://github.com/KDTheory/terraform-provider-unifidrive/actions/workflows/security.yml/badge.svg)](https://github.com/KDTheory/terraform-provider-unifidrive/actions/workflows/security.yml)
-[![Go Report Card](https://goreportcard.com/badge/github.com/KDTheory/terraform-provider-unifidrive)](https://goreportcard.com/report/github.com/KDTheory/terraform-provider-unifidrive)
-[![GitHub release](https://img.shields.io/github/v/release/KDTheory/terraform-provider-unifidrive)](https://github.com/KDTheory/terraform-provider-unifidrive/releases/latest)
+[![Tests](https://github.com/henriquebastos/terraform-provider-unifidrive/actions/workflows/test.yml/badge.svg)](https://github.com/henriquebastos/terraform-provider-unifidrive/actions/workflows/test.yml)
+[![Security](https://github.com/henriquebastos/terraform-provider-unifidrive/actions/workflows/security.yml/badge.svg)](https://github.com/henriquebastos/terraform-provider-unifidrive/actions/workflows/security.yml)
+[![Go Report Card](https://goreportcard.com/badge/github.com/henriquebastos/terraform-provider-unifidrive)](https://goreportcard.com/report/github.com/henriquebastos/terraform-provider-unifidrive)
+[![GitHub release](https://img.shields.io/github/v/release/henriquebastos/terraform-provider-unifidrive)](https://github.com/henriquebastos/terraform-provider-unifidrive/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A Terraform provider to manage **shared drives** and **NFS client
@@ -65,7 +65,7 @@ The provider protects your data first:
 The provider is not yet published on a registry. Build it from source:
 
 ```shell
-git clone https://github.com/KDTheory/terraform-provider-unifidrive.git
+git clone https://github.com/henriquebastos/terraform-provider-unifidrive.git
 cd terraform-provider-unifidrive
 go install .
 ```
@@ -77,7 +77,7 @@ in your CLI configuration (for example `~/.terraformrc`):
 ```hcl
 provider_installation {
   dev_overrides {
-    "registry.terraform.io/kdtheory/unifidrive" = "/path/to/your/go/bin"
+    "registry.opentofu.org/henriquebastos/unifidrive" = "/path/to/your/go/bin"
   }
   direct {}
 }
@@ -89,7 +89,7 @@ provider_installation {
 terraform {
   required_providers {
     unifidrive = {
-      source = "kdtheory/unifidrive"
+      source = "henriquebastos/unifidrive"
     }
   }
 }

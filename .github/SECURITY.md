@@ -14,12 +14,12 @@ or pull requests.**
 
 Use GitHub's private vulnerability reporting instead:
 
-1. Go to the [Security advisories](https://github.com/KDTheory/terraform-provider-unifidrive/security/advisories/new) page.
+1. Go to the [Security advisories](https://github.com/henriquebastos/terraform-provider-unifidrive/security/advisories/new) page.
 2. Give a short title and a detailed description.
 3. Include the steps to reproduce, the impact, and your UniFi OS and Drive
    versions.
 
-Reports are handled by the maintainer, [@KDTheory](https://github.com/KDTheory).
+Reports are handled by the maintainer, [@henriquebastos](https://github.com/henriquebastos).
 You can expect an acknowledgment within 7 days. A fix is released as soon as
 possible, and you are credited if you wish.
 
