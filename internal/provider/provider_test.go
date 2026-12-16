@@ -143,6 +143,18 @@ provider "unifidrive" {
 `
 }
 
+func providerConfigAPIKey(srv *testnas.Server) string {
+	return `
+provider "unifidrive" {
+  url         = "` + srv.URL() + `"
+  api_key     = "` + testnas.DefaultAPIKey + `"
+  ca_cert_pem = <<-EOT
+` + strings.TrimSpace(string(srv.CAPEM())) + `
+  EOT
+}
+`
+}
+
 func TestDataSourcesReadOnly(t *testing.T) {
 	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{

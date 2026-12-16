@@ -1,6 +1,8 @@
 // Package provider exposes the UniFi Drive client to OpenTofu and Terraform.
 //
-// Data sources (read-only): unifidrive_drives, unifidrive_nfs_clients.
+// Data sources (read-only): unifidrive_system, unifidrive_storage_pools,
+// unifidrive_identities, unifidrive_user, unifidrive_group,
+// unifidrive_drives, unifidrive_nfs_clients.
 // Resources: unifidrive_nfs_clients (the whole NFS client list) and
 // unifidrive_shared_drive (create, import, rename; never delete).
 package provider
@@ -302,7 +304,15 @@ func safeCAFileReadError(err error) string {
 }
 
 func (p *unifiDriveProvider) DataSources(context.Context) []func() datasource.DataSource {
-	return []func() datasource.DataSource{newDrivesDataSource, newNFSClientsDataSource}
+	return []func() datasource.DataSource{
+		newDrivesDataSource,
+		newGroupDataSource,
+		newIdentitiesDataSource,
+		newNFSClientsDataSource,
+		newStoragePoolsDataSource,
+		newSystemDataSource,
+		newUserDataSource,
+	}
 }
 
 func (p *unifiDriveProvider) Resources(context.Context) []func() resource.Resource {

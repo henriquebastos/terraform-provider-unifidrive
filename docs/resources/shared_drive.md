@@ -4,7 +4,7 @@ page_title: "unifidrive_shared_drive Resource - unifidrive"
 subcategory: ""
 description: |-
   A UniFi Drive shared drive, managed through the private, undocumented API of the UniFi Drive web application.
-  Creating the resource creates an empty shared drive (no quota, no encryption, no member, not exported to any NFS client) on the storage pool of the existing shared drives. Existing shared drives can be imported by id.
+  Creating the resource creates an empty shared drive (no quota, no encryption, no member, not exported to any NFS client). Storage pool selection uses GET /proxy/drive/api/v2/storage (supporting empty NASes with zero existing shared drives) and rejects degraded or non-operational pools at plan time. Existing shared drives can be imported by id.
   Fail-closed refresh: if a tracked shared drive disappears from the NAS or is replaced by another drive with the same name, Read keeps the resource in state and fails with recovery instructions instead of proposing an empty recreate.
   Deletion never deletes data: destroying the resource or removing its block only removes it from state; the shared drive and its data stay on the NAS. Delete a shared drive from the UniFi Drive web UI if you really mean to.
   Renaming is rejected unless allow_rename = true. A rename changes the NFS export path (/var/nfs/shared/<name>) as well as SMB and Time Machine share paths.
@@ -14,7 +14,7 @@ description: |-
 
 A UniFi Drive shared drive, managed through the private, undocumented API of the UniFi Drive web application.
 
-Creating the resource creates an empty shared drive (no quota, no encryption, no member, not exported to any NFS client) on the storage pool of the existing shared drives. Existing shared drives can be imported by id.
+Creating the resource creates an empty shared drive (no quota, no encryption, no member, not exported to any NFS client). Storage pool selection uses `GET /proxy/drive/api/v2/storage` (supporting empty NASes with zero existing shared drives) and rejects degraded or non-operational pools at plan time. Existing shared drives can be imported by id.
 
 **Fail-closed refresh**: if a tracked shared drive disappears from the NAS or is replaced by another drive with the same name, `Read` keeps the resource in state and fails with recovery instructions instead of proposing an empty recreate.
 
@@ -55,7 +55,7 @@ resource "unifidrive_shared_drive" "archive" {
 ### Optional
 
 - `allow_rename` (Boolean) Allow renaming the shared drive. Defaults to `false`. Set it only for a reviewed change: a rename breaks NFS, SMB, and Time Machine clients using the old path.
-- `storage_pool_id` (String) Storage pool of the drive. On creation, defaults to the pool of the existing shared drives when there is exactly one. Must be non-empty when set. Cannot be changed afterwards.
+- `storage_pool_id` (String) Storage pool of the drive. On creation, resolved via `GET /proxy/drive/api/v2/storage` (defaulting to the sole operational pool when omitted, even on a NAS with zero existing shared drives; falling back to legacy existing-drive pool discovery only if the storage route is absent). Must be non-empty when set. Cannot be changed afterwards.
 
 ### Read-Only
 

@@ -1,4 +1,4 @@
-# Terraform Provider for UniFi Drive
+# Terraform / OpenTofu Provider for UniFi Drive
 
 [![Tests](https://github.com/henriquebastos/terraform-provider-unifidrive/actions/workflows/test.yml/badge.svg)](https://github.com/henriquebastos/terraform-provider-unifidrive/actions/workflows/test.yml)
 [![Security](https://github.com/henriquebastos/terraform-provider-unifidrive/actions/workflows/security.yml/badge.svg)](https://github.com/henriquebastos/terraform-provider-unifidrive/actions/workflows/security.yml)
@@ -6,96 +6,81 @@
 [![GitHub release](https://img.shields.io/github/v/release/henriquebastos/terraform-provider-unifidrive)](https://github.com/henriquebastos/terraform-provider-unifidrive/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A Terraform provider to manage **shared drives** and **NFS client
-access** of the UniFi Drive application on a UniFi NAS (UNAS).
+An OpenTofu (>= 1.11) and Terraform (>= 1.11) provider to inspect UniFi NAS
+hardware, storage pools, and identities, and to manage **shared drives** and
+**NFS client access** on a UniFi NAS (UNAS).
 
 > [!WARNING]
-> **This provider uses the private, undocumented API of UniFi Drive.**
-> Ubiquiti does not publish or support this API. It was read from the Drive
-> web application and has only been tested on **UniFi OS 6.0.20** (Drive web
-> application 4.6.4) on a UNAS Pro. Any firmware or Drive update can change
-> the API and break this provider without notice. Always read the plan before
-> you apply it, and keep backups of your data.
+> **This provider uses private, undocumented UniFi OS / UniFi Drive APIs.**
+> Ubiquiti does not publish or support these endpoints. Hardware verification
+> was performed on a **UNAS Pro** running **UniFi OS 6.0.20** and **Drive 4.6.4**.
+> Any firmware or Drive update can change the API and break this provider
+> without notice. Always review plans before applying and maintain independent
+> backups of your data.
 
-This project is not affiliated with, endorsed by, or associated with
-Ubiquiti Inc. "UniFi" is a trademark of Ubiquiti Inc.
+This project is an independent fork of `KDTheory/terraform-provider-unifidrive`
+and is not affiliated with, endorsed by, or associated with Ubiquiti Inc.
+"UniFi" is a trademark of Ubiquiti Inc.
 
-## What it does
+## What It Provides
 
-| Kind | Name | Purpose |
+### Resources (Local MFA-less Session Required)
+
+| Name | Purpose | Verification |
 |---|---|---|
-| Resource | `unifidrive_shared_drive` | Create an empty shared drive, import an existing one, rename it (opt-in). |
-| Resource | `unifidrive_nfs_clients` | Manage the **whole** NFS client list (clients, permissions, async). |
-| Data source | `unifidrive_drives` | List the drives (id, name, type, status, pool, encryption). |
-| Data source | `unifidrive_nfs_clients` | Read the current NFS client list. |
+| `unifidrive_shared_drive` | Create an empty shared drive (including on an empty NAS via `v2/storage`), import existing shares, opt-in guarded rename; delete is detach-only. | Simulated (`v1` writes) + Hardware-verified (`v2/storage`, `v1/blacklist`) |
+| `unifidrive_nfs_clients` | Manage the full NFS client list with forgotten-client protection, `allow_client_removal`, and TOCTOU guards. | Simulated (`v1` session) |
 
-## Safety by design
+### Data Sources
 
-The provider protects your data first:
+| Name | Auth Mode | Purpose | Verification |
+|---|---|---|---|
+| `unifidrive_system` | `api_key` or `session` | Hardware model, UniFi OS & Drive versions, CPU/memory/NIC telemetry, and per-domain capability matrix. | **Hardware-Verified** (`X-API-Key`) |
+| `unifidrive_storage_pools` | `api_key` or `session` | Storage pools (`configured_raid_level` separate from `active_raid_level`), RAID groups, and all physical drive bays. | **Hardware-Verified** (`X-API-Key`) |
+| `unifidrive_identities` | `api_key` or `session` | UniFi OS users, roles, `is_drive_admin`, and user groups. | **Hardware-Verified** (`X-API-Key`) |
+| `unifidrive_user` | `api_key` or `session` | Unambiguous single-user lookup by `id` or `username`. | **Hardware-Verified** (`X-API-Key`) |
+| `unifidrive_group` | `api_key` or `session` | Unambiguous single-group lookup by `id` or `name`. | **Hardware-Verified** (`X-API-Key`) |
+| `unifidrive_drives` | `session` only | Shared and personal drives inventory (pool, quota observations, protections, NFS isolation). | Simulated (`v1` session) |
+| `unifidrive_nfs_clients` | `session` only | Live NFS client exports and expected `/var/nfs/shared/<name>` paths. | Simulated (`v1` session) |
 
-- **Fail-closed refresh.** If a tracked `unifidrive_shared_drive` disappears
-  from the NAS or another drive takes the same name under a different ID,
-  `Read` keeps the resource in state and fails with explicit recovery guidance
-  (`removed { lifecycle { destroy = false } }`, `state rm`, or `import`) instead
-  of silently proposing an empty recreate.
-- **No deletion, ever.** Removing a `unifidrive_shared_drive` block only
-  removes it from state. Deleting a shared drive deletes its data: do it
-  yourself in the UniFi Drive web application.
-- **TOCTOU precondition checks.** Planned updates capture a canonical SHA-256
-  digest of the live drive or NFS state and abort before mutating the NAS if
-  the target changed between `plan` and `apply`.
-- **Rename is opt-in.** A rename also changes the NFS export path and
-  SMB/Time Machine paths, breaking existing mounts. It is refused at plan time
-  unless `allow_rename = true`, and warns with affected NFS clients.
-- **The NFS list is replaced as a whole** by the NAS on each write. The
-  provider reads the NAS during the plan (even when share IDs are unknown) and
-  refuses any plan that would remove an existing client unless it is explicitly
-  listed in `allow_client_removal`.
-- **The NFS "Isolated" mode is never sent.** On a shared drive, this mode is
-  permanent. The provider copies the current state of each drive and never
-  changes it.
-- **Strict name rules.** Shared drive names are checked at plan time with the
-  same rules as the Drive web application (no hyphen, no space, 63 bytes at
-  most, no reserved system name).
-- Only the fields the provider manages are sent (allow list). Passwords, API
-  keys, cookies, and tokens are redacted from errors and diagnostics.
+See the [Capability Matrix](docs/guides/capability-matrix.md) for full
+endpoint-by-endpoint probe evidence and what remains intentionally unverified
+(ACL writes, quota writes, snapshot policies, SMB settings, recycle bin, and
+encryption).
 
-## Requirements
+## Guides
 
-- [OpenTofu](https://opentofu.org/) >= 1.11 (primary target) or
-  [Terraform](https://developer.hashicorp.com/terraform/downloads) >= 1.11
-- A UniFi NAS with the UniFi Drive application (tested: UNAS Pro, UniFi OS
-  6.0.20)
-- A **local** UniFi OS account with the Drive admin role only, **without MFA**
-  (Drive v1 endpoints do not accept UniFi OS API keys; `api_key` fails closed
-  with an explicit diagnostic on session-only routes)
-- [Go](https://go.dev/doc/install) (see `go.mod`) to build from source
+- [Getting Started](docs/guides/getting-started.md) — Installation, `api_key` vs local MFA-less session auth, and TLS / `CN=unifi.local` setup.
+- [Capability Matrix](docs/guides/capability-matrix.md) — Honest hardware-verified vs simulated-only vs unverified breakdown.
+- [Lifecycle and Recovery](docs/guides/lifecycle-and-recovery.md) — Empty-NAS creation, adoption, detach without data loss, rename impact, fail-closed `NotFound`/`IdentityMismatch`, `AmbiguousWrite`, TOCTOU aborts, and state-loss limits.
+- [Upgrading from Upstream](docs/guides/upgrading-from-upstream.md) — Zero-diff migration from `KDTheory/terraform-provider-unifidrive` via `state replace-provider`.
 
-## Installation
+## Safety by Design
 
-The provider is not yet published on a registry. Build it from source:
+- **Fail-closed refresh:** If a tracked `unifidrive_shared_drive` vanishes or
+  is replaced under a new ID, `Read` keeps the resource in state and emits
+  explicit recovery instructions (`removed { lifecycle { destroy = false } }`,
+  `state rm`, or `import`) instead of proposing an empty recreate.
+- **No deletion, ever:** Removing `unifidrive_shared_drive` or
+  `unifidrive_nfs_clients` detaches state only; NAS shares and files stay intact.
+- **TOCTOU precondition checks:** Updates store canonical SHA-256 digests
+  (`DriveDigest`, `NFSDigest`) in private state and abort before writing if the
+  NAS drifted between `plan` and `apply`.
+- **Empty-NAS & pool-health guards:** `unifidrive_shared_drive` resolves pools
+  via `GET /proxy/drive/api/v2/storage` (working with 0 existing shares),
+  rejects degraded/non-operational pools at plan time, and validates names
+  against the live `GET /proxy/drive/api/v1/blacklist` endpoint.
+- **Opt-in rename with impact warning:** Renaming is refused unless
+  `allow_rename = true` and lists affected NFS clients and SMB/Time Machine
+  path changes in the plan warning.
+- **Anti-lockout auth latch:** HTTP 401, 403, 429, and 499 (MFA required) login
+  failures latch for the run so parallel calls never lock out the account.
+- **Strict secret redaction:** Passwords, API keys, cookies, CSRF tokens, and
+  inline CA PEMs are scrubbed from diagnostics and probe fixtures.
 
-```shell
-git clone https://github.com/henriquebastos/terraform-provider-unifidrive.git
-cd terraform-provider-unifidrive
-go install .
-```
+## Quick Start
 
-Then point OpenTofu (`~/.tofurc`) or Terraform (`~/.terraformrc`) to the binary
-with a
-[development override](https://opentofu.org/docs/cli/config/config-file/#development-overrides-for-provider-developers):
-
-```hcl
-provider_installation {
-  dev_overrides {
-    "registry.opentofu.org/henriquebastos/unifidrive"  = "/path/to/your/go/bin"
-    "registry.terraform.io/henriquebastos/unifidrive"  = "/path/to/your/go/bin"
-  }
-  direct {}
-}
-```
-
-## Quick start
+### Read-Only Inventory (`api_key`)
 
 ```hcl
 terraform {
@@ -106,8 +91,18 @@ terraform {
   }
 }
 
-# Credentials come from the environment:
-#   UNIFIDRIVE_URL, UNIFIDRIVE_USERNAME, UNIFIDRIVE_PASSWORD
+# Set UNIFIDRIVE_URL, UNIFIDRIVE_API_KEY, and UNIFIDRIVE_CA_CERT_FILE
+provider "unifidrive" {}
+
+data "unifidrive_system" "this" {}
+data "unifidrive_storage_pools" "all" {}
+data "unifidrive_identities" "all" {}
+```
+
+### Managing Shared Drives & NFS (`session`)
+
+```hcl
+# Set UNIFIDRIVE_URL, UNIFIDRIVE_USERNAME, UNIFIDRIVE_PASSWORD, UNIFIDRIVE_CA_CERT_FILE
 provider "unifidrive" {}
 
 resource "unifidrive_shared_drive" "media" {
@@ -117,48 +112,18 @@ resource "unifidrive_shared_drive" "media" {
 data "unifidrive_drives" "all" {}
 ```
 
-More examples are in [`examples/`](examples/), and the full reference is in
-[`docs/`](docs/).
-
-## Importing existing drives and NFS clients
-
-Start by importing what already exists. The first plan must be empty.
-
-```hcl
-import {
-  to = unifidrive_shared_drive.media
-  id = "00000000-0000-0000-0000-000000000000" # from data.unifidrive_drives
-}
-
-import {
-  to = unifidrive_nfs_clients.all
-  id = "nfs"
-}
-```
+More examples are in [`examples/`](examples/), and the full generated schema
+reference is in [`docs/`](docs/).
 
 ## Compatibility
 
-| Component | Tested version |
+| Component | Tested Version |
 |---|---|
 | UniFi OS | 6.0.20 |
-| UniFi Drive web application | 4.6.4 |
+| UniFi Drive | 4.6.4 |
 | Hardware | UNAS Pro |
-| OpenTofu | 1.11, 1.12 (CI & local) |
-| Terraform | 1.11, 1.13, 1.14 (CI) |
-
-Other versions may work, but are not tested. Please open an issue with your
-versions if something breaks.
-
-## Limitations
-
-- Shared drives only. The personal drive of a user is refused.
-- No quota, encryption, member or group management: a new shared drive is
-  empty, with no quota, no encryption and no member.
-- The storage pool of a shared drive cannot change after creation.
-- The NFS `no_root_squash` setting is not configurable (it would make the
-  drive "Isolated" for ever).
-- SMB, snapshots and replication are not supported.
-- One session at a time: calls to the NAS are serialized.
+| OpenTofu | 1.11, 1.12 (primary target) |
+| Terraform | 1.11, 1.13, 1.14 |
 
 ## Development
 
@@ -169,7 +134,7 @@ make test-upgrade  # OpenTofu/Terraform CLI E2E tests (TOCTOU, upstream v0 upgra
 make lint          # golangci-lint
 make generate      # format examples and regenerate docs/ with tfplugindocs
 make probe         # run read-only endpoint discovery probe against a NAS
-make test-acc      # acceptance tests against a real NAS (TF_ACC=1, read-only)
+make test-acc      # read-only hardware acceptance tests (TF_ACC=1)
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). To report a vulnerability, see

@@ -484,3 +484,201 @@ func TestSharedDriveRenameImpactWarning(t *testing.T) {
 		t.Errorf("expected fallback NFS warning detail, got:\n%s", warnDetail2)
 	}
 }
+
+// First shared drive creation on an empty NAS (0 existing shared drives)
+// resolves storage_pool_id via GET /proxy/drive/api/v2/storage.
+func TestSharedDriveCreateFirstShareOnEmptyNAS(t *testing.T) {
+	srv := startNAS(t, testnas.WithDrives([]testnas.Drive{}))
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		CheckDestroy:             createsOnly(srv, "first_share"),
+		Steps: []resource.TestStep{
+			{
+				Config: providerConfig(srv) + hclDrive("first_share"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("unifidrive_shared_drive.media", "id", "d-new-1"),
+					resource.TestCheckResourceAttr("unifidrive_shared_drive.media", "name", "first_share"),
+					resource.TestCheckResourceAttr("unifidrive_shared_drive.media", "storage_pool_id", "pool-1"),
+					createsOnly(srv, "first_share"),
+				),
+			},
+			{Config: providerConfig(srv) + hclDrive("first_share"), PlanOnly: true},
+		},
+	})
+}
+
+// Degraded / non-operational pools are rejected at plan time (both explicit and
+// automatic pool selection) with zero writes to the NAS.
+func TestSharedDriveCreateDegradedPoolRejectedAtPlanTime(t *testing.T) {
+	degradedOverview := testnas.StorageOverview{
+		Pools: []testnas.StoragePool{
+			{
+				ID:                "pool-deg",
+				Number:            1,
+				Status:            "degraded",
+				DataStatus:        "degraded",
+				Capacity:          8000000000000,
+				Usage:             1000,
+				PreferLevel:       "raid5",
+				ActiveRAIDGroupID: "rg-deg",
+				RAIDGroups: []testnas.RAIDGroup{
+					{
+						ID:                 "rg-deg",
+						Number:             1,
+						ConfigLevel:        "raid5",
+						CurrentLevel:       "raid1",
+						CurrentProtection:  0,
+						ExpectedProtection: 1,
+					},
+				},
+			},
+		},
+	}
+
+	t.Run("explicit_degraded_pool", func(t *testing.T) {
+		srv := startNAS(t,
+			testnas.WithDrives([]testnas.Drive{}),
+			testnas.WithStorageOverview(degradedOverview),
+		)
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: providerFactories(),
+			Steps: []resource.TestStep{{
+				Config: providerConfig(srv) + `
+resource "unifidrive_shared_drive" "media" {
+  name            = "projects"
+  storage_pool_id = "pool-deg"
+}
+`,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`Storage pool is not operational[\s\S]*pool-deg`),
+			}},
+		})
+		assertNoMutatingHTTPRequests(t, srv, 0)
+	})
+
+	t.Run("auto_selected_degraded_pool", func(t *testing.T) {
+		srv := startNAS(t,
+			testnas.WithDrives([]testnas.Drive{}),
+			testnas.WithStorageOverview(degradedOverview),
+		)
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: providerFactories(),
+			Steps: []resource.TestStep{{
+				Config:      providerConfig(srv) + hclDrive("projects"),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`Creation rejected[\s\S]*no operational storage pool`),
+			}},
+		})
+		assertNoMutatingHTTPRequests(t, srv, 0)
+	})
+}
+
+// Legacy fallback only triggers on confirmed 404/405 for v2/storage; 5xx fails closed.
+func TestSharedDriveCreateStorageRouteFallbackAndFailClosed(t *testing.T) {
+	t.Run("fallback_on_storage_404", func(t *testing.T) {
+		srv := startNAS(t)
+		srv.InjectStatus("/proxy/drive/api/v2/storage", http.StatusNotFound)
+		defer srv.ClearFaults()
+
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: providerFactories(),
+			CheckDestroy:             createsOnly(srv, "legacy_share"),
+			Steps: []resource.TestStep{{
+				Config: providerConfig(srv) + hclDrive("legacy_share"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("unifidrive_shared_drive.media", "storage_pool_id", "pool-1"),
+					createsOnly(srv, "legacy_share"),
+				),
+			}},
+		})
+	})
+
+	t.Run("fail_closed_on_storage_500", func(t *testing.T) {
+		srv := startNAS(t)
+		srv.InjectStatus("/proxy/drive/api/v2/storage", http.StatusInternalServerError)
+		defer srv.ClearFaults()
+
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: providerFactories(),
+			Steps: []resource.TestStep{{
+				Config:      providerConfig(srv) + hclDrive("projects"),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`UniFi Drive NAS unavailable[\s\S]*500`),
+			}},
+		})
+		assertNoMutatingHTTPRequests(t, srv, 0)
+	})
+}
+
+// Live GET /proxy/drive/api/v1/blacklist is enforced at plan time for both
+// creation and rename, fails closed on unexpected errors, and skips best-effort
+// only when the blacklist route returns 404/405.
+func TestSharedDriveLiveBlacklistCreateAndRename(t *testing.T) {
+	t.Run("create_rejected_by_live_blacklist", func(t *testing.T) {
+		srv := startNAS(t, testnas.WithBlacklist([]string{"custom_reserved_share"}))
+		for _, name := range []string{"custom_reserved_share", "CUSTOM_RESERVED_SHARE"} {
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: providerFactories(),
+				Steps: []resource.TestStep{{
+					Config:      providerConfig(srv) + hclDrive(name),
+					PlanOnly:    true,
+					ExpectError: regexp.MustCompile(`Reserved shared drive name[\s\S]*blacklist`),
+				}},
+			})
+		}
+		assertNoMutatingHTTPRequests(t, srv, 0)
+	})
+
+	t.Run("rename_rejected_by_live_blacklist", func(t *testing.T) {
+		srv := startNAS(t, testnas.WithBlacklist([]string{"custom_reserved_share"}))
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: providerFactories(),
+			CheckDestroy:             driveWrites(srv),
+			Steps: []resource.TestStep{
+				{
+					Config:             providerConfig(srv) + hclDrive("Media"),
+					ResourceName:       "unifidrive_shared_drive.media",
+					ImportState:        true,
+					ImportStateId:      "d-media",
+					ImportStatePersist: true,
+				},
+				{
+					Config:      providerConfig(srv) + hclDriveRenamable("custom_reserved_share"),
+					PlanOnly:    true,
+					ExpectError: regexp.MustCompile(`Reserved shared drive name[\s\S]*blacklist`),
+				},
+			},
+		})
+	})
+
+	t.Run("blacklist_500_fails_closed", func(t *testing.T) {
+		srv := startNAS(t)
+		srv.InjectStatus("/proxy/drive/api/v1/blacklist", http.StatusInternalServerError)
+		defer srv.ClearFaults()
+
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: providerFactories(),
+			Steps: []resource.TestStep{{
+				Config:      providerConfig(srv) + hclDrive("projects"),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`UniFi Drive NAS unavailable[\s\S]*500`),
+			}},
+		})
+		assertNoMutatingHTTPRequests(t, srv, 0)
+	})
+
+	t.Run("blacklist_404_skips_best_effort", func(t *testing.T) {
+		srv := startNAS(t)
+		srv.InjectStatus("/proxy/drive/api/v1/blacklist", http.StatusNotFound)
+		defer srv.ClearFaults()
+
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: providerFactories(),
+			CheckDestroy:             createsOnly(srv, "projects"),
+			Steps: []resource.TestStep{{
+				Config: providerConfig(srv) + hclDrive("projects"),
+				Check:  createsOnly(srv, "projects"),
+			}},
+		})
+	})
+}

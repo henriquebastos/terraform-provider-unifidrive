@@ -145,6 +145,26 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 			}
 			return "Shared drive not found on NAS", b.String()
 		}
+		if ce.Status == 0 {
+			switch dctx.ResourceType {
+			case "unifidrive_user":
+				detailText := msg
+				if detailText == "" {
+					detailText = "No UniFi OS user matched the requested lookup."
+				}
+				return "UniFi OS user not found", detailText + " Inspect available users with `data.unifidrive_identities`."
+			case "unifidrive_group":
+				detailText := msg
+				if detailText == "" {
+					detailText = "No UniFi OS user group matched the requested lookup."
+				}
+				return "UniFi OS user group not found", detailText + " Inspect available groups with `data.unifidrive_identities`."
+			default:
+				if msg != "" {
+					return "UniFi Drive object not found", msg
+				}
+			}
+		}
 		var b strings.Builder
 		b.WriteString("The UniFi Drive API endpoint returned a not-found response without a valid inventory read. ")
 		b.WriteString("No state changes were proposed; verify the NAS firmware/Drive version and endpoint availability.")
@@ -190,6 +210,14 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 		return "Shared drive identity mismatch", b.String()
 
 	case client.KindAuthFailed:
+		if ce.Status == 499 || ce.Code == "login_mfa_required" {
+			return "UniFi Drive login requires MFA (HTTP 499)",
+				"Authentication to the UniFi OS console was rejected because the account requires multi-factor authentication (HTTP 499). " +
+					"This provider does not support interactive MFA sessions, and failed login attempts are latched for the rest of this run to prevent account lockout.\n\n" +
+					"Use an API key (`api_key` / `UNIFIDRIVE_API_KEY`) for read-only v2 inventory data sources " +
+					"(`unifidrive_system`, `unifidrive_storage_pools`, `unifidrive_identities`, `unifidrive_user`, `unifidrive_group`), " +
+					"or configure a dedicated local UniFi OS account with MFA disabled for Drive v1 data sources and resources."
+		}
 		var b strings.Builder
 		b.WriteString("Authentication to the UniFi Drive NAS was rejected. ")
 		b.WriteString("Verify the credentials for a dedicated local UniFi OS account with Drive admin access and MFA disabled. ")
@@ -244,6 +272,17 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 		return "Unexpected UniFi Drive API response (contract drift)", b.String()
 
 	case client.KindPreconditionFailed:
+		if ce.Code == "pool_not_operational" {
+			var b strings.Builder
+			if msg != "" {
+				b.WriteString(msg)
+				b.WriteString("\n\n")
+			} else {
+				b.WriteString("The selected storage pool is not operational.\n\n")
+			}
+			b.WriteString("Inspect pool health via `data.unifidrive_storage_pools` or the UniFi Drive web UI and resolve any degraded or initializing pool state before creating a shared drive.")
+			return "Storage pool is not operational", b.String()
+		}
 		var b strings.Builder
 		b.WriteString("The target state on the UniFi Drive NAS changed between plan and apply, so the write was aborted before mutating the NAS.\n\n")
 		if msg != "" {
@@ -293,8 +332,13 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 
 	case client.KindConflict:
 		summary := "UniFi Drive conflict"
-		if dctx.Action == "create shared drive" {
+		switch {
+		case dctx.Action == "create shared drive":
 			summary = "Creation rejected"
+		case dctx.ResourceType == "unifidrive_user":
+			summary = "Ambiguous UniFi OS user lookup"
+		case dctx.ResourceType == "unifidrive_group":
+			summary = "Ambiguous UniFi OS user group lookup"
 		}
 		var b strings.Builder
 		if msg != "" {

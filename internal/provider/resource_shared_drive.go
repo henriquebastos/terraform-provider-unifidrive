@@ -2,11 +2,14 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -69,8 +72,8 @@ func (r *sharedDriveResource) Metadata(_ context.Context, req resource.MetadataR
 func (r *sharedDriveResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	const (
 		descResource = "A UniFi Drive shared drive, managed through the private, undocumented API of the UniFi Drive web application.\n\n" +
-			"Creating the resource creates an empty shared drive (no quota, no encryption, no member, not exported to any NFS client) " +
-			"on the storage pool of the existing shared drives. Existing shared drives can be imported by id.\n\n" +
+			"Creating the resource creates an empty shared drive (no quota, no encryption, no member, not exported to any NFS client). " +
+			"Storage pool selection uses `GET /proxy/drive/api/v2/storage` (supporting empty NASes with zero existing shared drives) and rejects degraded or non-operational pools at plan time. Existing shared drives can be imported by id.\n\n" +
 			"**Fail-closed refresh**: if a tracked shared drive disappears from the NAS or is replaced by another drive with the same name, " +
 			"`Read` keeps the resource in state and fails with recovery instructions instead of proposing an empty recreate.\n\n" +
 			"**Deletion never deletes data**: destroying the resource or removing its block only removes it from state; " +
@@ -90,7 +93,7 @@ func (r *sharedDriveResource) Schema(_ context.Context, _ resource.SchemaRequest
 		descEnc                    = "Encryption status as reported by the NAS."
 		descSnapshot               = "Whether snapshots are enabled on the drive as reported by the NAS; null when unreported."
 		descRemoteBackup           = "Whether remote backup is enabled on the drive as reported by the NAS; null when unreported."
-		descPool                   = "Storage pool of the drive. On creation, defaults to the pool of the existing shared drives when there is exactly one. Must be non-empty when set. Cannot be changed afterwards."
+		descPool                   = "Storage pool of the drive. On creation, resolved via `GET /proxy/drive/api/v2/storage` (defaulting to the sole operational pool when omitted, even on a NAS with zero existing shared drives; falling back to legacy existing-drive pool discovery only if the storage route is absent). Must be non-empty when set. Cannot be changed afterwards."
 	)
 	computed := func(d string) schema.StringAttribute {
 		return schema.StringAttribute{Computed: true, Description: d, MarkdownDescription: d,
@@ -204,7 +207,29 @@ func (r *sharedDriveResource) planCreate(ctx context.Context, req resource.Modif
 		}, err)
 		return
 	}
-	pool, _, err := client.PlanCreateSharedDrive(ds, plan.Name.ValueString(), configuredPool.ValueString())
+	if !r.checkLiveBlacklist(ctx, plan.Name.ValueString(), path.Root("name"), diagContext{
+		Action:       "read reserved share name blacklist",
+		ResourceType: "unifidrive_shared_drive",
+		ResourceName: plan.Name.ValueString(),
+		Secrets:      r.secrets,
+	}, &resp.Diagnostics) {
+		return
+	}
+
+	var pools []client.StoragePool
+	if storageInv, storageErr := r.c.GetStorage(ctx); storageErr == nil {
+		pools = storageInv.Pools
+	} else if !isMissingRouteError(storageErr, "/storage", "/proxy/drive/api/v2/storage") {
+		appendClientError(&resp.Diagnostics, diagContext{
+			Action:       "read storage pools",
+			ResourceType: "unifidrive_shared_drive",
+			ResourceName: plan.Name.ValueString(),
+			Secrets:      r.secrets,
+		}, storageErr)
+		return
+	}
+
+	pool, _, err := client.PlanCreateSharedDriveWithPools(ds, pools, plan.Name.ValueString(), configuredPool.ValueString())
 	if err != nil {
 		if client.IsKind(err, client.KindConflict) {
 			appendClientAttributeError(&resp.Diagnostics, path.Root("name"), diagContext{
@@ -213,6 +238,20 @@ func (r *sharedDriveResource) planCreate(ctx context.Context, req resource.Modif
 				ResourceName: plan.Name.ValueString(),
 				Secrets:      r.secrets,
 			}, err)
+			return
+		}
+		if client.IsKind(err, client.KindPreconditionFailed) {
+			dctx := diagContext{
+				Action:       "create shared drive",
+				ResourceType: "unifidrive_shared_drive",
+				ResourceName: plan.Name.ValueString(),
+				Secrets:      r.secrets,
+			}
+			if !configuredPool.IsNull() {
+				appendClientAttributeError(&resp.Diagnostics, path.Root("storage_pool_id"), dctx, err)
+			} else {
+				appendClientError(&resp.Diagnostics, dctx, err)
+			}
 			return
 		}
 		resp.Diagnostics.AddAttributeError(path.Root("name"), "Creation rejected", redactDiagText(err.Error(), r.secrets...))
@@ -307,8 +346,60 @@ func (r *sharedDriveResource) planUpdate(ctx context.Context, req resource.Modif
 	}
 
 	if nameChanged && after.AllowRename.ValueBool() {
+		if !r.checkLiveBlacklist(ctx, after.Name.ValueString(), path.Root("name"), diagContext{
+			Action:       "read reserved share name blacklist",
+			ResourceType: "unifidrive_shared_drive",
+			ResourceID:   before.ID.ValueString(),
+			ResourceName: after.Name.ValueString(),
+			Secrets:      r.secrets,
+		}, &resp.Diagnostics) {
+			return
+		}
 		r.warnRenameImpact(ctx, before.ID.ValueString(), before.Name.ValueString(), after.Name.ValueString(), resp)
 	}
+}
+
+func (r *sharedDriveResource) checkLiveBlacklist(ctx context.Context, name string, attrPath path.Path, dctx diagContext, diags *diag.Diagnostics) bool {
+	blacklist, err := r.c.GetBlacklist(ctx)
+	if err != nil {
+		if isMissingRouteError(err, "/blacklist", "/proxy/drive/api/v1/blacklist") {
+			return true
+		}
+		appendClientError(diags, dctx, err)
+		return false
+	}
+	for _, reserved := range blacklist {
+		if strings.EqualFold(reserved, name) {
+			diags.AddAttributeError(
+				attrPath,
+				"Reserved shared drive name",
+				fmt.Sprintf("%q is reserved by the NAS blacklist (GET /proxy/drive/api/v1/blacklist) and cannot be used as a shared drive name.", name),
+			)
+			return false
+		}
+	}
+	return true
+}
+
+func isMissingRouteError(err error, allowedPaths ...string) bool {
+	if err == nil {
+		return false
+	}
+	var ce *client.Error
+	if !errors.As(err, &ce) {
+		return false
+	}
+	validMissing := (ce.Status == http.StatusNotFound && ce.Kind == client.KindNotFound) ||
+		(ce.Status == http.StatusMethodNotAllowed && ce.Kind == client.KindUnsupported)
+	if !validMissing {
+		return false
+	}
+	for _, p := range allowedPaths {
+		if ce.Path == p {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *sharedDriveResource) warnRenameImpact(ctx context.Context, driveID, oldName, newName string, resp *resource.ModifyPlanResponse) {
@@ -349,6 +440,14 @@ func (r *sharedDriveResource) Create(ctx context.Context, req resource.CreateReq
 	var plan sharedDriveResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !r.checkLiveBlacklist(ctx, plan.Name.ValueString(), path.Root("name"), diagContext{
+		Action:       "read reserved share name blacklist",
+		ResourceType: "unifidrive_shared_drive",
+		ResourceName: plan.Name.ValueString(),
+		Secrets:      r.secrets,
+	}, &resp.Diagnostics) {
 		return
 	}
 	d, err := r.c.CreateSharedDrive(ctx, plan.Name.ValueString(), plan.StoragePoolID.ValueString())
@@ -436,6 +535,15 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 		return
 
 	case renaming && plan.AllowRename.ValueBool():
+		if !r.checkLiveBlacklist(ctx, plan.Name.ValueString(), path.Root("name"), diagContext{
+			Action:       "read reserved share name blacklist",
+			ResourceType: "unifidrive_shared_drive",
+			ResourceID:   id,
+			ResourceName: plan.Name.ValueString(),
+			Secrets:      r.secrets,
+		}, &resp.Diagnostics) {
+			return
+		}
 		if err := r.c.RenameSharedDriveWithOptions(ctx, id, plan.Name.ValueString(), expectedDigest); err != nil {
 			appendClientError(&resp.Diagnostics, diagContext{
 				Action:       "rename shared drive",
