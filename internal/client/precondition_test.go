@@ -13,7 +13,7 @@ func TestDriveDigestDeterminismAndSensitivity(t *testing.T) {
 		Status:           "active",
 		Quota:            -1,
 		NFSIsolated:      ptr(false),
-		Protections:      Protections{EncryptionStatus: "unencrypted", SnapshotEnabled: true},
+		Protections:      Protections{EncryptionStatus: "unencrypted", SnapshotEnabled: ptr(true)},
 		StoragePoolID:    "pool-1",
 		DataSync:         "standard",
 		RecordSize:       "128K",
@@ -46,9 +46,15 @@ func TestDriveDigestDeterminismAndSensitivity(t *testing.T) {
 	}
 
 	snapOff := base
-	snapOff.Protections.SnapshotEnabled = false
+	snapOff.Protections.SnapshotEnabled = ptr(false)
 	if DriveDigest(snapOff) == d1 {
 		t.Fatal("expected Protections change to change DriveDigest")
+	}
+
+	snapNil := base
+	snapNil.Protections.SnapshotEnabled = nil
+	if DriveDigest(snapNil) == DriveDigest(snapOff) {
+		t.Fatal("expected SnapshotEnabled nil vs false to yield different digests")
 	}
 }
 

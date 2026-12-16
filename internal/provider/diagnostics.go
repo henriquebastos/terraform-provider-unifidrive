@@ -20,6 +20,7 @@ type diagContext struct {
 	ResourceType string
 	ResourceID   string
 	ResourceName string
+	Secrets      []string
 }
 
 type privateStateReader interface {
@@ -30,8 +31,51 @@ type privateStateWriter interface {
 	SetKey(ctx context.Context, key string, value []byte) diag.Diagnostics
 }
 
-func redactDiagText(s string) string {
-	return client.RedactStringWithOptions(strings.TrimSpace(s), client.RedactOptions{})
+// providerClient bundles the UniFi Drive client with configured secret strings
+// so diagnostics can scrub echoed credentials even if they do not match generic
+// redaction patterns.
+type providerClient struct {
+	client  *client.Client
+	secrets []string
+}
+
+func collectSecrets(values ...string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	for _, raw := range values {
+		add(raw)
+		if strings.Contains(raw, "\n") {
+			for _, line := range strings.Split(raw, "\n") {
+				line = strings.TrimSpace(line)
+				// Scrub non-trivial PEM body lines as well as the full PEM block.
+				if len(line) >= 12 && !strings.HasPrefix(line, "-----") {
+					add(line)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func redactDiagText(s string, secrets ...string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	for _, sec := range secrets {
+		if sec != "" && strings.Contains(s, sec) {
+			s = strings.ReplaceAll(s, sec, "[REDACTED]")
+		}
+	}
+	return client.RedactStringWithOptions(s, client.RedactOptions{})
 }
 
 func appendClientError(diags *diag.Diagnostics, dctx diagContext, err error) {
@@ -53,7 +97,7 @@ func appendClientAttributeError(diags *diag.Diagnostics, attrPath path.Path, dct
 func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 	var nfsErr *client.NFSPlanError
 	if errors.As(err, &nfsErr) {
-		return "NFS plan rejected", redactDiagText(nfsErr.Error())
+		return "NFS plan rejected", redactDiagText(nfsErr.Error(), dctx.Secrets...)
 	}
 
 	var ce *client.Error
@@ -62,11 +106,11 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 		if dctx.Action != "" {
 			summary = fmt.Sprintf("Unable to %s", dctx.Action)
 		}
-		return summary, redactDiagText(err.Error())
+		return summary, redactDiagText(err.Error(), dctx.Secrets...)
 	}
 
-	msg := redactDiagText(ce.Message)
-	detail := redactDiagText(ce.Detail)
+	msg := redactDiagText(ce.Message, dctx.Secrets...)
+	detail := redactDiagText(ce.Detail, dctx.Secrets...)
 	resType := dctx.ResourceType
 	if resType == "" {
 		resType = "unifidrive_shared_drive"
@@ -74,7 +118,9 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 
 	switch ce.Kind {
 	case client.KindNotFound:
-		if dctx.ResourceType == "unifidrive_shared_drive" {
+		// Gate missing-drive detach/import guidance strictly on confirmed
+		// inventory absence (ErrDriveNotFound), never on route-level HTTP 404.
+		if dctx.ResourceType == "unifidrive_shared_drive" && errors.Is(err, client.ErrDriveNotFound) {
 			var b strings.Builder
 			if dctx.ResourceID != "" && dctx.ResourceName != "" {
 				fmt.Fprintf(&b, "Shared drive %q (id %q) was not found in a valid NAS inventory read. ", dctx.ResourceName, dctx.ResourceID)
@@ -85,14 +131,33 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 			}
 			b.WriteString("To prevent silently proposing a new empty drive over a missing or renamed share, this provider keeps the resource in state and fails closed.\n\n")
 			b.WriteString("Recovery options:\n")
-			b.WriteString("1. Detach from state without modifying the NAS: add a `removed { from = unifidrive_shared_drive.<name> lifecycle { destroy = false } }` block and run `tofu apply -refresh=false`, or run `tofu state rm unifidrive_shared_drive.<name>` (or `terraform state rm`).\n")
+			b.WriteString("1. Detach from state without modifying the NAS by replacing the `resource \"unifidrive_shared_drive\" \"<name>\"` block with:\n\n")
+			b.WriteString("  removed {\n")
+			b.WriteString("    from = unifidrive_shared_drive.<name>\n")
+			b.WriteString("    lifecycle {\n")
+			b.WriteString("      destroy = false\n")
+			b.WriteString("    }\n")
+			b.WriteString("  }\n\n")
+			b.WriteString("and running `tofu apply -refresh=false`, or by running `tofu state rm unifidrive_shared_drive.<name>` (or `terraform state rm`).\n")
 			b.WriteString("2. If the drive was restored on the NAS under a new ID, detach the stale state entry and import the restored drive: `tofu import unifidrive_shared_drive.<name> <new-id>`.")
 			if msg != "" {
 				fmt.Fprintf(&b, "\n\nNAS detail: %s", msg)
 			}
 			return "Shared drive not found on NAS", b.String()
 		}
-		return "UniFi Drive resource not found", joinNonEmpty(msg, detail)
+		var b strings.Builder
+		b.WriteString("The UniFi Drive API endpoint returned a not-found response without a valid inventory read. ")
+		b.WriteString("No state changes were proposed; verify the NAS firmware/Drive version and endpoint availability.")
+		if ce.Path != "" {
+			fmt.Fprintf(&b, " Endpoint: %s.", redactDiagText(ce.Path, dctx.Secrets...))
+		}
+		if ce.Status > 0 {
+			fmt.Fprintf(&b, " HTTP status: %d.", ce.Status)
+		}
+		if msg != "" {
+			fmt.Fprintf(&b, " Detail: %s", msg)
+		}
+		return "UniFi Drive endpoint or resource not found", b.String()
 
 	case client.KindIdentityMismatch:
 		var b strings.Builder
@@ -109,7 +174,14 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 		b.WriteString("This provider refuses to silently adopt a replacement drive because it may have different data, quota, or permissions.\n\n")
 		b.WriteString("Recovery options:\n")
 		b.WriteString("1. Inspect the NAS to confirm whether the replacement drive is the expected share.\n")
-		b.WriteString("2. Detach the stale state entry with `removed { from = " + resType + ".<name> lifecycle { destroy = false } }` (run `tofu apply -refresh=false`) or `tofu state rm " + resType + ".<name>`.\n")
+		fmt.Fprintf(&b, "2. Detach the stale state entry by replacing the `resource %q \"<name>\"` block with:\n\n", resType)
+		b.WriteString("  removed {\n")
+		fmt.Fprintf(&b, "    from = %s.<name>\n", resType)
+		b.WriteString("    lifecycle {\n")
+		b.WriteString("      destroy = false\n")
+		b.WriteString("    }\n")
+		b.WriteString("  }\n\n")
+		fmt.Fprintf(&b, "and running `tofu apply -refresh=false`, or run `tofu state rm %s.<name>`.\n", resType)
 		if ce.ConflictingID != "" {
 			fmt.Fprintf(&b, "3. If you intend to manage the replacement drive, import it explicitly: `tofu import %s.<name> %s`.", resType, ce.ConflictingID)
 		} else {
@@ -133,7 +205,7 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 		b.WriteString("API key authentication (`api_key` / `UNIFIDRIVE_API_KEY`) is not accepted by Drive v1 endpoints.\n\n")
 		b.WriteString("Configure the provider with a dedicated local Drive-only account (`username` + `password`) instead of `api_key`.")
 		if ce.Path != "" {
-			fmt.Fprintf(&b, " (endpoint: %s)", redactDiagText(ce.Path))
+			fmt.Fprintf(&b, " (endpoint: %s)", redactDiagText(ce.Path, dctx.Secrets...))
 		}
 		return "Authentication mode unsupported for endpoint", b.String()
 
@@ -145,7 +217,7 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 			b.WriteString("The UniFi Drive NAS could not be reached or returned a transient error.")
 		}
 		if ce.Path != "" {
-			fmt.Fprintf(&b, " Path: %s.", redactDiagText(ce.Path))
+			fmt.Fprintf(&b, " Path: %s.", redactDiagText(ce.Path, dctx.Secrets...))
 		}
 		if ce.Status > 0 {
 			fmt.Fprintf(&b, " HTTP status: %d.", ce.Status)
@@ -161,10 +233,10 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 		b.WriteString("The UniFi Drive NAS returned an unexpected, malformed, or incomplete API response. ")
 		b.WriteString("The provider failed closed to protect NAS state from partial reads or firmware API changes.")
 		if ce.Path != "" {
-			fmt.Fprintf(&b, " Endpoint: %s.", redactDiagText(ce.Path))
+			fmt.Fprintf(&b, " Endpoint: %s.", redactDiagText(ce.Path, dctx.Secrets...))
 		}
 		if ce.Code != "" {
-			fmt.Fprintf(&b, " Code: %s.", redactDiagText(ce.Code))
+			fmt.Fprintf(&b, " Code: %s.", redactDiagText(ce.Code, dctx.Secrets...))
 		}
 		if msg != "" {
 			fmt.Fprintf(&b, " Detail: %s", msg)
@@ -193,6 +265,19 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 			fmt.Fprintf(&b, "Import the created drive into state instead of retrying creation:\n  tofu import %s.<name> %s\n(or `terraform import %s.<name> %s`).",
 				resType, ce.CreatedID, resType, ce.CreatedID)
 			return "Ambiguous write result: drive created on NAS", b.String()
+		}
+		if dctx.Action == "rename shared drive" || ce.Code == "rename_readback_failed" {
+			b.WriteString("The rename request was sent to the UniFi Drive NAS, but confirming the updated drive name failed. ")
+			if msg != "" {
+				b.WriteString(msg)
+				b.WriteString(" ")
+			}
+			if dctx.ResourceID != "" {
+				fmt.Fprintf(&b, "Inspect tracked drive ID %q and its current name on the NAS (via `data.unifidrive_drives` or the UniFi Drive web UI), then re-run `tofu plan` to refresh state before retrying.", dctx.ResourceID)
+			} else {
+				b.WriteString("Inspect the tracked drive ID and its current name on the NAS (via `data.unifidrive_drives` or the UniFi Drive web UI), then re-run `tofu plan` to refresh state before retrying.")
+			}
+			return "Ambiguous rename result on UniFi Drive NAS", b.String()
 		}
 		b.WriteString("The write request to the UniFi Drive NAS had an ambiguous outcome and could not be verified automatically. ")
 		if msg != "" {
@@ -240,7 +325,7 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 		if dctx.Action != "" {
 			summary = fmt.Sprintf("Unable to %s", dctx.Action)
 		}
-		return summary, joinNonEmpty(msg, detail, redactDiagText(ce.Error()))
+		return summary, joinNonEmpty(msg, detail, redactDiagText(ce.Error(), dctx.Secrets...))
 	}
 }
 
@@ -265,12 +350,44 @@ func observeQuota(raw int64) (quotaBytes types.Int64, quotaUnlimited types.Bool,
 	}
 }
 
+func stringValueOrNull(s string) types.String {
+	if s == "" {
+		return types.StringNull()
+	}
+	return types.StringValue(s)
+}
+
+func boolPtrValueOrNull(p *bool) types.Bool {
+	if p == nil {
+		return types.BoolNull()
+	}
+	return types.BoolValue(*p)
+}
+
 func isNilInterface(v any) bool {
 	if v == nil {
 		return true
 	}
 	rv := reflect.ValueOf(v)
 	return rv.Kind() == reflect.Ptr && rv.IsNil()
+}
+
+func isValidDigest(s string) bool {
+	const prefix = "sha256:"
+	if !strings.HasPrefix(s, prefix) {
+		return false
+	}
+	hexPart := s[len(prefix):]
+	if len(hexPart) != 64 {
+		return false
+	}
+	for i := 0; i < len(hexPart); i++ {
+		c := hexPart[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func setPrivateString(ctx context.Context, pw privateStateWriter, key, value string, diags *diag.Diagnostics) {
@@ -289,19 +406,43 @@ func setPrivateString(ctx context.Context, pw privateStateWriter, key, value str
 	diags.Append(pw.SetKey(ctx, key, encoded)...)
 }
 
-func getPrivateString(ctx context.Context, pr privateStateReader, key string, diags *diag.Diagnostics) string {
+// getOptionalPrivateDigest reads an optional digest from private state. If the
+// key is absent, it returns ("", false). If present but malformed or empty, it
+// appends an error diagnostic and returns ("", true).
+func getOptionalPrivateDigest(ctx context.Context, pr privateStateReader, key string, diags *diag.Diagnostics) (string, bool) {
 	if isNilInterface(pr) {
-		return ""
+		return "", false
 	}
 	raw, d := pr.GetKey(ctx, key)
 	diags.Append(d...)
 	if diags.HasError() || len(raw) == 0 {
-		return ""
+		return "", false
 	}
 	var value string
-	if err := json.Unmarshal(raw, &value); err != nil {
-		diags.AddError("Invalid private precondition state", "Failed to decode private precondition digest; re-run plan.")
+	if err := json.Unmarshal(raw, &value); err != nil || !isValidDigest(value) {
+		diags.AddError(
+			"Invalid update precondition digest",
+			"The stored private precondition digest is missing or malformed. Re-run `tofu plan` (with refresh enabled) to establish a fresh NAS baseline before applying.",
+		)
+		return "", true
+	}
+	return value, true
+}
+
+// requirePrivateDigest enforces fail-closed presence of a valid sha256 digest
+// in private state before planning or executing any update.
+func requirePrivateDigest(ctx context.Context, pr privateStateReader, key string, diags *diag.Diagnostics) string {
+	digest, present := getOptionalPrivateDigest(ctx, pr, key, diags)
+	if diags.HasError() {
 		return ""
 	}
-	return value
+	if !present || !isValidDigest(digest) {
+		diags.AddError(
+			"Missing update precondition digest",
+			"No trustworthy pre-update NAS digest is present in state/plan (for example after upgrading from a legacy state with `-refresh=false`). "+
+				"Run a normal refresh plan (`tofu plan` without `-refresh=false`) first to establish a verified baseline before applying updates.",
+		)
+		return ""
+	}
+	return digest
 }

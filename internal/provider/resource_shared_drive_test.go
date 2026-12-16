@@ -8,14 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-framework/diag"
-	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
-	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
-	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
-	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
 )
 
@@ -66,6 +62,7 @@ func createsOnly(srv *testnas.Server, names ...string) resource.TestCheckFunc {
 
 func TestSharedDriveImportEmptyPlanAndDeleteWithoutWrite(t *testing.T) {
 	srv := startNAS(t)
+	importChecked := false
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
 		CheckDestroy:             driveWrites(srv),
@@ -76,21 +73,39 @@ func TestSharedDriveImportEmptyPlanAndDeleteWithoutWrite(t *testing.T) {
 				ImportState:        true,
 				ImportStateId:      "d-media",
 				ImportStatePersist: true,
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					importChecked = true
+					if len(states) != 1 {
+						return fmt.Errorf("expected 1 imported instance, got %d", len(states))
+					}
+					attrs := states[0].Attributes
+					want := map[string]string{
+						"id":                    "d-media",
+						"type":                  "shared",
+						"nfs_isolated":          "false",
+						"storage_pool_id":       "pool-1",
+						"observed_quota_known":  "false",
+						"snapshot_enabled":      "false",
+						"remote_backup_enabled": "true",
+					}
+					for k, w := range want {
+						if got := attrs[k]; got != w {
+							return fmt.Errorf("imported attr %s = %q, want %q", k, got, w)
+						}
+					}
+					return nil
+				},
 			},
 			{
+				// Empty plan check after import.
 				Config:   providerConfig(srv) + hclDrive("Media"),
 				PlanOnly: true,
-				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr("unifidrive_shared_drive.media", "id", "d-media"),
-					resource.TestCheckResourceAttr("unifidrive_shared_drive.media", "type", "shared"),
-					resource.TestCheckResourceAttr("unifidrive_shared_drive.media", "nfs_isolated", "false"),
-					resource.TestCheckResourceAttr("unifidrive_shared_drive.media", "observed_quota_known", "false"),
-					resource.TestCheckResourceAttr("unifidrive_shared_drive.media", "snapshot_enabled", "false"),
-					resource.TestCheckResourceAttr("unifidrive_shared_drive.media", "remote_backup_enabled", "true"),
-				),
 			},
 		},
 	})
+	if !importChecked {
+		t.Fatal("ImportStateCheck did not execute")
+	}
 }
 
 func TestSharedDriveRename(t *testing.T) {
@@ -144,6 +159,9 @@ func TestSharedDriveCreate(t *testing.T) {
 					resource.TestCheckResourceAttr("unifidrive_shared_drive.media", "observed_quota_known", "true"),
 					resource.TestCheckResourceAttr("unifidrive_shared_drive.media", "observed_quota_unlimited", "true"),
 					resource.TestCheckNoResourceAttr("unifidrive_shared_drive.media", "observed_quota_bytes"),
+					// Unreported protections on newly created drive stay null (not false).
+					resource.TestCheckNoResourceAttr("unifidrive_shared_drive.media", "snapshot_enabled"),
+					resource.TestCheckNoResourceAttr("unifidrive_shared_drive.media", "remote_backup_enabled"),
 					createsOnly(srv, "projects"),
 				),
 			},
@@ -163,6 +181,13 @@ resource "unifidrive_shared_drive" "media" {
   storage_pool_id = "pool-x"
 }
 `, `Creation rejected[\s\S]*unknown\s+pool`},
+		// Blocker #9: explicit empty storage_pool_id fails validation cleanly.
+		{`
+resource "unifidrive_shared_drive" "media" {
+  name            = "scratch"
+  storage_pool_id = ""
+}
+`, `Invalid Attribute Value Length|string length must be at least 1`},
 	}
 	for _, tc := range cases {
 		resource.UnitTest(t, resource.TestCase{
@@ -269,8 +294,8 @@ func TestSharedDriveDisableAllowRenameWithoutWrite(t *testing.T) {
 	})
 }
 
-// Fail-closed Read: a vanished drive stays in state and fails with recovery
-// guidance instead of silently proposing an empty recreate.
+// Fail-closed Read: a vanished drive stays in state and fails with multiline
+// removed/state rm/import recovery guidance instead of proposing empty recreate.
 func TestSharedDriveReadFailClosedVanished(t *testing.T) {
 	srv := startNAS(t)
 	initialDrives := srv.Drives()
@@ -293,7 +318,7 @@ func TestSharedDriveReadFailClosedVanished(t *testing.T) {
 				},
 				Config:      providerConfig(srv) + hclDrive("Media"),
 				PlanOnly:    true,
-				ExpectError: regexp.MustCompile(`Shared drive not found on NAS[\s\S]*removed[\s\S]*state rm[\s\S]*import`),
+				ExpectError: regexp.MustCompile(`Shared drive not found on NAS[\s\S]*removed[\s\S]*-refresh=false[\s\S]*state rm[\s\S]*import`),
 			},
 			{
 				// Restore before UnitTest automatic destroy teardown runs refresh.
@@ -305,6 +330,36 @@ func TestSharedDriveReadFailClosedVanished(t *testing.T) {
 			},
 		},
 	})
+}
+
+// Blocker #4: Route-level HTTP 404 on /drives must NOT emit detach/import guidance.
+func TestSharedDriveReadRoute404NoDetachGuidance(t *testing.T) {
+	ctx := context.Background()
+	srv := startNAS(t)
+	ps := configuredProtoServer(t, srv)
+	typ := protoSharedDriveType(t, ps)
+
+	srv.InjectStatus("/drives", http.StatusNotFound)
+	defer srv.ClearFaults()
+
+	resp, err := ps.ReadResource(ctx, &tfprotov6.ReadResourceRequest{
+		TypeName:     "unifidrive_shared_drive",
+		CurrentState: mustDynamicValue(t, typ, protoSharedDriveVal(typ, "d-media", "Media", false)),
+	})
+	if err != nil {
+		t.Fatalf("ReadResource rpc err: %v", err)
+	}
+	if !diagHasErrorContaining(resp.Diagnostics, "UniFi Drive endpoint or resource not found") {
+		t.Fatalf("expected endpoint not found diagnostic, got: %+v", resp.Diagnostics)
+	}
+	for _, d := range resp.Diagnostics {
+		text := d.Summary + "\n" + d.Detail
+		for _, forbidden := range []string{"removed {", "state rm", "tofu import", "terraform import"} {
+			if strings.Contains(text, forbidden) {
+				t.Fatalf("route-404 diagnostic must not contain detach/import guidance %q:\n%s", forbidden, text)
+			}
+		}
+	}
 }
 
 // Fail-closed Read: when another drive takes the same name under a new ID,
@@ -366,62 +421,39 @@ func TestSharedDriveCreateAmbiguousWrite(t *testing.T) {
 // Rename ModifyPlan warning lists affected NFS clients, export path change, and
 // SMB/Time Machine impact (and degrades gracefully if ReadNFS fails).
 func TestSharedDriveRenameImpactWarning(t *testing.T) {
-	srv := startNAS(t)
-	c, err := client.New(client.Config{
-		URL:      srv.URL(),
-		Username: testnas.DefaultUsername,
-		Password: testnas.DefaultPassword,
-		CAPEM:    srv.CAPEM(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	ctx := context.Background()
-	r := &sharedDriveResource{c: c}
-	var schemaResp fwresource.SchemaResponse
-	r.Schema(ctx, fwresource.SchemaRequest{}, &schemaResp)
-	objType := schemaResp.Schema.Type().TerraformType(ctx)
+	srv := startNAS(t)
+	ps := configuredProtoServer(t, srv)
+	typ := protoSharedDriveType(t, ps)
+	digest := liveDriveDigest(t, srv, "d-media")
 
-	mkState := func(name string, allowRename bool) tftypes.Value {
-		return tftypes.NewValue(objType, map[string]tftypes.Value{
-			"id":                       tftypes.NewValue(tftypes.String, "d-media"),
-			"name":                     tftypes.NewValue(tftypes.String, name),
-			"allow_rename":             tftypes.NewValue(tftypes.Bool, allowRename),
-			"type":                     tftypes.NewValue(tftypes.String, "shared"),
-			"status":                   tftypes.NewValue(tftypes.String, "active"),
-			"nfs_isolated":             tftypes.NewValue(tftypes.Bool, false),
-			"quota":                    tftypes.NewValue(tftypes.Number, 0),
-			"observed_quota_bytes":     tftypes.NewValue(tftypes.Number, nil),
-			"observed_quota_unlimited": tftypes.NewValue(tftypes.Bool, nil),
-			"observed_quota_known":     tftypes.NewValue(tftypes.Bool, false),
-			"encryption_status":        tftypes.NewValue(tftypes.String, "unencrypted"),
-			"snapshot_enabled":         tftypes.NewValue(tftypes.Bool, false),
-			"remote_backup_enabled":    tftypes.NewValue(tftypes.Bool, true),
-			"storage_pool_id":          tftypes.NewValue(tftypes.String, "pool-1"),
+	priorDV := mustDynamicValue(t, typ, protoSharedDriveVal(typ, "d-media", "Media", true))
+	proposedDV := mustDynamicValue(t, typ, protoSharedDriveVal(typ, "d-media", "Media_new", true))
+	priv := protoPrivateMap(t, map[string]any{privateKeyDriveDigest: digest})
+
+	runPlan := func() *tfprotov6.PlanResourceChangeResponse {
+		resp, err := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+			TypeName:         "unifidrive_shared_drive",
+			PriorState:       priorDV,
+			ProposedNewState: proposedDV,
+			Config:           proposedDV,
+			PriorPrivate:     priv,
 		})
-	}
-
-	runModifyPlan := func() fwresource.ModifyPlanResponse {
-		req := fwresource.ModifyPlanRequest{
-			State: tfsdk.State{Schema: schemaResp.Schema, Raw: mkState("Media", true)},
-			Plan:  tfsdk.Plan{Schema: schemaResp.Schema, Raw: mkState("Media_new", true)},
+		if err != nil {
+			t.Fatalf("PlanResourceChange rpc err: %v", err)
 		}
-		var resp fwresource.ModifyPlanResponse
-		resp.Plan = req.Plan
-		r.ModifyPlan(ctx, req, &resp)
 		return resp
 	}
 
 	// Live ReadNFS succeeds: warning lists affected client 192.0.2.10 (rw), paths, and SMB/Time Machine.
-	resp := runModifyPlan()
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("unexpected error: %v", resp.Diagnostics)
-	}
+	resp := runPlan()
 	var warnDetail string
 	for _, d := range resp.Diagnostics {
-		if d.Severity() == diag.SeverityWarning && d.Summary() == "Renaming a shared drive" {
-			warnDetail = d.Detail()
+		if d.Severity == tfprotov6.DiagnosticSeverityError {
+			t.Fatalf("unexpected error: %s: %s", d.Summary, d.Detail)
+		}
+		if d.Severity == tfprotov6.DiagnosticSeverityWarning && d.Summary == "Renaming a shared drive" {
+			warnDetail = d.Detail
 		}
 	}
 	for _, want := range []string{
@@ -438,14 +470,14 @@ func TestSharedDriveRenameImpactWarning(t *testing.T) {
 	srv.InjectStatus("/services/nfs/advanced-settings", http.StatusInternalServerError)
 	defer srv.ClearFaults()
 
-	resp2 := runModifyPlan()
-	if resp2.Diagnostics.HasError() {
-		t.Fatalf("expected best-effort warning on ReadNFS failure, got error: %v", resp2.Diagnostics)
-	}
+	resp2 := runPlan()
 	var warnDetail2 string
 	for _, d := range resp2.Diagnostics {
-		if d.Severity() == diag.SeverityWarning && d.Summary() == "Renaming a shared drive" {
-			warnDetail2 = d.Detail()
+		if d.Severity == tfprotov6.DiagnosticSeverityError {
+			t.Fatalf("expected best-effort warning on ReadNFS failure, got error: %s: %s", d.Summary, d.Detail)
+		}
+		if d.Severity == tfprotov6.DiagnosticSeverityWarning && d.Summary == "Renaming a shared drive" {
+			warnDetail2 = d.Detail
 		}
 	}
 	if !strings.Contains(warnDetail2, "unable to inspect live NFS exports") {

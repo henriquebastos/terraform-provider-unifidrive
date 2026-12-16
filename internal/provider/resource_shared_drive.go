@@ -35,10 +35,13 @@ var (
 //     member), on the storage pool of the existing shared drives;
 //   - import and fail-closed read of an existing shared drive;
 //   - rename only, rejected unless allow_rename = true, guarded by a
-//     plan-time DriveDigest TOCTOU precondition;
+//     fail-closed DriveDigest TOCTOU precondition;
 //   - deletion is NEVER sent to the NAS: deleting a shared drive erases its
 //     data. Removing the resource only removes it from state.
-type sharedDriveResource struct{ c *client.Client }
+type sharedDriveResource struct {
+	c       *client.Client
+	secrets []string
+}
 
 type sharedDriveResourceModel struct {
 	ID                     types.String `tfsdk:"id"`
@@ -85,9 +88,9 @@ func (r *sharedDriveResource) Schema(_ context.Context, _ resource.SchemaRequest
 		descObservedQuotaUnlimited = "Whether the drive quota is observed as unlimited (`-1` on the NAS); null when unknown."
 		descObservedQuotaKnown     = "Whether the NAS reported a known quota state (`observed_quota_bytes` or `observed_quota_unlimited`)."
 		descEnc                    = "Encryption status as reported by the NAS."
-		descSnapshot               = "Whether snapshots are enabled on the drive as reported by the NAS."
-		descRemoteBackup           = "Whether remote backup is enabled on the drive as reported by the NAS."
-		descPool                   = "Storage pool of the drive. On creation, defaults to the pool of the existing shared drives when there is exactly one. Cannot be changed afterwards."
+		descSnapshot               = "Whether snapshots are enabled on the drive as reported by the NAS; null when unreported."
+		descRemoteBackup           = "Whether remote backup is enabled on the drive as reported by the NAS; null when unreported."
+		descPool                   = "Storage pool of the drive. On creation, defaults to the pool of the existing shared drives when there is exactly one. Must be non-empty when set. Cannot be changed afterwards."
 	)
 	computed := func(d string) schema.StringAttribute {
 		return schema.StringAttribute{Computed: true, Description: d, MarkdownDescription: d,
@@ -134,13 +137,16 @@ func (r *sharedDriveResource) Schema(_ context.Context, _ resource.SchemaRequest
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 				Description:         descPool,
 				MarkdownDescription: descPool,
+				Validators: []validator.String{
+					stringvalidator.LengthAtLeast(1),
+				},
 			},
 		},
 	}
 }
 
 func (r *sharedDriveResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
-	r.c = clientFrom(req.ProviderData, &resp.Diagnostics)
+	r.c, r.secrets = clientFrom(req.ProviderData, &resp.Diagnostics)
 }
 
 // ValidateConfig: the name must be usable as is (no silent trimming, which
@@ -157,8 +163,8 @@ func (r *sharedDriveResource) ValidateConfig(ctx context.Context, req resource.V
 }
 
 // ModifyPlan checks creation at plan time (free name, known pool), warns on
-// removal, rejects pool changes and renames without allow_rename, captures a
-// TOCTOU drive digest on updates, and reports NFS/SMB/Time Machine rename impact.
+// removal, rejects pool changes and renames without allow_rename, verifies the
+// prior TOCTOU drive digest on updates, and reports NFS/SMB/Time Machine rename impact.
 func (r *sharedDriveResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	switch {
 	case req.Plan.Raw.IsNull():
@@ -190,7 +196,12 @@ func (r *sharedDriveResource) planCreate(ctx context.Context, req resource.Modif
 	}
 	ds, err := r.c.ListDrives(ctx)
 	if err != nil {
-		appendClientError(&resp.Diagnostics, diagContext{Action: "read drives", ResourceType: "unifidrive_shared_drive", ResourceName: plan.Name.ValueString()}, err)
+		appendClientError(&resp.Diagnostics, diagContext{
+			Action:       "read drives",
+			ResourceType: "unifidrive_shared_drive",
+			ResourceName: plan.Name.ValueString(),
+			Secrets:      r.secrets,
+		}, err)
 		return
 	}
 	pool, _, err := client.PlanCreateSharedDrive(ds, plan.Name.ValueString(), configuredPool.ValueString())
@@ -200,10 +211,11 @@ func (r *sharedDriveResource) planCreate(ctx context.Context, req resource.Modif
 				Action:       "create shared drive",
 				ResourceType: "unifidrive_shared_drive",
 				ResourceName: plan.Name.ValueString(),
+				Secrets:      r.secrets,
 			}, err)
 			return
 		}
-		resp.Diagnostics.AddAttributeError(path.Root("name"), "Creation rejected", redactDiagText(err.Error()))
+		resp.Diagnostics.AddAttributeError(path.Root("name"), "Creation rejected", redactDiagText(err.Error(), r.secrets...))
 		return
 	}
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("storage_pool_id"), pool)...)
@@ -246,6 +258,7 @@ func (r *sharedDriveResource) planUpdate(ctx context.Context, req resource.Modif
 			ResourceType: "unifidrive_shared_drive",
 			ResourceID:   before.ID.ValueString(),
 			ResourceName: before.Name.ValueString(),
+			Secrets:      r.secrets,
 		}, err)
 		return
 	}
@@ -254,8 +267,18 @@ func (r *sharedDriveResource) planUpdate(ctx context.Context, req resource.Modif
 		return
 	}
 
+	isUpdate := !req.Plan.Raw.Equal(req.State.Raw)
 	liveDigest := client.DriveDigest(live)
-	priorDigest := getPrivateString(ctx, req.Private, privateKeyDriveDigest, &resp.Diagnostics)
+
+	// Fail closed on Update plans lacking a trustworthy prior digest (such as
+	// legacy v0 state planned with -refresh=false) so OpenTofu's apply-time
+	// ModifyPlan can never overwrite an absent digest with mutated NAS state.
+	var priorDigest string
+	if isUpdate {
+		priorDigest = requirePrivateDigest(ctx, req.Private, privateKeyDriveDigest, &resp.Diagnostics)
+	} else {
+		priorDigest, _ = getOptionalPrivateDigest(ctx, req.Private, privateKeyDriveDigest, &resp.Diagnostics)
+	}
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -265,6 +288,7 @@ func (r *sharedDriveResource) planUpdate(ctx context.Context, req resource.Modif
 			ResourceType: "unifidrive_shared_drive",
 			ResourceID:   before.ID.ValueString(),
 			ResourceName: before.Name.ValueString(),
+			Secrets:      r.secrets,
 		}, &client.Error{
 			Kind:    client.KindPreconditionFailed,
 			Code:    "precondition_failed",
@@ -275,8 +299,7 @@ func (r *sharedDriveResource) planUpdate(ctx context.Context, req resource.Modif
 		return
 	}
 
-	// Persist the verified live digest in PlannedPrivate for Update's TOCTOU check.
-	if !req.Plan.Raw.Equal(req.State.Raw) {
+	if isUpdate {
 		setPrivateString(ctx, resp.Private, privateKeyDriveDigest, liveDigest, &resp.Diagnostics)
 		if resp.Diagnostics.HasError() {
 			return
@@ -296,7 +319,7 @@ func (r *sharedDriveResource) warnRenameImpact(ctx context.Context, driveID, old
 
 	nfs, err := r.c.ReadNFS(ctx)
 	if err != nil {
-		fmt.Fprintf(&b, "- Affected NFS clients: unable to inspect live NFS exports (%s); verify NFS mounts manually before applying.", redactDiagText(err.Error()))
+		fmt.Fprintf(&b, "- Affected NFS clients: unable to inspect live NFS exports (%s); verify NFS mounts manually before applying.", redactDiagText(err.Error(), r.secrets...))
 	} else {
 		var affected []string
 		for _, conn := range nfs.Connections {
@@ -334,6 +357,7 @@ func (r *sharedDriveResource) Create(ctx context.Context, req resource.CreateReq
 			Action:       "create shared drive",
 			ResourceType: "unifidrive_shared_drive",
 			ResourceName: plan.Name.ValueString(),
+			Secrets:      r.secrets,
 		}, err)
 		return
 	}
@@ -367,6 +391,7 @@ func (r *sharedDriveResource) Read(ctx context.Context, req resource.ReadRequest
 			ResourceType: "unifidrive_shared_drive",
 			ResourceID:   id,
 			ResourceName: expectedName,
+			Secrets:      r.secrets,
 		}, err)
 		return
 	}
@@ -396,7 +421,8 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 		return
 	}
 
-	expectedDigest := getPrivateString(ctx, req.Private, privateKeyDriveDigest, &resp.Diagnostics)
+	// Fail closed: every Update MUST carry a valid sha256 precondition digest.
+	expectedDigest := requirePrivateDigest(ctx, req.Private, privateKeyDriveDigest, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -416,6 +442,7 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 				ResourceType: "unifidrive_shared_drive",
 				ResourceID:   id,
 				ResourceName: state.Name.ValueString(),
+				Secrets:      r.secrets,
 			}, err)
 			return
 		}
@@ -426,6 +453,7 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 				ResourceType: "unifidrive_shared_drive",
 				ResourceID:   id,
 				ResourceName: plan.Name.ValueString(),
+				Secrets:      r.secrets,
 			}, err)
 			return
 		}
@@ -444,6 +472,7 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 				ResourceType: "unifidrive_shared_drive",
 				ResourceID:   id,
 				ResourceName: state.Name.ValueString(),
+				Secrets:      r.secrets,
 			}, err)
 			return
 		}
@@ -451,22 +480,21 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 			resp.Diagnostics.AddError("Not a shared drive", "unifidrive_shared_drive only manages shared drives; "+id+" is of type "+live.Type+".")
 			return
 		}
-		if expectedDigest != "" {
-			if actual := client.DriveDigest(live); actual != expectedDigest {
-				appendClientError(&resp.Diagnostics, diagContext{
-					Action:       "update shared drive",
-					ResourceType: "unifidrive_shared_drive",
-					ResourceID:   id,
-					ResourceName: state.Name.ValueString(),
-				}, &client.Error{
-					Kind:    client.KindPreconditionFailed,
-					Code:    "precondition_failed",
-					Path:    "/drives",
-					Message: fmt.Sprintf("drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", live.Name, id, expectedDigest, actual),
-					Detail:  "Re-run plan to refresh state before applying.",
-				})
-				return
-			}
+		if actual := client.DriveDigest(live); actual != expectedDigest {
+			appendClientError(&resp.Diagnostics, diagContext{
+				Action:       "update shared drive",
+				ResourceType: "unifidrive_shared_drive",
+				ResourceID:   id,
+				ResourceName: state.Name.ValueString(),
+				Secrets:      r.secrets,
+			}, &client.Error{
+				Kind:    client.KindPreconditionFailed,
+				Code:    "precondition_failed",
+				Path:    "/drives",
+				Message: fmt.Sprintf("drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", live.Name, id, expectedDigest, actual),
+				Detail:  "Re-run plan to refresh state before applying.",
+			})
+			return
 		}
 		setPrivateString(ctx, resp.Private, privateKeyDriveDigest, client.DriveDigest(live), &resp.Diagnostics)
 		m := modelFromDrive(live)
@@ -484,24 +512,20 @@ func (r *sharedDriveResource) ImportState(ctx context.Context, req resource.Impo
 }
 
 func modelFromDrive(d client.Drive) sharedDriveResourceModel {
-	iso := types.BoolNull()
-	if d.NFSIsolated != nil {
-		iso = types.BoolValue(*d.NFSIsolated)
-	}
 	quotaBytes, quotaUnlimited, quotaKnown := observeQuota(d.Quota)
 	return sharedDriveResourceModel{
 		ID:                     types.StringValue(d.ID),
 		Name:                   types.StringValue(d.Name),
 		Type:                   types.StringValue(d.Type),
 		Status:                 types.StringValue(d.Status),
-		NFSIsolated:            iso,
+		NFSIsolated:            boolPtrValueOrNull(d.NFSIsolated),
 		Quota:                  types.Int64Value(d.Quota),
 		ObservedQuotaBytes:     quotaBytes,
 		ObservedQuotaUnlimited: quotaUnlimited,
 		ObservedQuotaKnown:     quotaKnown,
 		EncryptionStatus:       types.StringValue(d.Protections.EncryptionStatus),
-		SnapshotEnabled:        types.BoolValue(d.Protections.SnapshotEnabled),
-		RemoteBackupEnabled:    types.BoolValue(d.Protections.RemoteBackupEnabled),
-		StoragePoolID:          types.StringValue(d.StoragePoolID),
+		SnapshotEnabled:        boolPtrValueOrNull(d.Protections.SnapshotEnabled),
+		RemoteBackupEnabled:    boolPtrValueOrNull(d.Protections.RemoteBackupEnabled),
+		StoragePoolID:          stringValueOrNull(d.StoragePoolID),
 	}
 }

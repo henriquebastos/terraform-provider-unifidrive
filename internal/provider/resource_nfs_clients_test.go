@@ -7,14 +7,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-framework/diag"
-	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
-	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
-	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
 )
 
@@ -128,6 +126,46 @@ resource "unifidrive_nfs_clients" "all" {
 				Config:   hclRemoveOne,
 				PlanOnly: true,
 			},
+		},
+	})
+}
+
+// Blocker #12: Exercises a real Update (import -> update permissions & async -> empty plan).
+func TestNFSImportThenRealUpdate(t *testing.T) {
+	srv := startNAS(t)
+	hclUpdated := providerConfig(srv) + `
+resource "unifidrive_nfs_clients" "all" {
+  clients = [
+    { client = "192.0.2.10", async = false, shares = { "d-media" = "ro", "d-backups" = "ro" } },
+    { client = "192.0.2.20", async = true, shares = { "d-backups" = "ro", "d-isolated" = "rw" } },
+  ]
+}
+`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		CheckDestroy:             patchCountIs(srv, 1),
+		Steps: []resource.TestStep{
+			{
+				Config:             providerConfig(srv) + hclInitialState,
+				ResourceName:       "unifidrive_nfs_clients.all",
+				ImportState:        true,
+				ImportStateId:      "nfs",
+				ImportStatePersist: true,
+			},
+			{
+				// Real Update (not Create): exercises Update + NFSDigest precondition + isolation copy.
+				Config: hclUpdated,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckTypeSetElemNestedAttrs("unifidrive_nfs_clients.all", "clients.*", map[string]string{
+						"client": "192.0.2.10", "async": "false", "shares.d-media": "ro", "shares.d-backups": "ro",
+					}),
+					resource.TestCheckTypeSetElemNestedAttrs("unifidrive_nfs_clients.all", "clients.*", map[string]string{
+						"client": "192.0.2.20", "async": "true", "shares.d-backups": "ro", "shares.d-isolated": "rw",
+					}),
+					patchCountIs(srv, 1),
+				),
+			},
+			{Config: hclUpdated, PlanOnly: true},
 		},
 	})
 }
@@ -330,84 +368,75 @@ resource "unifidrive_nfs_clients" "all" {
 	}
 }
 
+// Blocker #3: declaredClients rejects unknown async instead of silently converting to false.
+func TestDeclaredClientsRejectsUnknownAsync(t *testing.T) {
+	_, diags := declaredClients(context.Background(), nfsClientsResourceModel{
+		Clients: []declaredClientModel{{
+			Client: types.StringValue("192.0.2.10"),
+			Async:  types.BoolUnknown(),
+			Shares: types.MapNull(types.StringType),
+		}},
+	})
+	if !diags.HasError() {
+		t.Fatal("expected error for unknown async")
+	}
+}
+
 // ModifyPlan emits explicit warnings when an existing NFS client loses a share export.
 func TestNFSRemovedExportWarning(t *testing.T) {
+	ctx := context.Background()
 	srv := startNAS(t)
-	c, err := client.New(client.Config{
-		URL:      srv.URL(),
-		Username: testnas.DefaultUsername,
-		Password: testnas.DefaultPassword,
-		CAPEM:    srv.CAPEM(),
+	ps := configuredProtoServer(t, srv)
+	typ := protoNFSClientsType(t, ps)
+	objT := typ.(tftypes.Object)
+	setT := objT.AttributeTypes["clients"].(tftypes.Set)
+	elemT := setT.ElementType.(tftypes.Object)
+	nullAllow := tftypes.NewValue(objT.AttributeTypes["allow_client_removal"].(tftypes.Set), nil)
+
+	priorVal := protoNFSClientsVal(typ, protoKnownNFSClientsSet(t, typ, "rw"), nullAllow)
+	// Drop d-backups from 192.0.2.10.
+	proposedSet := tftypes.NewValue(setT, []tftypes.Value{
+		tftypes.NewValue(elemT, map[string]tftypes.Value{
+			"client": tftypes.NewValue(tftypes.String, "192.0.2.10"),
+			"async":  tftypes.NewValue(tftypes.Bool, true),
+			"shares": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, map[string]tftypes.Value{
+				"d-media": tftypes.NewValue(tftypes.String, "rw"),
+			}),
+		}),
+		tftypes.NewValue(elemT, map[string]tftypes.Value{
+			"client": tftypes.NewValue(tftypes.String, "192.0.2.20"),
+			"async":  tftypes.NewValue(tftypes.Bool, false),
+			"shares": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, map[string]tftypes.Value{
+				"d-backups": tftypes.NewValue(tftypes.String, "rw"),
+			}),
+		}),
+	})
+	proposedVal := protoNFSClientsVal(typ, proposedSet, nullAllow)
+
+	resp, err := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName:         "unifidrive_nfs_clients",
+		PriorState:       mustDynamicValue(t, typ, priorVal),
+		ProposedNewState: mustDynamicValue(t, typ, proposedVal),
+		Config:           mustDynamicValue(t, typ, proposedVal),
+		PriorPrivate:     protoPrivateMap(t, map[string]any{privateKeyNFSDigest: liveNFSDigest(t, srv)}),
 	})
 	if err != nil {
-		t.Fatal(err)
-	}
-
-	ctx := context.Background()
-	r := &nfsClientsResource{c: c}
-	var schemaResp fwresource.SchemaResponse
-	r.Schema(ctx, fwresource.SchemaRequest{}, &schemaResp)
-	objType := schemaResp.Schema.Type().TerraformType(ctx)
-
-	clientObjType := tftypes.Object{
-		AttributeTypes: map[string]tftypes.Type{
-			"client": tftypes.String,
-			"async":  tftypes.Bool,
-			"shares": tftypes.Map{ElementType: tftypes.String},
-		},
-	}
-
-	mkPlan := func(c10Shares map[string]tftypes.Value) tftypes.Value {
-		return tftypes.NewValue(objType, map[string]tftypes.Value{
-			"id":                   tftypes.NewValue(tftypes.String, nfsResourceID),
-			"allow_client_removal": tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, nil),
-			"clients": tftypes.NewValue(tftypes.Set{ElementType: clientObjType}, []tftypes.Value{
-				tftypes.NewValue(clientObjType, map[string]tftypes.Value{
-					"client": tftypes.NewValue(tftypes.String, "192.0.2.10"),
-					"async":  tftypes.NewValue(tftypes.Bool, true),
-					"shares": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, c10Shares),
-				}),
-				tftypes.NewValue(clientObjType, map[string]tftypes.Value{
-					"client": tftypes.NewValue(tftypes.String, "192.0.2.20"),
-					"async":  tftypes.NewValue(tftypes.Bool, false),
-					"shares": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, map[string]tftypes.Value{
-						"d-backups": tftypes.NewValue(tftypes.String, "rw"),
-					}),
-				}),
-			}),
-		})
-	}
-
-	stateVal := mkPlan(map[string]tftypes.Value{
-		"d-media":   tftypes.NewValue(tftypes.String, "rw"),
-		"d-backups": tftypes.NewValue(tftypes.String, "ro"),
-	})
-	// Drop d-backups from 192.0.2.10.
-	planVal := mkPlan(map[string]tftypes.Value{
-		"d-media": tftypes.NewValue(tftypes.String, "rw"),
-	})
-
-	var resp fwresource.ModifyPlanResponse
-	resp.Plan = tfsdk.Plan{Schema: schemaResp.Schema, Raw: planVal}
-	r.ModifyPlan(ctx, fwresource.ModifyPlanRequest{
-		State: tfsdk.State{Schema: schemaResp.Schema, Raw: stateVal},
-		Plan:  resp.Plan,
-	}, &resp)
-
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("unexpected error: %v", resp.Diagnostics)
+		t.Fatalf("PlanResourceChange rpc err: %v", err)
 	}
 	found := false
 	for _, d := range resp.Diagnostics {
-		if d.Severity() == diag.SeverityWarning &&
-			d.Summary() == "NFS share export will be removed" &&
-			strings.Contains(d.Detail(), "192.0.2.10") &&
-			strings.Contains(d.Detail(), "d-backups") &&
-			strings.Contains(d.Detail(), "ro") {
+		if d.Severity == tfprotov6.DiagnosticSeverityError {
+			t.Fatalf("unexpected error: %s: %s", d.Summary, d.Detail)
+		}
+		if d.Severity == tfprotov6.DiagnosticSeverityWarning &&
+			d.Summary == "NFS share export will be removed" &&
+			strings.Contains(d.Detail, "192.0.2.10") &&
+			strings.Contains(d.Detail, "d-backups") &&
+			strings.Contains(d.Detail, "ro") {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("expected RemovedExports warning for 192.0.2.10 / d-backups, got: %v", resp.Diagnostics)
+		t.Fatalf("expected RemovedExports warning for 192.0.2.10 / d-backups, got: %+v", resp.Diagnostics)
 	}
 }

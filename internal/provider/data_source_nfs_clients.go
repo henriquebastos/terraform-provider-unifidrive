@@ -23,7 +23,10 @@ var _ datasource.DataSourceWithConfigure = (*nfsClientsDataSource)(nil)
 // nfsClientsDataSource: data "unifidrive_nfs_clients". Read-only NFS
 // permissions. noRootSquash is not exposed: the NAS does not return it on
 // read (the isolated state is read on the drive, data "unifidrive_drives").
-type nfsClientsDataSource struct{ c *client.Client }
+type nfsClientsDataSource struct {
+	c       *client.Client
+	secrets []string
+}
 
 type nfsShareModel struct {
 	ID         types.String `tfsdk:"id"`
@@ -92,7 +95,7 @@ func (d *nfsClientsDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 }
 
 func (d *nfsClientsDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, r *datasource.ConfigureResponse) {
-	d.c = clientFrom(req.ProviderData, &r.Diagnostics)
+	d.c, d.secrets = clientFrom(req.ProviderData, &r.Diagnostics)
 }
 
 func (d *nfsClientsDataSource) Read(ctx context.Context, _ datasource.ReadRequest, r *datasource.ReadResponse) {
@@ -102,7 +105,7 @@ func (d *nfsClientsDataSource) Read(ctx context.Context, _ datasource.ReadReques
 	}
 	n, err := d.c.ReadNFS(ctx)
 	if err != nil {
-		appendClientError(&r.Diagnostics, diagContext{Action: "read NFS permissions"}, err)
+		appendClientError(&r.Diagnostics, diagContext{Action: "read NFS permissions", Secrets: d.secrets}, err)
 		return
 	}
 	cs := append([]client.NFSConnection(nil), n.Connections...)
@@ -129,17 +132,24 @@ func (d *nfsClientsDataSource) Read(ctx context.Context, _ datasource.ReadReques
 	r.Diagnostics.Append(r.State.Set(ctx, &m)...)
 }
 
-// clientFrom returns the client set by the provider's Configure.
-func clientFrom(data any, diags *diag.Diagnostics) *client.Client {
+// clientFrom returns the client and configured secret scrub list set by the
+// provider's Configure.
+func clientFrom(data any, diags *diag.Diagnostics) (*client.Client, []string) {
 	if data == nil {
-		return nil // Terraform may call Configure before the provider's.
+		return nil, nil // Terraform may call Configure before the provider's.
 	}
-	c, ok := data.(*client.Client)
-	if !ok {
-		diags.AddError("Unexpected provider data", "Expected *client.Client.")
-		return nil
+	switch v := data.(type) {
+	case *providerClient:
+		if v == nil {
+			return nil, nil
+		}
+		return v.client, v.secrets
+	case *client.Client:
+		return v, nil
+	default:
+		diags.AddError("Unexpected provider data", "Expected *providerClient.")
+		return nil, nil
 	}
-	return c
 }
 
 func sortDrives(ds []client.Drive) {

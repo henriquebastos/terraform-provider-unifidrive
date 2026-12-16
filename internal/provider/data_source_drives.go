@@ -13,7 +13,10 @@ import (
 var _ datasource.DataSourceWithConfigure = (*drivesDataSource)(nil)
 
 // drivesDataSource: data "unifidrive_drives". Read-only list of all drives.
-type drivesDataSource struct{ c *client.Client }
+type drivesDataSource struct {
+	c       *client.Client
+	secrets []string
+}
 
 type driveModel struct {
 	ID                  types.String `tfsdk:"id"`
@@ -55,9 +58,9 @@ func (d *drivesDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 		descQuotaUnlimited = "Whether the drive quota is observed as unlimited (`-1` on the NAS); null when unknown."
 		descQuotaKnown     = "Whether the NAS reported a known quota state (`quota_bytes` or `quota_unlimited`)."
 		descEnc            = "Encryption status as reported by the NAS."
-		descPool           = "Storage pool id of the drive, if reported by the NAS."
-		descSnapshot       = "Whether snapshots are enabled on the drive as reported by the NAS."
-		descRemoteBackup   = "Whether remote backup is enabled on the drive as reported by the NAS."
+		descPool           = "Storage pool id of the drive; null when unreported by the NAS."
+		descSnapshot       = "Whether snapshots are enabled on the drive as reported by the NAS; null when unreported."
+		descRemoteBackup   = "Whether remote backup is enabled on the drive as reported by the NAS; null when unreported."
 	)
 	str := func(desc string) schema.StringAttribute {
 		return schema.StringAttribute{Computed: true, Description: desc, MarkdownDescription: desc}
@@ -94,7 +97,7 @@ func (d *drivesDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 }
 
 func (d *drivesDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, r *datasource.ConfigureResponse) {
-	d.c = clientFrom(req.ProviderData, &r.Diagnostics)
+	d.c, d.secrets = clientFrom(req.ProviderData, &r.Diagnostics)
 }
 
 func (d *drivesDataSource) Read(ctx context.Context, _ datasource.ReadRequest, r *datasource.ReadResponse) {
@@ -104,31 +107,27 @@ func (d *drivesDataSource) Read(ctx context.Context, _ datasource.ReadRequest, r
 	}
 	ds, err := d.c.ListDrives(ctx)
 	if err != nil {
-		appendClientError(&r.Diagnostics, diagContext{Action: "read drives"}, err)
+		appendClientError(&r.Diagnostics, diagContext{Action: "read drives", Secrets: d.secrets}, err)
 		return
 	}
 	sortDrives(ds)
 	m := drivesModel{Drives: make([]driveModel, 0, len(ds))}
 	for _, x := range ds {
-		iso := types.BoolNull()
-		if x.NFSIsolated != nil {
-			iso = types.BoolValue(*x.NFSIsolated)
-		}
 		quotaBytes, quotaUnlimited, quotaKnown := observeQuota(x.Quota)
 		m.Drives = append(m.Drives, driveModel{
 			ID:                  types.StringValue(x.ID),
 			Name:                types.StringValue(x.Name),
 			Type:                types.StringValue(x.Type),
 			Status:              types.StringValue(x.Status),
-			NFSIsolated:         iso,
+			NFSIsolated:         boolPtrValueOrNull(x.NFSIsolated),
 			Quota:               types.Int64Value(x.Quota),
 			QuotaBytes:          quotaBytes,
 			QuotaUnlimited:      quotaUnlimited,
 			QuotaKnown:          quotaKnown,
 			EncryptionStatus:    types.StringValue(x.Protections.EncryptionStatus),
-			StoragePoolID:       types.StringValue(x.StoragePoolID),
-			SnapshotEnabled:     types.BoolValue(x.Protections.SnapshotEnabled),
-			RemoteBackupEnabled: types.BoolValue(x.Protections.RemoteBackupEnabled),
+			StoragePoolID:       stringValueOrNull(x.StoragePoolID),
+			SnapshotEnabled:     boolPtrValueOrNull(x.Protections.SnapshotEnabled),
+			RemoteBackupEnabled: boolPtrValueOrNull(x.Protections.RemoteBackupEnabled),
 		})
 	}
 	r.Diagnostics.Append(r.State.Set(ctx, &m)...)

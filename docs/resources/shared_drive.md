@@ -55,7 +55,7 @@ resource "unifidrive_shared_drive" "archive" {
 ### Optional
 
 - `allow_rename` (Boolean) Allow renaming the shared drive. Defaults to `false`. Set it only for a reviewed change: a rename breaks NFS, SMB, and Time Machine clients using the old path.
-- `storage_pool_id` (String) Storage pool of the drive. On creation, defaults to the pool of the existing shared drives when there is exactly one. Cannot be changed afterwards.
+- `storage_pool_id` (String) Storage pool of the drive. On creation, defaults to the pool of the existing shared drives when there is exactly one. Must be non-empty when set. Cannot be changed afterwards.
 
 ### Read-Only
 
@@ -66,8 +66,8 @@ resource "unifidrive_shared_drive" "archive" {
 - `observed_quota_known` (Boolean) Whether the NAS reported a known quota state (`observed_quota_bytes` or `observed_quota_unlimited`).
 - `observed_quota_unlimited` (Boolean) Whether the drive quota is observed as unlimited (`-1` on the NAS); null when unknown.
 - `quota` (Number, Deprecated) Raw quota value as reported by the NAS (read-only). Deprecated: use `observed_quota_bytes` and `observed_quota_unlimited` instead.
-- `remote_backup_enabled` (Boolean) Whether remote backup is enabled on the drive as reported by the NAS.
-- `snapshot_enabled` (Boolean) Whether snapshots are enabled on the drive as reported by the NAS.
+- `remote_backup_enabled` (Boolean) Whether remote backup is enabled on the drive as reported by the NAS; null when unreported.
+- `snapshot_enabled` (Boolean) Whether snapshots are enabled on the drive as reported by the NAS; null when unreported.
 - `status` (String) Drive status as reported by the NAS.
 - `type` (String) Drive type, always `shared`.
 

@@ -41,8 +41,8 @@ Read-Only:
 - `quota_bytes` (Number) Observed quota limit in bytes when limited; null when unlimited or unknown.
 - `quota_known` (Boolean) Whether the NAS reported a known quota state (`quota_bytes` or `quota_unlimited`).
 - `quota_unlimited` (Boolean) Whether the drive quota is observed as unlimited (`-1` on the NAS); null when unknown.
-- `remote_backup_enabled` (Boolean) Whether remote backup is enabled on the drive as reported by the NAS.
-- `snapshot_enabled` (Boolean) Whether snapshots are enabled on the drive as reported by the NAS.
+- `remote_backup_enabled` (Boolean) Whether remote backup is enabled on the drive as reported by the NAS; null when unreported.
+- `snapshot_enabled` (Boolean) Whether snapshots are enabled on the drive as reported by the NAS; null when unreported.
 - `status` (String) Drive status as reported by the NAS, for example `active`.
-- `storage_pool_id` (String) Storage pool id of the drive, if reported by the NAS.
+- `storage_pool_id` (String) Storage pool id of the drive; null when unreported by the NAS.
 - `type` (String) Drive type: `shared` or `personal`.

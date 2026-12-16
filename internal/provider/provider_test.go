@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -43,8 +44,8 @@ func providerTestDrives() []testnas.Drive {
 			Deduplication:    "off",
 			Protections: testnas.Protections{
 				EncryptionStatus:    "unencrypted",
-				SnapshotEnabled:     false,
-				RemoteBackupEnabled: true,
+				SnapshotEnabled:     testnas.BoolPtr(false),
+				RemoteBackupEnabled: testnas.BoolPtr(true),
 			},
 		},
 		{
@@ -54,6 +55,7 @@ func providerTestDrives() []testnas.Drive {
 			Status:      "active",
 			NFSIsolated: testnas.BoolPtr(true),
 			Quota:       -1,
+			// Unreported protection flags (nil) and unreported storage_pool_id ("") -> null in Terraform.
 			Protections: testnas.Protections{EncryptionStatus: "unencrypted"},
 		},
 		{
@@ -66,8 +68,8 @@ func providerTestDrives() []testnas.Drive {
 			StoragePoolID: "pool-1",
 			Protections: testnas.Protections{
 				EncryptionStatus:    "unencrypted",
-				SnapshotEnabled:     true,
-				RemoteBackupEnabled: false,
+				SnapshotEnabled:     testnas.BoolPtr(true),
+				RemoteBackupEnabled: testnas.BoolPtr(false),
 			},
 		},
 	}
@@ -159,6 +161,10 @@ data "unifidrive_nfs_clients" "all" {}
 				resource.TestCheckNoResourceAttr("data.unifidrive_drives.all", "drives.0.quota_bytes"),
 				resource.TestCheckResourceAttr("data.unifidrive_drives.all", "drives.0.quota_unlimited", "true"),
 				resource.TestCheckResourceAttr("data.unifidrive_drives.all", "drives.0.quota_known", "true"),
+				// Unreported pool & protection flags stay null rather than "" or false.
+				resource.TestCheckNoResourceAttr("data.unifidrive_drives.all", "drives.0.storage_pool_id"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_drives.all", "drives.0.snapshot_enabled"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_drives.all", "drives.0.remote_backup_enabled"),
 
 				resource.TestCheckResourceAttr("data.unifidrive_drives.all", "drives.1.name", "Media"),
 				resource.TestCheckResourceAttr("data.unifidrive_drives.all", "drives.1.storage_pool_id", "pool-1"),
@@ -181,6 +187,9 @@ data "unifidrive_nfs_clients" "all" {}
 
 				resource.TestCheckResourceAttr("data.unifidrive_drives.all", "drives.3.type", "personal"),
 				resource.TestCheckNoResourceAttr("data.unifidrive_drives.all", "drives.3.nfs_isolated"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_drives.all", "drives.3.storage_pool_id"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_drives.all", "drives.3.snapshot_enabled"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_drives.all", "drives.3.remote_backup_enabled"),
 
 				resource.TestCheckResourceAttr("data.unifidrive_nfs_clients.all", "clients.#", "2"),
 				resource.TestCheckResourceAttr("data.unifidrive_nfs_clients.all", "clients.0.client", "192.0.2.10"),
@@ -197,6 +206,45 @@ data "unifidrive_nfs_clients" "all" {}
 	if len(srv.Patches()) != 0 {
 		t.Fatalf("a data source wrote: %d PATCH", len(srv.Patches()))
 	}
+}
+
+// Explicitly test absent, JSON null, explicit false, and explicit true for
+// drive protection flags and storage_pool_id.
+func TestDriveObservationPresenceNullVsFalseVsTrue(t *testing.T) {
+	srv := startNAS(t)
+	srv.InjectRawBody("/drives", http.StatusOK, `{"drives":[
+		{"id":"d-absent","name":"A_absent","type":"shared","status":"active","nfsIsolated":false,"protections":{"encryptionStatus":"unencrypted"}},
+		{"id":"d-null","name":"B_null","type":"shared","status":"active","nfsIsolated":false,"storagePoolId":null,"protections":{"encryptionStatus":"unencrypted","snapshotEnabled":null,"remoteBackupEnabled":null}},
+		{"id":"d-false","name":"C_false","type":"shared","status":"active","nfsIsolated":false,"storagePoolId":"pool-1","protections":{"encryptionStatus":"unencrypted","snapshotEnabled":false,"remoteBackupEnabled":false}},
+		{"id":"d-true","name":"D_true","type":"shared","status":"active","nfsIsolated":false,"storagePoolId":"pool-1","protections":{"encryptionStatus":"unencrypted","snapshotEnabled":true,"remoteBackupEnabled":true}}
+	]}`)
+	defer srv.ClearFaults()
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		Steps: []resource.TestStep{{
+			Config: providerConfig(srv) + `data "unifidrive_drives" "all" {}`,
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr("data.unifidrive_drives.all", "drives.#", "4"),
+				// Absent
+				resource.TestCheckNoResourceAttr("data.unifidrive_drives.all", "drives.0.storage_pool_id"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_drives.all", "drives.0.snapshot_enabled"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_drives.all", "drives.0.remote_backup_enabled"),
+				// Explicit JSON null
+				resource.TestCheckNoResourceAttr("data.unifidrive_drives.all", "drives.1.storage_pool_id"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_drives.all", "drives.1.snapshot_enabled"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_drives.all", "drives.1.remote_backup_enabled"),
+				// Explicit false
+				resource.TestCheckResourceAttr("data.unifidrive_drives.all", "drives.2.storage_pool_id", "pool-1"),
+				resource.TestCheckResourceAttr("data.unifidrive_drives.all", "drives.2.snapshot_enabled", "false"),
+				resource.TestCheckResourceAttr("data.unifidrive_drives.all", "drives.2.remote_backup_enabled", "false"),
+				// Explicit true
+				resource.TestCheckResourceAttr("data.unifidrive_drives.all", "drives.3.storage_pool_id", "pool-1"),
+				resource.TestCheckResourceAttr("data.unifidrive_drives.all", "drives.3.snapshot_enabled", "true"),
+				resource.TestCheckResourceAttr("data.unifidrive_drives.all", "drives.3.remote_backup_enabled", "true"),
+			),
+		}},
+	})
 }
 
 // The provider block may be empty: every setting comes from the environment.
@@ -337,7 +385,7 @@ provider "unifidrive" {
   password = "` + testnas.DefaultPassword + `"
   api_key  = "` + testnas.DefaultAPIKey + `"
 }`,
-			want: `Invalid Attribute Combination`,
+			want: `Conflicting authentication configuration`,
 		},
 		{
 			name: "mutually_exclusive_auth_env",
@@ -362,7 +410,7 @@ provider "unifidrive" {
 ` + strings.TrimSpace(string(srv.CAPEM())) + `
   EOT
 }`,
-			want: `Invalid Attribute Combination`,
+			want: `Conflicting CA certificate configuration`,
 		},
 		{
 			name: "mutually_exclusive_ca_env",
@@ -402,6 +450,152 @@ provider "unifidrive" {
 				}},
 			})
 		})
+	}
+}
+
+// ValidateConfig catches mixed HCL+env auth and CA conflicts early without
+// exposing sensitive/PEM/path markers, while deferring unknown HCL operands
+// without substituting env vars for unknowns.
+func TestProviderValidateConfigMixedEnvAndUnknowns(t *testing.T) {
+	ctx := context.Background()
+	p := &unifiDriveProvider{version: "test"}
+	var schemaResp fwprovider.SchemaResponse
+	p.Schema(ctx, fwprovider.SchemaRequest{}, &schemaResp)
+	objType := schemaResp.Schema.Type().TerraformType(ctx)
+
+	mkConfig := func(vals map[string]tftypes.Value) tfsdk.Config {
+		full := map[string]tftypes.Value{
+			"url":                  tftypes.NewValue(tftypes.String, "https://nas.example.local"),
+			"username":             tftypes.NewValue(tftypes.String, nil),
+			"password":             tftypes.NewValue(tftypes.String, nil),
+			"api_key":              tftypes.NewValue(tftypes.String, nil),
+			"ca_cert_file":         tftypes.NewValue(tftypes.String, nil),
+			"ca_cert_pem":          tftypes.NewValue(tftypes.String, nil),
+			"insecure_skip_verify": tftypes.NewValue(tftypes.Bool, nil),
+			"timeout_seconds":      tftypes.NewValue(tftypes.Number, nil),
+		}
+		for k, v := range vals {
+			full[k] = v
+		}
+		return tfsdk.Config{Schema: schemaResp.Schema, Raw: tftypes.NewValue(objType, full)}
+	}
+
+	const (
+		secretKeyMarker  = "SECRET_API_KEY_MARKER_99"
+		secretPassMarker = "SECRET_PASS_MARKER_88"
+		secretPEMMarker  = "-----BEGIN CERTIFICATE-----\nPEM_MARKER_BODY_77\n-----END CERTIFICATE-----"
+		secretPathMarker = "/private/secret/env/unifi-ca-77.pem"
+	)
+
+	t.Run("mixed_hcl_api_key_and_env_username", func(t *testing.T) {
+		clearProviderEnv(t)
+		t.Setenv(envUsername, "localadmin")
+		var resp fwprovider.ValidateConfigResponse
+		p.ValidateConfig(ctx, fwprovider.ValidateConfigRequest{
+			Config: mkConfig(map[string]tftypes.Value{
+				"api_key": tftypes.NewValue(tftypes.String, secretKeyMarker),
+			}),
+		}, &resp)
+		if !resp.Diagnostics.HasError() {
+			t.Fatal("expected auth conflict error")
+		}
+		for _, d := range resp.Diagnostics {
+			if _, isAttr := d.(diag.DiagnosticWithPath); isAttr {
+				t.Errorf("auth conflict must be provider-level (no attribute path), got: %v", d)
+			}
+			if strings.Contains(d.Summary()+d.Detail(), secretKeyMarker) {
+				t.Errorf("diagnostic leaked api_key marker: %v", d)
+			}
+		}
+	})
+
+	t.Run("mixed_hcl_ca_file_and_env_ca_pem", func(t *testing.T) {
+		clearProviderEnv(t)
+		t.Setenv(envCACertPEM, secretPEMMarker)
+		var resp fwprovider.ValidateConfigResponse
+		p.ValidateConfig(ctx, fwprovider.ValidateConfigRequest{
+			Config: mkConfig(map[string]tftypes.Value{
+				"ca_cert_file": tftypes.NewValue(tftypes.String, secretPathMarker),
+			}),
+		}, &resp)
+		if !resp.Diagnostics.HasError() {
+			t.Fatal("expected CA conflict error")
+		}
+		for _, d := range resp.Diagnostics {
+			if _, isAttr := d.(diag.DiagnosticWithPath); isAttr {
+				t.Errorf("CA conflict must be provider-level (no attribute path), got: %v", d)
+			}
+			text := d.Summary() + d.Detail()
+			if strings.Contains(text, "PEM_MARKER_BODY_77") || strings.Contains(text, secretPathMarker) {
+				t.Errorf("diagnostic leaked PEM or path marker: %v", d)
+			}
+		}
+	})
+
+	t.Run("unknown_hcl_operands_deferred_without_env_substitution", func(t *testing.T) {
+		clearProviderEnv(t)
+		t.Setenv(envUsername, "envuser")
+		t.Setenv(envAPIKey, secretKeyMarker)
+		t.Setenv(envCACertFile, secretPathMarker)
+		t.Setenv(envCACertPEM, secretPEMMarker)
+
+		// When api_key and ca_cert_pem are unknown in HCL, ValidateConfig must NOT
+		// substitute UNIFIDRIVE_API_KEY / UNIFIDRIVE_CA_CERT_PEM for them.
+		var resp fwprovider.ValidateConfigResponse
+		p.ValidateConfig(ctx, fwprovider.ValidateConfigRequest{
+			Config: mkConfig(map[string]tftypes.Value{
+				"username":     tftypes.NewValue(tftypes.String, "hcluser"),
+				"password":     tftypes.NewValue(tftypes.String, secretPassMarker),
+				"api_key":      tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+				"ca_cert_file": tftypes.NewValue(tftypes.String, "/tmp/a.pem"),
+				"ca_cert_pem":  tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+			}),
+		}, &resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("expected unknown HCL operands to be deferred without env substitution, got: %v", resp.Diagnostics)
+		}
+	})
+}
+
+// Unreadable UNIFIDRIVE_CA_CERT_FILE must never disclose the raw path from os.PathError.
+func TestProviderConfigureNoPathOrSecretDisclosure(t *testing.T) {
+	ctx := context.Background()
+	p := &unifiDriveProvider{version: "test"}
+	var schemaResp fwprovider.SchemaResponse
+	p.Schema(ctx, fwprovider.SchemaRequest{}, &schemaResp)
+	objType := schemaResp.Schema.Type().TerraformType(ctx)
+
+	const secretPath = "/nonexistent/secret-env-dir-991/private-ca.pem"
+	const secretPass = "my-super-secret-pw-771"
+	clearProviderEnv(t)
+	t.Setenv(envURL, "https://192.0.2.10")
+	t.Setenv(envUsername, "terraform")
+	t.Setenv(envPassword, secretPass)
+	t.Setenv(envCACertFile, secretPath)
+
+	rawVal := tftypes.NewValue(objType, map[string]tftypes.Value{
+		"url":                  tftypes.NewValue(tftypes.String, nil),
+		"username":             tftypes.NewValue(tftypes.String, nil),
+		"password":             tftypes.NewValue(tftypes.String, nil),
+		"api_key":              tftypes.NewValue(tftypes.String, nil),
+		"ca_cert_file":         tftypes.NewValue(tftypes.String, nil),
+		"ca_cert_pem":          tftypes.NewValue(tftypes.String, nil),
+		"insecure_skip_verify": tftypes.NewValue(tftypes.Bool, nil),
+		"timeout_seconds":      tftypes.NewValue(tftypes.Number, nil),
+	})
+
+	var resp fwprovider.ConfigureResponse
+	p.Configure(ctx, fwprovider.ConfigureRequest{
+		Config: tfsdk.Config{Schema: schemaResp.Schema, Raw: rawVal},
+	}, &resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected unreadable CA certificate error")
+	}
+	for _, d := range resp.Diagnostics {
+		text := d.Summary() + "\n" + d.Detail()
+		if strings.Contains(text, secretPath) || strings.Contains(text, "secret-env-dir-991") || strings.Contains(text, secretPass) {
+			t.Fatalf("diagnostic disclosed raw CA file path or secret:\n%s", text)
+		}
 	}
 }
 

@@ -46,13 +46,16 @@ var (
 //   - removing an existing NAS client requires listing it explicitly in
 //     allow_client_removal;
 //   - exports removed from existing clients emit explicit plan warnings;
-//   - updates carry a plan-time NFSDigest TOCTOU precondition;
+//   - updates carry a fail-closed NFSDigest TOCTOU precondition;
 //   - writes only go through ApplyNFSWithOptions (fresh read, digest check,
 //     isolation lock);
 //   - noRootSquash is not configurable: it is copied from the drive state;
 //   - deletion removes the resource from state WITHOUT sending anything to
 //     the NAS.
-type nfsClientsResource struct{ c *client.Client }
+type nfsClientsResource struct {
+	c       *client.Client
+	secrets []string
+}
 
 type declaredClientModel struct {
 	Client types.String `tfsdk:"client"`
@@ -149,22 +152,28 @@ func (r *nfsClientsResource) Schema(_ context.Context, _ resource.SchemaRequest,
 }
 
 func (r *nfsClientsResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
-	r.c = clientFrom(req.ProviderData, &resp.Diagnostics)
+	r.c, r.secrets = clientFrom(req.ProviderData, &resp.Diagnostics)
 }
 
-// ValidateConfig: errors visible without even reading the NAS.
+// ValidateConfig: errors visible without even reading the NAS. Decodes via
+// []types.Object so unknown client objects inside a known set never trigger a
+// Value Conversion Error.
 func (r *nfsClientsResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var clientsSet types.Set
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("clients"), &clientsSet)...)
 	if !resp.Diagnostics.HasError() && !clientsSet.IsNull() && !clientsSet.IsUnknown() {
-		var clients []declaredClientModel
-		resp.Diagnostics.Append(clientsSet.ElementsAs(ctx, &clients, false)...)
+		var objs []types.Object
+		resp.Diagnostics.Append(clientsSet.ElementsAs(ctx, &objs, false)...)
 		if !resp.Diagnostics.HasError() {
-			for _, c := range clients {
-				if c.Client.IsUnknown() || c.Client.IsNull() {
+			for _, obj := range objs {
+				if obj.IsUnknown() || obj.IsNull() {
 					continue
 				}
-				v := c.Client.ValueString()
+				clientAttr, ok := obj.Attributes()["client"].(types.String)
+				if !ok || clientAttr.IsUnknown() || clientAttr.IsNull() {
+					continue
+				}
+				v := clientAttr.ValueString()
 				if v == "" || strings.ContainsAny(v, " \t\n") {
 					resp.Diagnostics.AddAttributeError(path.Root("clients"), "Invalid client", "empty client or client with a space: "+v)
 				}
@@ -192,10 +201,11 @@ func (r *nfsClientsResource) ValidateConfig(ctx context.Context, req resource.Va
 	}
 }
 
-// ModifyPlan reads the NAS, rejects forgotten NAS clients even when share IDs
-// are unknown at plan time, validates full plans when all values are known,
-// warns on removed exports and client removals, and persists an NFSDigest
-// TOCTOU precondition for updates.
+// ModifyPlan establishes and verifies the update NFSDigest baseline
+// independently of config completeness, safely inspects potentially unknown
+// set elements, rejects forgotten NAS clients even when share IDs are unknown,
+// validates full plans when all values are known, and warns on removed exports
+// and client removals.
 func (r *nfsClientsResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		resp.Diagnostics.AddWarning("The NAS will not be changed",
@@ -206,72 +216,26 @@ func (r *nfsClientsResource) ModifyPlan(ctx context.Context, req resource.Modify
 		return
 	}
 
-	var clientsSet types.Set
-	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("clients"), &clientsSet)...)
-	var allowSet types.Set
-	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("allow_client_removal"), &allowSet)...)
-	if resp.Diagnostics.HasError() || clientsSet.IsUnknown() {
-		return
-	}
-
-	allowRemove, allowRemoveKnown := allowRemovalStrings(ctx, allowSet, &resp.Diagnostics)
-	if resp.Diagnostics.HasError() || !allowRemoveKnown {
-		return
-	}
-
-	var m nfsClientsResourceModel
-	m.AllowClientRemoval = allowSet
-	resp.Diagnostics.Append(clientsSet.ElementsAs(ctx, &m.Clients, false)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	allNamesKnown := true
-	allFieldsKnown := true
-	declaredNames := make([]string, 0, len(m.Clients))
-	for _, c := range m.Clients {
-		if c.Client.IsUnknown() || c.Client.IsNull() {
-			allNamesKnown = false
-			allFieldsKnown = false
-			continue
-		}
-		declaredNames = append(declaredNames, c.Client.ValueString())
-		if c.Async.IsUnknown() {
-			allFieldsKnown = false
-		}
-		shares, known := sharesOf(ctx, c, &resp.Diagnostics)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-		if !known {
-			allFieldsKnown = false
-			continue
-		}
-		for _, p := range shares {
-			if p.IsUnknown() {
-				allFieldsKnown = false
-			}
-		}
-	}
-	if !allNamesKnown {
-		return // checked again at apply by ApplyNFSWithOptions
-	}
-
 	current, err := r.c.ReadNFS(ctx)
 	if err != nil {
-		appendClientError(&resp.Diagnostics, diagContext{Action: "read NFS permissions", ResourceType: "unifidrive_nfs_clients"}, err)
+		appendClientError(&resp.Diagnostics, diagContext{Action: "read NFS permissions", ResourceType: "unifidrive_nfs_clients", Secrets: r.secrets}, err)
 		return
 	}
 
 	isUpdate := !req.State.Raw.IsNull() && !req.Plan.Raw.Equal(req.State.Raw)
 	liveDigest := client.NFSDigest(current)
 	if !req.State.Raw.IsNull() {
-		priorDigest := getPrivateString(ctx, req.Private, privateKeyNFSDigest, &resp.Diagnostics)
+		var priorDigest string
+		if isUpdate {
+			priorDigest = requirePrivateDigest(ctx, req.Private, privateKeyNFSDigest, &resp.Diagnostics)
+		} else {
+			priorDigest, _ = getOptionalPrivateDigest(ctx, req.Private, privateKeyNFSDigest, &resp.Diagnostics)
+		}
 		if resp.Diagnostics.HasError() {
 			return
 		}
 		if priorDigest != "" && liveDigest != priorDigest {
-			appendClientError(&resp.Diagnostics, diagContext{Action: "plan NFS permissions", ResourceType: "unifidrive_nfs_clients"}, &client.Error{
+			appendClientError(&resp.Diagnostics, diagContext{Action: "plan NFS permissions", ResourceType: "unifidrive_nfs_clients", Secrets: r.secrets}, &client.Error{
 				Kind:    client.KindPreconditionFailed,
 				Code:    "precondition_failed",
 				Path:    "/services/nfs/advanced-settings",
@@ -280,28 +244,100 @@ func (r *nfsClientsResource) ModifyPlan(ctx context.Context, req resource.Modify
 			})
 			return
 		}
+		if isUpdate {
+			// Persist the verified digest before any unknown-config early returns so
+			// Update always receives a valid TOCTOU precondition.
+			setPrivateString(ctx, resp.Private, privateKeyNFSDigest, liveDigest, &resp.Diagnostics)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+		}
 	}
 
-	// Partial plan check: even when share keys/values are unknown (referencing a
-	// newly created unifidrive_shared_drive), fail immediately if any existing
-	// NAS client is missing from clients and not listed in allow_client_removal.
+	var clientsSet types.Set
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("clients"), &clientsSet)...)
+	var allowSet types.Set
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("allow_client_removal"), &allowSet)...)
+	if resp.Diagnostics.HasError() || clientsSet.IsUnknown() || clientsSet.IsNull() {
+		return
+	}
+
+	allowRemove, allowRemoveKnown := allowRemovalStrings(ctx, allowSet, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() || !allowRemoveKnown {
+		return
+	}
+
+	// Decode set elements as []types.Object so an unknown element object inside a
+	// known set never fails with a Value Conversion Error.
+	var clientObjs []types.Object
+	resp.Diagnostics.Append(clientsSet.ElementsAs(ctx, &clientObjs, false)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	allNamesKnown := true
+	allFieldsKnown := true
+	declaredNames := make([]string, 0, len(clientObjs))
+	parsedClients := make([]declaredClientModel, 0, len(clientObjs))
+	for _, obj := range clientObjs {
+		if obj.IsUnknown() || obj.IsNull() {
+			allNamesKnown = false
+			allFieldsKnown = false
+			continue
+		}
+		attrs := obj.Attributes()
+		clientAttr, okC := attrs["client"].(types.String)
+		asyncAttr, okA := attrs["async"].(types.Bool)
+		sharesAttr, okS := attrs["shares"].(types.Map)
+		if !okC || clientAttr.IsUnknown() || clientAttr.IsNull() {
+			allNamesKnown = false
+			allFieldsKnown = false
+			continue
+		}
+		declaredNames = append(declaredNames, clientAttr.ValueString())
+		if !okA || asyncAttr.IsUnknown() || asyncAttr.IsNull() {
+			allFieldsKnown = false
+		}
+		if !okS || sharesAttr.IsUnknown() || sharesAttr.IsNull() {
+			allFieldsKnown = false
+		} else {
+			for _, v := range sharesAttr.Elements() {
+				if v.IsUnknown() || v.IsNull() {
+					allFieldsKnown = false
+				}
+			}
+		}
+		if allFieldsKnown {
+			parsedClients = append(parsedClients, declaredClientModel{
+				Client: clientAttr,
+				Async:  asyncAttr,
+				Shares: sharesAttr,
+			})
+		}
+	}
+	if !allNamesKnown {
+		return // checked again at apply by ApplyNFSWithOptions
+	}
+
+	// Partial plan check: even when share keys/values or async are unknown
+	// (e.g. referencing a newly created unifidrive_shared_drive), fail immediately
+	// if any existing NAS client is missing from clients and not in allow_client_removal.
 	if !allFieldsKnown {
 		if err := client.CheckForgottenClientsWithAllowed(current, declaredNames, allowRemove); err != nil {
-			appendClientError(&resp.Diagnostics, diagContext{Action: "plan NFS permissions", ResourceType: "unifidrive_nfs_clients"}, err)
-			return
-		}
-		if isUpdate {
-			setPrivateString(ctx, resp.Private, privateKeyNFSDigest, liveDigest, &resp.Diagnostics)
+			appendClientError(&resp.Diagnostics, diagContext{Action: "plan NFS permissions", ResourceType: "unifidrive_nfs_clients", Secrets: r.secrets}, err)
 		}
 		return
 	}
 
 	drives, err := r.c.ListDrives(ctx)
 	if err != nil {
-		appendClientError(&resp.Diagnostics, diagContext{Action: "read drives", ResourceType: "unifidrive_nfs_clients"}, err)
+		appendClientError(&resp.Diagnostics, diagContext{Action: "read drives", ResourceType: "unifidrive_nfs_clients", Secrets: r.secrets}, err)
 		return
 	}
-	declared, diags := declaredClients(ctx, m)
+	declared, diags := declaredClients(ctx, nfsClientsResourceModel{
+		Clients:            parsedClients,
+		AllowClientRemoval: allowSet,
+	})
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -311,7 +347,7 @@ func (r *nfsClientsResource) ModifyPlan(ctx context.Context, req resource.Modify
 		AllowRemoveClients: allowRemove,
 	})
 	if err != nil {
-		appendClientError(&resp.Diagnostics, diagContext{Action: "plan NFS permissions", ResourceType: "unifidrive_nfs_clients"}, err)
+		appendClientError(&resp.Diagnostics, diagContext{Action: "plan NFS permissions", ResourceType: "unifidrive_nfs_clients", Secrets: r.secrets}, err)
 		return
 	}
 
@@ -333,18 +369,14 @@ func (r *nfsClientsResource) ModifyPlan(ctx context.Context, req resource.Modify
 				strings.Join(removedClients, ", ")),
 		)
 	}
-
-	if isUpdate {
-		setPrivateString(ctx, resp.Private, privateKeyNFSDigest, liveDigest, &resp.Diagnostics)
-	}
 }
 
 func (r *nfsClientsResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	r.apply(ctx, req.Plan, nil, resp.Private, &resp.State, &resp.Diagnostics)
+	r.apply(ctx, req.Plan, nil, resp.Private, false, &resp.State, &resp.Diagnostics)
 }
 
 func (r *nfsClientsResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	r.apply(ctx, req.Plan, req.Private, resp.Private, &resp.State, &resp.Diagnostics)
+	r.apply(ctx, req.Plan, req.Private, resp.Private, true, &resp.State, &resp.Diagnostics)
 }
 
 func (r *nfsClientsResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -364,7 +396,7 @@ func (r *nfsClientsResource) Read(ctx context.Context, req resource.ReadRequest,
 
 	n, err := r.c.ReadNFS(ctx)
 	if err != nil {
-		appendClientError(&resp.Diagnostics, diagContext{Action: "read NFS permissions", ResourceType: "unifidrive_nfs_clients"}, err)
+		appendClientError(&resp.Diagnostics, diagContext{Action: "read NFS permissions", ResourceType: "unifidrive_nfs_clients", Secrets: r.secrets}, err)
 		return
 	}
 	setPrivateString(ctx, resp.Private, privateKeyNFSDigest, client.NFSDigest(n), &resp.Diagnostics)
@@ -390,6 +422,7 @@ func (r *nfsClientsResource) apply(
 	plan tfsdk.Plan,
 	reqPrivate privateStateReader,
 	respPrivate privateStateWriter,
+	requireDigest bool,
 	state *tfsdk.State,
 	diags *diag.Diagnostics,
 ) {
@@ -397,6 +430,15 @@ func (r *nfsClientsResource) apply(
 		diags.AddError(errNotConfigured, errNotConfiguredDetail)
 		return
 	}
+
+	var expectedDigest string
+	if requireDigest {
+		expectedDigest = requirePrivateDigest(ctx, reqPrivate, privateKeyNFSDigest, diags)
+		if diags.HasError() {
+			return
+		}
+	}
+
 	var m nfsClientsResourceModel
 	diags.Append(plan.Get(ctx, &m)...)
 	if diags.HasError() {
@@ -416,22 +458,17 @@ func (r *nfsClientsResource) apply(
 		return
 	}
 
-	expectedDigest := getPrivateString(ctx, reqPrivate, privateKeyNFSDigest, diags)
-	if diags.HasError() {
-		return
-	}
-
 	opts := client.NFSApplyOptions{
 		AllowRemoveClients: allowRemove,
 		ExpectedDigest:     expectedDigest,
 	}
 	if _, err := r.c.ApplyNFSWithOptions(ctx, declared, opts); err != nil {
-		appendClientError(diags, diagContext{Action: "update NFS permissions", ResourceType: "unifidrive_nfs_clients"}, err)
+		appendClientError(diags, diagContext{Action: "update NFS permissions", ResourceType: "unifidrive_nfs_clients", Secrets: r.secrets}, err)
 		return
 	}
 	n, err := r.c.ReadNFS(ctx)
 	if err != nil {
-		appendClientError(diags, diagContext{Action: "read NFS permissions after the write", ResourceType: "unifidrive_nfs_clients"}, err)
+		appendClientError(diags, diagContext{Action: "read NFS permissions after the write", ResourceType: "unifidrive_nfs_clients", Secrets: r.secrets}, err)
 		return
 	}
 	setPrivateString(ctx, respPrivate, privateKeyNFSDigest, client.NFSDigest(n), diags)
@@ -502,6 +539,14 @@ func declaredClients(ctx context.Context, m nfsClientsResourceModel) ([]client.D
 	var diags diag.Diagnostics
 	out := make([]client.DeclaredClient, 0, len(m.Clients))
 	for _, c := range m.Clients {
+		if c.Client.IsUnknown() || c.Client.IsNull() {
+			diags.AddError("Unknown NFS client", "every NFS client address must be known at apply time")
+			return nil, diags
+		}
+		if c.Async.IsUnknown() {
+			diags.AddError("Unknown NFS async setting", "the async flag of "+c.Client.ValueString()+" is not known yet")
+			return nil, diags
+		}
 		tfShares, known := sharesOf(ctx, c, &diags)
 		if !known {
 			diags.AddError("Unknown NFS shares", "the shares of "+c.Client.ValueString()+" are not known yet")

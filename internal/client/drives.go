@@ -39,8 +39,8 @@ type Drive struct {
 // Protections: encryption, snapshots, remote backup.
 type Protections struct {
 	EncryptionStatus    string `json:"encryptionStatus,omitempty"`
-	SnapshotEnabled     bool   `json:"snapshotEnabled"`
-	RemoteBackupEnabled bool   `json:"remoteBackupEnabled"`
+	SnapshotEnabled     *bool  `json:"snapshotEnabled,omitempty"`
+	RemoteBackupEnabled *bool  `json:"remoteBackupEnabled,omitempty"`
 }
 
 type drivesResponse struct {

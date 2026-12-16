@@ -38,8 +38,8 @@ type Drive struct {
 // Protections mirrors the drive protections object in GET /drives.
 type Protections struct {
 	EncryptionStatus    string `json:"encryptionStatus,omitempty"`
-	SnapshotEnabled     bool   `json:"snapshotEnabled"`
-	RemoteBackupEnabled bool   `json:"remoteBackupEnabled"`
+	SnapshotEnabled     *bool  `json:"snapshotEnabled,omitempty"`
+	RemoteBackupEnabled *bool  `json:"remoteBackupEnabled,omitempty"`
 }
 
 // NFSSharedDrive mirrors one exported drive inside an NFS connection.
@@ -231,6 +231,14 @@ func cloneDrive(d Drive) Drive {
 	if d.NFSIsolated != nil {
 		v := *d.NFSIsolated
 		d.NFSIsolated = &v
+	}
+	if d.Protections.SnapshotEnabled != nil {
+		v := *d.Protections.SnapshotEnabled
+		d.Protections.SnapshotEnabled = &v
+	}
+	if d.Protections.RemoteBackupEnabled != nil {
+		v := *d.Protections.RemoteBackupEnabled
+		d.Protections.RemoteBackupEnabled = &v
 	}
 	return d
 }

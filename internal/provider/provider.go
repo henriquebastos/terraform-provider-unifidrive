@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
-	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
@@ -40,7 +40,10 @@ const (
 	defaultTimeoutSeconds = int64(client.DefaultTimeout / time.Second)
 )
 
-var _ provider.Provider = (*unifiDriveProvider)(nil)
+var (
+	_ provider.Provider                   = (*unifiDriveProvider)(nil)
+	_ provider.ProviderWithValidateConfig = (*unifiDriveProvider)(nil)
+)
 
 type unifiDriveProvider struct{ version string }
 
@@ -79,6 +82,10 @@ func (p *unifiDriveProvider) Schema(_ context.Context, _ provider.SchemaRequest,
 		descInsecure = "Skip verification of the NAS TLS certificate. Not recommended: prefer `ca_cert_file` or `ca_cert_pem`. Emits a warning when enabled. Can also be set with the `UNIFIDRIVE_INSECURE_SKIP_VERIFY` environment variable (`true` or `1`). Defaults to `false`."
 		descTimeout  = "Per-request HTTP timeout in seconds (between 5 and 300). Defaults to `30`. Can also be set with the `UNIFIDRIVE_TIMEOUT_SECONDS` environment variable."
 	)
+	// Auth and CA mutual-exclusion conflicts are validated in ValidateConfig and
+	// Configure as provider-level diagnostics (not attribute-path diagnostics) so
+	// OpenTofu/Terraform never prints HCL source lines containing api_key,
+	// password, or ca_cert_pem values.
 	r.Schema = schema.Schema{
 		Description:         descProvider,
 		MarkdownDescription: descProvider,
@@ -104,9 +111,6 @@ func (p *unifiDriveProvider) Schema(_ context.Context, _ provider.SchemaRequest,
 				Sensitive:           true,
 				Description:         descAPIKey,
 				MarkdownDescription: descAPIKey,
-				Validators: []validator.String{
-					stringvalidator.ConflictsWith(path.MatchRoot("username"), path.MatchRoot("password")),
-				},
 			},
 			"ca_cert_file": schema.StringAttribute{
 				Optional:            true,
@@ -117,9 +121,6 @@ func (p *unifiDriveProvider) Schema(_ context.Context, _ provider.SchemaRequest,
 				Optional:            true,
 				Description:         descCAPEM,
 				MarkdownDescription: descCAPEM,
-				Validators: []validator.String{
-					stringvalidator.ConflictsWith(path.MatchRoot("ca_cert_file")),
-				},
 			},
 			"insecure_skip_verify": schema.BoolAttribute{
 				Optional:            true,
@@ -138,11 +139,46 @@ func (p *unifiDriveProvider) Schema(_ context.Context, _ provider.SchemaRequest,
 	}
 }
 
-func stringOrEnv(v types.String, env string) string {
-	if !v.IsNull() && !v.IsUnknown() && v.ValueString() != "" {
-		return v.ValueString()
+// resolveStringAttr returns (known, value) for an optional string attribute
+// with environment fallback. Unknown HCL values are never substituted with env.
+func resolveStringAttr(v types.String, env string) (known bool, val string) {
+	if v.IsUnknown() {
+		return false, ""
 	}
-	return os.Getenv(env)
+	if !v.IsNull() && v.ValueString() != "" {
+		return true, v.ValueString()
+	}
+	return true, os.Getenv(env)
+}
+
+func validateProviderConflicts(m providerModel, diags *diag.Diagnostics) {
+	_, username := resolveStringAttr(m.Username, envUsername)
+	_, password := resolveStringAttr(m.Password, envPassword)
+	_, apiKey := resolveStringAttr(m.APIKey, envAPIKey)
+	if (username != "" || password != "") && apiKey != "" {
+		diags.AddError(
+			"Conflicting authentication configuration",
+			"api_key (or "+envAPIKey+") is mutually exclusive with username/password (or "+envUsername+"/"+envPassword+").",
+		)
+	}
+
+	_, caFile := resolveStringAttr(m.CACertFile, envCACertFile)
+	_, caPEM := resolveStringAttr(m.CACertPEM, envCACertPEM)
+	if caFile != "" && caPEM != "" {
+		diags.AddError(
+			"Conflicting CA certificate configuration",
+			"ca_cert_pem (or "+envCACertPEM+") is mutually exclusive with ca_cert_file (or "+envCACertFile+").",
+		)
+	}
+}
+
+func (p *unifiDriveProvider) ValidateConfig(ctx context.Context, req provider.ValidateConfigRequest, resp *provider.ValidateConfigResponse) {
+	var m providerModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	validateProviderConflicts(m, &resp.Diagnostics)
 }
 
 func (p *unifiDriveProvider) Configure(ctx context.Context, req provider.ConfigureRequest, r *provider.ConfigureResponse) {
@@ -162,7 +198,7 @@ func (p *unifiDriveProvider) Configure(ctx context.Context, req provider.Configu
 		"ca_cert_pem":  m.CACertPEM,
 	} {
 		if v.IsUnknown() {
-			r.Diagnostics.AddAttributeError(path.Root(name), "Unknown value", "The value of "+name+" must be known at plan time.")
+			r.Diagnostics.AddError("Unknown provider configuration value", "The value of "+name+" must be known at plan time.")
 		}
 	}
 	if m.InsecureSkipVerify.IsUnknown() {
@@ -180,7 +216,7 @@ func (p *unifiDriveProvider) Configure(ctx context.Context, req provider.Configu
 		if v := os.Getenv(envInsecureSkipVerify); v != "" {
 			b, err := strconv.ParseBool(v)
 			if err != nil {
-				r.Diagnostics.AddAttributeError(path.Root("insecure_skip_verify"), "Invalid environment variable",
+				r.Diagnostics.AddError("Invalid environment variable",
 					envInsecureSkipVerify+" must be a valid boolean (true, false, 1, or 0).")
 				return
 			}
@@ -201,38 +237,29 @@ func (p *unifiDriveProvider) Configure(ctx context.Context, req provider.Configu
 	} else if v := os.Getenv(envTimeoutSeconds); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || n < minTimeoutSeconds || n > maxTimeoutSeconds {
-			r.Diagnostics.AddAttributeError(path.Root("timeout_seconds"), "Invalid environment variable",
+			r.Diagnostics.AddError("Invalid environment variable",
 				envTimeoutSeconds+" must be an integer between "+strconv.FormatInt(minTimeoutSeconds, 10)+" and "+strconv.FormatInt(maxTimeoutSeconds, 10)+".")
 			return
 		}
 		timeoutSecs = n
 	}
 
-	username := stringOrEnv(m.Username, envUsername)
-	password := stringOrEnv(m.Password, envPassword)
-	apiKey := stringOrEnv(m.APIKey, envAPIKey)
-	if (username != "" || password != "") && apiKey != "" {
-		r.Diagnostics.AddAttributeError(
-			path.Root("api_key"),
-			"Conflicting authentication configuration",
-			"api_key (or "+envAPIKey+") is mutually exclusive with username/password (or "+envUsername+"/"+envPassword+").",
-		)
+	validateProviderConflicts(m, &r.Diagnostics)
+	if r.Diagnostics.HasError() {
 		return
 	}
 
-	caFile := stringOrEnv(m.CACertFile, envCACertFile)
-	caPEM := stringOrEnv(m.CACertPEM, envCACertPEM)
-	if caFile != "" && caPEM != "" {
-		r.Diagnostics.AddAttributeError(
-			path.Root("ca_cert_pem"),
-			"Conflicting CA certificate configuration",
-			"ca_cert_pem (or "+envCACertPEM+") is mutually exclusive with ca_cert_file (or "+envCACertFile+").",
-		)
-		return
-	}
+	_, baseURL := resolveStringAttr(m.URL, envURL)
+	_, username := resolveStringAttr(m.Username, envUsername)
+	_, password := resolveStringAttr(m.Password, envPassword)
+	_, apiKey := resolveStringAttr(m.APIKey, envAPIKey)
+	_, caFile := resolveStringAttr(m.CACertFile, envCACertFile)
+	_, caPEM := resolveStringAttr(m.CACertPEM, envCACertPEM)
+
+	secrets := collectSecrets(password, apiKey, caPEM)
 
 	cfg := client.Config{
-		URL:                stringOrEnv(m.URL, envURL),
+		URL:                baseURL,
 		Username:           username,
 		Password:           password,
 		APIKey:             apiKey,
@@ -243,7 +270,7 @@ func (p *unifiDriveProvider) Configure(ctx context.Context, req provider.Configu
 	case caFile != "":
 		pemBytes, err := os.ReadFile(caFile) //nolint:gosec // path chosen by the user
 		if err != nil {
-			r.Diagnostics.AddAttributeError(path.Root("ca_cert_file"), "Unreadable CA certificate", redactDiagText(err.Error()))
+			r.Diagnostics.AddError("Unreadable CA certificate", safeCAFileReadError(err))
 			return
 		}
 		cfg.CAPEM = pemBytes
@@ -253,11 +280,25 @@ func (p *unifiDriveProvider) Configure(ctx context.Context, req provider.Configu
 
 	c, err := client.New(cfg)
 	if err != nil {
-		r.Diagnostics.AddError("Incomplete UniFi Drive configuration", redactDiagText(err.Error()))
+		r.Diagnostics.AddError("Incomplete UniFi Drive configuration", redactDiagText(err.Error(), secrets...))
 		return
 	}
-	r.DataSourceData = c
-	r.ResourceData = c
+	pc := &providerClient{client: c, secrets: secrets}
+	r.DataSourceData = pc
+	r.ResourceData = pc
+}
+
+// safeCAFileReadError classifies file read failures without echoing the raw
+// filesystem path (which may originate from UNIFIDRIVE_CA_CERT_FILE).
+func safeCAFileReadError(err error) string {
+	switch {
+	case os.IsNotExist(err):
+		return "The configured CA certificate file does not exist. Verify `ca_cert_file` or `UNIFIDRIVE_CA_CERT_FILE`."
+	case os.IsPermission(err):
+		return "Permission denied while reading the configured CA certificate file. Verify file permissions for `ca_cert_file` or `UNIFIDRIVE_CA_CERT_FILE`."
+	default:
+		return "The configured CA certificate file could not be read. Verify `ca_cert_file` or `UNIFIDRIVE_CA_CERT_FILE` points to a readable PEM file."
+	}
 }
 
 func (p *unifiDriveProvider) DataSources(context.Context) []func() datasource.DataSource {
