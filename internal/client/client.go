@@ -6,11 +6,12 @@
 //   - The console (unifi-core) opens a session with POST /api/auth/login.
 //     It returns a session cookie and an X-CSRF-Token header. Every write
 //     must send that token back; any response may carry a renewed one.
-//   - unifi-core then forwards the session user to Drive. An API key
-//     (X-API-KEY) carries no user, and Drive answers 403 "invalid auth user
-//     ID". This client therefore does NOT use API keys.
-//   - Drive prefix: /proxy/drive/api/v1.
-//   - Response envelope: {"err":null|{...},"type":"single","data":...}.
+//   - unifi-core forwards the session user to Drive. On Drive v1 routes, an
+//     API key (X-API-KEY) carries no user and Drive answers 403 "invalid auth
+//     user ID"; selected v2/system routes may accept X-API-KEY.
+//   - Drive prefixes: /proxy/drive/api/v1 and /proxy/drive/api/v2.
+//   - Response envelope: {"err":null|{...},"type":"single","data":...}, while
+//     some routes (such as GET /drives) return top-level JSON without envelope.
 package client
 
 import (
@@ -24,21 +25,37 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	loginPath  = "/api/auth/login"
-	apiPrefix  = "/proxy/drive/api/v1"
-	csrfHeader = "X-CSRF-Token"
-	// unifi-core sometimes returns the renewed token under this name.
-	csrfHeaderUpdated = "X-Updated-Csrf-Token"
+	loginPath   = "/api/auth/login"
+	apiV1Prefix = "/proxy/drive/api/v1"
+	apiV2Prefix = "/proxy/drive/api/v2"
+	apiPrefix   = apiV1Prefix
 
-	// errorExcerptLen is the maximum number of response body bytes kept in
-	// an APIError when the envelope carries no message.
-	errorExcerptLen = 500
+	csrfHeader        = "X-CSRF-Token"
+	csrfHeaderUpdated = "X-Updated-Csrf-Token"
+	apiKeyHeader      = "X-API-KEY"
+
+	// Timeout bounds enforced by New.
+	MinTimeout     = 5 * time.Second
+	MaxTimeout     = 300 * time.Second
+	DefaultTimeout = 30 * time.Second
+
+	maxResponseBytes      = 32 << 20 // 32 MiB
+	maxLoginResponseBytes = 1 << 20  // 1 MiB
+)
+
+// AuthMode identifies how a Client authenticates to UniFi OS / Drive.
+type AuthMode string
+
+const (
+	AuthModeSession AuthMode = "session"
+	AuthModeAPIKey  AuthMode = "api_key"
 )
 
 // Config describes how to connect to the NAS.
@@ -46,49 +63,72 @@ type Config struct {
 	// Base URL, for example https://192.0.2.10 (no trailing slash).
 	URL string
 	// Local UniFi OS account, administrator of the Drive application only,
-	// without MFA.
+	// without MFA. Mutually exclusive with APIKey.
 	Username string
 	Password string
+	// UniFi OS API key sent as X-API-KEY. Mutually exclusive with
+	// Username/Password. Session-only routes return KindAuthModeUnsupported.
+	APIKey string
 	// PEM certificate of the authority that signs the NAS certificate.
 	// Empty: system trust store.
 	CAPEM []byte
 	// Do not verify the NAS certificate. Avoid: use only when CAPEM cannot
 	// be obtained.
 	InsecureSkipVerify bool
-	// Timeout of a single request. 0 means 30 s.
+	// Timeout of a single request. 0 means 30s. When non-zero, must be within
+	// [MinTimeout, MaxTimeout] (5s..300s).
 	Timeout time.Duration
 }
 
 // Client is safe for concurrent use.
+//
+// Lock ordering hierarchy (never invert, and never hold c.mu across network I/O):
+//
+//	domainMu (createDriveMu | driveMu(id) | nfsMu) -> loginMu | csrfMu -> c.mu
 type Client struct {
-	url  string
-	cfg  Config
-	http *http.Client
+	url      string
+	cfg      Config
+	authMode AuthMode
+	http     *http.Client
 
-	mu       sync.Mutex // protects csrf, loggedIn, gen
+	// Domain-scoped write serialization mutexes (Level 1).
+	createDriveMu sync.Mutex
+	driveMuGuard  sync.Mutex
+	driveMus      map[string]*sync.Mutex
+	nfsMu         sync.Mutex
+
+	// loginMu (Level 2a): a single login at a time. Terraform runs up to 10
+	// calls in parallel; without this lock, each one would open its own session.
+	loginMu sync.Mutex
+	// loginErr: first 401/403 login rejection from the NAS (account, password).
+	// Kept for the whole life of the client: never retried, so parallel attempts
+	// cannot lock the account.
+	loginErr error
+
+	// csrfMu (Level 2b, never held together with loginMu): allows concurrent
+	// session GETs (RLock) while serializing CSRF-checked mutations (Lock) so
+	// rotating X-Updated-Csrf-Token headers do not collide mid-flight.
+	csrfMu sync.RWMutex
+
+	// mu (Level 3): protects csrf, loggedIn, gen. Never held across network I/O.
+	mu       sync.Mutex
 	csrf     string
 	loggedIn bool
 	gen      uint64 // number of the current session
-
-	// loginMu: a single login at a time. Terraform runs up to 10 calls in
-	// parallel; without this lock, each one would open its own session.
-	loginMu sync.Mutex
-	// loginErr: first login rejection from the NAS (account, password).
-	// Kept for the whole life of the client: never retried, so that 10
-	// parallel attempts cannot lock the account.
-	loginErr error
 }
 
-// APIError is an error returned by the NAS.
-type APIError struct {
-	Status  int
-	Code    string
-	Message string
-	Path    string
-}
-
-func (e *APIError) Error() string {
-	return fmt.Sprintf("unifidrive %s: HTTP %d %s %s", e.Path, e.Status, e.Code, e.Message)
+// ProbeResult captures a read-only HTTP GET observation for contract discovery.
+type ProbeResult struct {
+	Path            string          `json:"path"`
+	Status          int             `json:"status"`
+	ContentType     string          `json:"content_type"`
+	HasEnvelope     bool            `json:"has_envelope"`
+	EnvelopeType    string          `json:"envelope_type,omitempty"`
+	EnvelopeErrCode string          `json:"envelope_err_code,omitempty"`
+	EnvelopeErrMsg  string          `json:"envelope_err_msg,omitempty"`
+	IsJSON          bool            `json:"is_json"`
+	RawSize         int             `json:"raw_size"`
+	Body            json.RawMessage `json:"body,omitempty"`
 }
 
 // New builds a client. It does not log in yet.
@@ -97,11 +137,33 @@ func New(cfg Config) (*Client, error) {
 		return nil, errors.New("unifidrive: missing URL (url attribute or UNIFIDRIVE_URL)")
 	}
 	if !strings.HasPrefix(strings.ToLower(cfg.URL), "https://") {
-		return nil, errors.New("unifidrive: the URL must start with https:// (the password would otherwise travel in clear text)")
+		return nil, errors.New("unifidrive: the URL must start with https:// (credentials would otherwise travel in clear text)")
 	}
-	if cfg.Username == "" || cfg.Password == "" {
-		return nil, errors.New("unifidrive: missing username or password (UNIFIDRIVE_USERNAME, UNIFIDRIVE_PASSWORD)")
+	parsedURL, err := url.Parse(cfg.URL)
+	if err != nil || parsedURL.Host == "" {
+		return nil, errors.New("unifidrive: invalid HTTPS URL")
 	}
+
+	hasUserPass := cfg.Username != "" || cfg.Password != ""
+	hasAPIKey := cfg.APIKey != ""
+	if hasUserPass && hasAPIKey {
+		return nil, errors.New("unifidrive: username/password and api_key are mutually exclusive")
+	}
+	authMode := AuthModeSession
+	if hasAPIKey {
+		authMode = AuthModeAPIKey
+	} else if cfg.Username == "" || cfg.Password == "" {
+		return nil, errors.New("unifidrive: missing username or password (UNIFIDRIVE_USERNAME, UNIFIDRIVE_PASSWORD), or api_key")
+	}
+
+	timeout := cfg.Timeout
+	if timeout == 0 {
+		timeout = DefaultTimeout
+	}
+	if timeout < MinTimeout || timeout > MaxTimeout {
+		return nil, fmt.Errorf("unifidrive: timeout %s out of range [%s, %s]", timeout, MinTimeout, MaxTimeout)
+	}
+
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	if len(cfg.CAPEM) > 0 {
 		pool := x509.NewCertPool()
@@ -113,30 +175,71 @@ func New(cfg Config) (*Client, error) {
 	if cfg.InsecureSkipVerify {
 		tlsCfg.InsecureSkipVerify = true //nolint:gosec // explicit, documented user choice
 	}
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		return nil, err
+
+	var jar http.CookieJar
+	if authMode == AuthModeSession {
+		jar, err = cookiejar.New(nil)
+		if err != nil {
+			return nil, err
+		}
 	}
-	timeout := cfg.Timeout
-	if timeout == 0 {
-		timeout = 30 * time.Second
+
+	transport := &http.Transport{
+		TLSClientConfig:       tlsCfg,
+		Proxy:                 nil, // Never route NAS credentials through an HTTP proxy.
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: timeout,
+		MaxIdleConnsPerHost:   10,
+		IdleConnTimeout:       30 * time.Second,
 	}
+
 	return &Client{
-		url: strings.TrimRight(cfg.URL, "/"),
-		cfg: cfg,
+		url:      strings.TrimRight(cfg.URL, "/"),
+		cfg:      cfg,
+		authMode: authMode,
+		driveMus: make(map[string]*sync.Mutex),
 		http: &http.Client{
-			Timeout: timeout,
-			Jar:     jar,
-			// No proxy: the password must only ever go to the NAS.
-			Transport: &http.Transport{TLSClientConfig: tlsCfg, Proxy: nil},
+			Timeout:   timeout,
+			Jar:       jar,
+			Transport: transport,
 			// A redirect to the login page must be seen, not followed.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}, nil
 }
 
-// Login opens a new session, unconditionally.
+// AuthMode returns the active authentication mode (AuthModeSession or AuthModeAPIKey).
+func (c *Client) AuthMode() AuthMode {
+	return c.authMode
+}
+
+// driveMu returns the per-drive mutex for id. driveMuGuard is only held to look
+// up or allocate the mutex, never while waiting on it or performing I/O.
+func (c *Client) driveMu(id string) *sync.Mutex {
+	c.driveMuGuard.Lock()
+	defer c.driveMuGuard.Unlock()
+	if c.driveMus == nil {
+		c.driveMus = make(map[string]*sync.Mutex)
+	}
+	mu, ok := c.driveMus[id]
+	if !ok {
+		mu = &sync.Mutex{}
+		c.driveMus[id] = mu
+	}
+	return mu
+}
+
+// Login opens a new session unconditionally. It returns KindAuthModeUnsupported
+// when the client is configured with an API key.
 func (c *Client) Login(ctx context.Context) error {
+	if c.authMode == AuthModeAPIKey {
+		return &Error{
+			Kind:    KindAuthModeUnsupported,
+			Code:    "auth_mode_unsupported",
+			Message: "session login is not supported when authenticating with an API key",
+			Path:    loginPath,
+		}
+	}
 	c.loginMu.Lock()
 	defer c.loginMu.Unlock()
 	return c.login(ctx)
@@ -156,17 +259,20 @@ func (c *Client) loginIfStale(ctx context.Context, seenGen uint64) error {
 	return c.login(ctx)
 }
 
-// login performs the login request. Call with loginMu held.
+// login performs the login request. Call with loginMu held and c.mu NOT held.
 func (c *Client) login(ctx context.Context) error {
 	if c.loginErr != nil {
 		return c.loginErr
 	}
-	body, _ := json.Marshal(map[string]any{
+	body, err := json.Marshal(map[string]any{
 		"username":   c.cfg.Username,
 		"password":   c.cfg.Password,
 		"rememberMe": false,
 		"token":      "",
 	})
+	if err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url+loginPath, bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -174,13 +280,29 @@ func (c *Client) login(ctx context.Context) error {
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("unifidrive: login: %w", err)
+		return &Error{
+			Kind:    KindUnavailable,
+			Code:    "login_network",
+			Message: "login request failed",
+			Path:    loginPath,
+			Cause:   err,
+		}
 	}
 	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxLoginResponseBytes))
 	if resp.StatusCode != http.StatusOK {
 		// Never include the body: it could hint at the account.
-		e := &APIError{Status: resp.StatusCode, Code: "login", Message: "login rejected (account, password, MFA?)", Path: loginPath}
+		kind := KindAuthFailed
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			kind = KindUnavailable
+		}
+		e := &Error{
+			Kind:    kind,
+			Status:  resp.StatusCode,
+			Code:    "login",
+			Message: "login rejected (account, password, MFA?)",
+			Path:    loginPath,
+		}
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			c.loginErr = e
 		}
@@ -188,7 +310,13 @@ func (c *Client) login(ctx context.Context) error {
 	}
 	token := csrfToken(resp.Header)
 	if token == "" {
-		return &APIError{Status: resp.StatusCode, Code: "csrf", Message: "no X-CSRF-Token in the login response", Path: loginPath}
+		return &Error{
+			Kind:    KindContractDrift,
+			Status:  resp.StatusCode,
+			Code:    "csrf",
+			Message: "no X-CSRF-Token in the login response",
+			Path:    loginPath,
+		}
 	}
 	c.mu.Lock()
 	c.csrf = token
@@ -205,6 +333,13 @@ func csrfToken(h http.Header) string {
 	return h.Get(csrfHeader)
 }
 
+func isCSRFError(e *Error) bool {
+	if e == nil || e.Status != http.StatusForbidden {
+		return false
+	}
+	return strings.EqualFold(e.Code, "ErrCSRF") || strings.Contains(strings.ToLower(e.Message), "csrf")
+}
+
 // envelope is the common shape of Drive responses.
 type envelope struct {
 	Err *struct {
@@ -215,33 +350,82 @@ type envelope struct {
 	Data json.RawMessage `json:"data"`
 }
 
-// call sends a request to Drive and decodes `data` into out (may be nil).
+// call sends a request to Drive v1 (session-only) and decodes data into out.
 func (c *Client) call(ctx context.Context, method, path string, in, out any) error {
-	c.mu.Lock()
-	loggedIn, gen := c.loggedIn, c.gen
-	c.mu.Unlock()
-	if !loggedIn {
-		if err := c.loginIfStale(ctx, gen); err != nil {
-			return err
-		}
-		c.mu.Lock()
-		gen = c.gen
-		c.mu.Unlock()
-	}
-	err := c.do(ctx, method, path, in, out)
-	var e *APIError
-	if errors.As(err, &e) && e.Status == http.StatusUnauthorized {
-		// Session expired: a single retry, and a single new login even if
-		// several calls see the 401 at the same time.
-		if err := c.loginIfStale(ctx, gen); err != nil {
-			return err
-		}
-		return c.do(ctx, method, path, in, out)
-	}
-	return err
+	return c.callV1(ctx, method, path, in, out)
 }
 
-func (c *Client) do(ctx context.Context, method, path string, in, out any) error {
+// callV1 sends a request to /proxy/drive/api/v1 (requires a local session).
+func (c *Client) callV1(ctx context.Context, method, path string, in, out any) error {
+	return c.callWithPrefix(ctx, apiV1Prefix, method, path, in, out, true)
+}
+
+// callV2 sends a request to /proxy/drive/api/v2 (supports both session and API key).
+func (c *Client) callV2(ctx context.Context, method, path string, in, out any) error {
+	return c.callWithPrefix(ctx, apiV2Prefix, method, path, in, out, false)
+}
+
+func (c *Client) callWithPrefix(ctx context.Context, prefix, method, path string, in, out any, sessionOnly bool) error {
+	if c.authMode == AuthModeAPIKey {
+		if sessionOnly {
+			return &Error{
+				Kind:    KindAuthModeUnsupported,
+				Code:    "auth_mode_unsupported",
+				Message: "route requires a local session (username/password); API key authentication is not supported",
+				Path:    path,
+			}
+		}
+		return c.doPrefix(ctx, prefix, method, path, in, out)
+	}
+
+	const maxCSRFRetries = 4
+	csrfRetries := 0
+	retried401 := false
+	for {
+		c.mu.Lock()
+		loggedIn, gen, sentCSRF := c.loggedIn, c.gen, c.csrf
+		c.mu.Unlock()
+		if !loggedIn {
+			if err := c.loginIfStale(ctx, gen); err != nil {
+				return err
+			}
+			c.mu.Lock()
+			gen, sentCSRF = c.gen, c.csrf
+			c.mu.Unlock()
+		}
+		err := c.doPrefix(ctx, prefix, method, path, in, out)
+		var e *Error
+		if errors.As(err, &e) && e.Status == http.StatusUnauthorized && !retried401 {
+			// Session expired: a single retry, and a single new login even if
+			// several calls see the 401 at the same time.
+			retried401 = true
+			if err := c.loginIfStale(ctx, gen); err != nil {
+				return err
+			}
+			continue
+		}
+		if errors.As(err, &e) && isCSRFError(e) && csrfRetries < maxCSRFRetries {
+			// A concurrent request on the same session may have rotated the
+			// NAS CSRF token (or an out-of-order response may have overwritten
+			// c.csrf with an older token). Because CSRF rejection occurs in
+			// middleware before any mutation runs, recover the token and retry.
+			csrfRetries++
+			c.mu.Lock()
+			curCSRF := c.csrf
+			c.mu.Unlock()
+			if curCSRF != sentCSRF {
+				continue
+			}
+			if err := c.loginIfStale(ctx, gen); err != nil {
+				return err
+			}
+			continue
+		}
+		return err
+	}
+}
+
+func (c *Client) doPrefix(ctx context.Context, prefix, method, path string, in, out any) error {
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -250,7 +434,7 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 		}
 		body = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.url+apiPrefix+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, c.url+prefix+path, body)
 	if err != nil {
 		return err
 	}
@@ -258,31 +442,56 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	c.mu.Lock()
-	if c.csrf != "" {
-		req.Header.Set(csrfHeader, c.csrf)
+	if c.authMode == AuthModeSession {
+		if method == http.MethodGet || method == http.MethodHead {
+			c.csrfMu.RLock()
+			defer c.csrfMu.RUnlock()
+		} else {
+			c.csrfMu.Lock()
+			defer c.csrfMu.Unlock()
+		}
 	}
-	c.mu.Unlock()
+	c.attachAuthHeaders(req)
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("unifidrive %s %s: %w", method, path, err)
+		return &Error{
+			Kind:    KindUnavailable,
+			Code:    "network",
+			Message: fmt.Sprintf("%s request failed", method),
+			Path:    path,
+			Cause:   err,
+		}
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if v := csrfToken(resp.Header); v != "" {
-		c.mu.Lock()
-		c.csrf = v
-		c.mu.Unlock()
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	c.captureCSRF(resp.Header)
+
+	raw, err := readBoundedBody(resp.Body, maxResponseBytes)
 	if err != nil {
-		return err
+		if errors.Is(err, errResponseTooLarge) {
+			return &Error{
+				Kind:    KindContractDrift,
+				Status:  resp.StatusCode,
+				Code:    "response_too_large",
+				Message: "response exceeded 32 MiB limit",
+				Path:    path,
+			}
+		}
+		return &Error{
+			Kind:    KindUnavailable,
+			Status:  resp.StatusCode,
+			Code:    "read_body",
+			Message: "failed to read response body",
+			Path:    path,
+			Cause:   err,
+		}
 	}
+
 	var env envelope
 	noEnvelope := false
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &env); err != nil {
-			return &APIError{Status: resp.StatusCode, Code: "json", Message: "unreadable response", Path: path}
+			return classifyNonJSONError(resp.StatusCode, path)
 		}
 		// Some routes (GET /drives) answer without the envelope: no "data",
 		// "err" or "type" key at the top level.
@@ -295,36 +504,272 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 		}
 	}
 	if resp.StatusCode >= 300 || env.Err != nil {
-		// A body that is not valid JSON was already handled above.
-		e := &APIError{Status: resp.StatusCode, Path: path}
-		if env.Err != nil {
-			e.Code, e.Message = env.Err.Code, env.Err.Msg
+		code, msg := SanitizeErrorBody(raw)
+		kind := classifyHTTPError(c.authMode, resp.StatusCode, code, msg)
+		return &Error{
+			Kind:    kind,
+			Status:  resp.StatusCode,
+			Code:    code,
+			Message: msg,
+			Path:    path,
 		}
-		if e.Message == "" && len(raw) > 0 {
-			// Error without a message in the envelope (the NAS answers some
-			// 400s this way): keep a truncated body to explain the rejection.
-			e.Message = excerpt(raw, errorExcerptLen)
-		}
-		return e
 	}
-	if out != nil && noEnvelope {
-		if err := json.Unmarshal(raw, out); err != nil {
-			return fmt.Errorf("unifidrive %s: unreadable response: %w", path, err)
+	if out != nil {
+		if len(raw) == 0 {
+			return &Error{
+				Kind:    KindContractDrift,
+				Status:  resp.StatusCode,
+				Code:    "empty_body",
+				Message: "empty response body",
+				Path:    path,
+			}
 		}
-		return nil
-	}
-	if out != nil && len(env.Data) > 0 && string(env.Data) != "null" {
+		if noEnvelope {
+			if err := json.Unmarshal(raw, out); err != nil {
+				return &Error{
+					Kind:    KindContractDrift,
+					Status:  resp.StatusCode,
+					Code:    "json",
+					Message: "unreadable response",
+					Path:    path,
+					Cause:   err,
+				}
+			}
+			return nil
+		}
+		if len(env.Data) == 0 || string(env.Data) == "null" {
+			return &Error{
+				Kind:    KindContractDrift,
+				Status:  resp.StatusCode,
+				Code:    "missing_data",
+				Message: "response envelope missing data field",
+				Path:    path,
+			}
+		}
 		if err := json.Unmarshal(env.Data, out); err != nil {
-			return fmt.Errorf("unifidrive %s: unreadable data: %w", path, err)
+			return &Error{
+				Kind:    KindContractDrift,
+				Status:  resp.StatusCode,
+				Code:    "json",
+				Message: "unreadable data",
+				Path:    path,
+				Cause:   err,
+			}
 		}
 	}
 	return nil
 }
 
-// excerpt returns at most n bytes of the body, on a single line.
-func excerpt(b []byte, n int) string {
-	if len(b) > n {
-		b = b[:n]
+// ProbeGET performs a read-only GET against an arbitrary absolute path on the
+// NAS (for example "/proxy/drive/api/v2/storage") using the client's configured
+// TLS, timeout, response size limits, and authentication mode. It never mutates
+// NAS state and returns HTTP status, content type, envelope metadata, and raw
+// JSON body (when valid JSON) even for non-2xx responses so discovery tooling
+// can record an exact capability matrix.
+func (c *Client) ProbeGET(ctx context.Context, fullPath string) (ProbeResult, error) {
+	if !strings.HasPrefix(fullPath, "/") || strings.HasPrefix(fullPath, "//") {
+		return ProbeResult{Path: fullPath}, &Error{
+			Kind:    KindUnsupported,
+			Code:    "invalid_path",
+			Message: "probe path must start with a single '/'",
+			Path:    fullPath,
+		}
 	}
-	return strings.Join(strings.Fields(string(b)), " ")
+
+	if c.authMode == AuthModeSession {
+		c.mu.Lock()
+		loggedIn, gen := c.loggedIn, c.gen
+		c.mu.Unlock()
+		if !loggedIn {
+			if err := c.loginIfStale(ctx, gen); err != nil {
+				return ProbeResult{Path: fullPath}, err
+			}
+			c.mu.Lock()
+			gen = c.gen
+			c.mu.Unlock()
+		}
+		res, err := c.doProbeGET(ctx, fullPath)
+		if err != nil {
+			return res, err
+		}
+		if res.Status == http.StatusUnauthorized {
+			if err := c.loginIfStale(ctx, gen); err != nil {
+				return ProbeResult{Path: fullPath}, err
+			}
+			return c.doProbeGET(ctx, fullPath)
+		}
+		return res, nil
+	}
+
+	return c.doProbeGET(ctx, fullPath)
+}
+
+func (c *Client) doProbeGET(ctx context.Context, fullPath string) (ProbeResult, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url+fullPath, nil)
+	if err != nil {
+		return ProbeResult{Path: fullPath}, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if c.authMode == AuthModeSession {
+		c.csrfMu.RLock()
+		defer c.csrfMu.RUnlock()
+	}
+	c.attachAuthHeaders(req)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return ProbeResult{Path: fullPath}, &Error{
+			Kind:    KindUnavailable,
+			Code:    "network",
+			Message: "GET probe request failed",
+			Path:    fullPath,
+			Cause:   err,
+		}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	c.captureCSRF(resp.Header)
+
+	raw, err := readBoundedBody(resp.Body, maxResponseBytes)
+	if err != nil {
+		if errors.Is(err, errResponseTooLarge) {
+			return ProbeResult{Path: fullPath, Status: resp.StatusCode}, &Error{
+				Kind:    KindContractDrift,
+				Status:  resp.StatusCode,
+				Code:    "response_too_large",
+				Message: "response exceeded 32 MiB limit",
+				Path:    fullPath,
+			}
+		}
+		return ProbeResult{Path: fullPath, Status: resp.StatusCode}, &Error{
+			Kind:    KindUnavailable,
+			Status:  resp.StatusCode,
+			Code:    "read_body",
+			Message: "failed to read probe response body",
+			Path:    fullPath,
+			Cause:   err,
+		}
+	}
+
+	res := ProbeResult{
+		Path:        fullPath,
+		Status:      resp.StatusCode,
+		ContentType: resp.Header.Get("Content-Type"),
+		RawSize:     len(raw),
+	}
+
+	if len(raw) > 0 && json.Valid(raw) {
+		res.IsJSON = true
+		res.Body = append(json.RawMessage(nil), raw...)
+
+		var keys map[string]json.RawMessage
+		if json.Unmarshal(raw, &keys) == nil {
+			_, d := keys["data"]
+			_, e := keys["err"]
+			_, ty := keys["type"]
+			res.HasEnvelope = d || e || ty
+			if res.HasEnvelope {
+				var env envelope
+				if json.Unmarshal(raw, &env) == nil {
+					res.EnvelopeType = env.Type
+					if env.Err != nil {
+						res.EnvelopeErrCode, res.EnvelopeErrMsg = SanitizeErrorBody(raw)
+					}
+				}
+			}
+		}
+	}
+
+	return res, nil
+}
+
+func (c *Client) attachAuthHeaders(req *http.Request) {
+	if c.authMode == AuthModeAPIKey {
+		req.Header.Set(apiKeyHeader, c.cfg.APIKey)
+		return
+	}
+	c.mu.Lock()
+	csrf := c.csrf
+	c.mu.Unlock()
+	if csrf != "" {
+		req.Header.Set(csrfHeader, csrf)
+	}
+}
+
+func (c *Client) captureCSRF(h http.Header) {
+	if c.authMode != AuthModeSession {
+		return
+	}
+	if v := csrfToken(h); v != "" {
+		c.mu.Lock()
+		c.csrf = v
+		c.mu.Unlock()
+	}
+}
+
+var errResponseTooLarge = errors.New("response body exceeded maximum allowed size")
+
+func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, errResponseTooLarge
+	}
+	return raw, nil
+}
+
+func classifyNonJSONError(status int, path string) *Error {
+	switch {
+	case status == http.StatusUnauthorized:
+		return &Error{Kind: KindAuthFailed, Status: status, Code: "unauthorized", Message: "authentication required", Path: path}
+	case status == http.StatusForbidden:
+		return &Error{Kind: KindAuthFailed, Status: status, Code: "forbidden", Message: "access denied", Path: path}
+	case status == http.StatusNotFound:
+		return &Error{Kind: KindNotFound, Status: status, Code: "not_found", Message: "route or resource not found", Path: path}
+	case status >= 300 && status < 400:
+		return &Error{Kind: KindAuthFailed, Status: status, Code: "redirect", Message: "unexpected redirect", Path: path}
+	case status == http.StatusTooManyRequests || (status >= 500 && status != http.StatusNotImplemented):
+		return &Error{Kind: KindUnavailable, Status: status, Code: "server_error", Message: "upstream NAS error", Path: path}
+	case status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented:
+		return &Error{Kind: KindUnsupported, Status: status, Code: "unsupported", Message: "operation not supported by NAS", Path: path}
+	default:
+		return &Error{Kind: KindContractDrift, Status: status, Code: "json", Message: "unreadable response", Path: path}
+	}
+}
+
+func classifyHTTPError(mode AuthMode, status int, code, msg string) ErrorKind {
+	lowerMsg := strings.ToLower(msg)
+	lowerCode := strings.ToLower(code)
+	if mode == AuthModeAPIKey && status == http.StatusForbidden && strings.Contains(lowerMsg, "invalid auth user id") {
+		return KindAuthModeUnsupported
+	}
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return KindAuthFailed
+	case http.StatusNotFound:
+		return KindNotFound
+	case http.StatusConflict:
+		return KindConflict
+	case http.StatusPreconditionFailed:
+		return KindPreconditionFailed
+	case http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return KindUnsupported
+	case http.StatusTooManyRequests:
+		return KindUnavailable
+	}
+	if status >= 500 {
+		return KindUnavailable
+	}
+	if status >= 300 && status < 400 {
+		return KindAuthFailed
+	}
+	// 2xx with envelope error or 4xx other than the explicit statuses above.
+	if strings.Contains(lowerCode, "notfound") || strings.Contains(lowerMsg, "not found") {
+		return KindNotFound
+	}
+	if strings.Contains(lowerCode, "conflict") || strings.Contains(lowerMsg, "already exists") {
+		return KindConflict
+	}
+	return KindContractDrift
 }

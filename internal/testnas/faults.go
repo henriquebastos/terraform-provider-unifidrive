@@ -1,0 +1,227 @@
+package testnas
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+)
+
+type pathFault struct {
+	status  int
+	hasBody bool
+	body    string
+}
+
+// ExpireSession forces the next session-authenticated request to fail with
+// HTTP 401 so clients must re-authenticate.
+func (s *Server) ExpireSession() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expireNextSession = true
+}
+
+// DropDrive removes the drive with the given ID from the server state.
+// It returns true if a matching drive was found and removed.
+func (s *Server) DropDrive(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, d := range s.drives {
+		if d.ID == id {
+			s.drives = append(s.drives[:i], s.drives[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// ReplaceDriveID replaces oldID with newID on a drive in-place, simulating a
+// drive that was deleted and recreated with the same name under a new ID.
+// It returns true if oldID was found.
+func (s *Server) ReplaceDriveID(oldID, newID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.drives {
+		if s.drives[i].ID == oldID {
+			s.drives[i].ID = newID
+			return true
+		}
+	}
+	return false
+}
+
+// MutateDrive calls fn with a pointer to the drive matching id while holding
+// the server state lock. It returns true if id was found.
+func (s *Server) MutateDrive(id string, fn func(*Drive)) bool {
+	if fn == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.drives {
+		if s.drives[i].ID == id {
+			fn(&s.drives[i])
+			return true
+		}
+	}
+	return false
+}
+
+// MutateNFS calls fn with a pointer to the server's NFS settings while holding
+// the server state lock.
+func (s *Server) MutateNFS(fn func(*NFSSettings)) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fn(&s.nfs)
+}
+
+// FailNextCreateAfterWrite arms a one-shot fault on the next POST /shared: the
+// server creates the drive in its state first, then fails the HTTP response.
+//
+// If status > 0 (for example, http.StatusBadGateway), the server responds with
+// that HTTP status code. If status <= 0, the server abruptly closes the TCP
+// connection to simulate a network reset / EOF after write.
+func (s *Server) FailNextCreateAfterWrite(status int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failNextCreateArmed = true
+	s.failNextCreateStatus = status
+}
+
+// InjectRawBody overrides responses for path with the given HTTP status and raw
+// body string (useful for simulating ContractDrift, malformed JSON, or
+// arbitrary candidate endpoint fixtures).
+//
+// If path does not start with "/proxy/" or "/api/", it is matched against both
+// the exact path and "/proxy/drive/api/v1" + path. If status <= 0, HTTP 200 is
+// used.
+func (s *Server) InjectRawBody(path string, status int, body string) {
+	if status <= 0 {
+		status = http.StatusOK
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pathFaults[normalizeFaultPath(path)] = pathFault{
+		status:  status,
+		hasBody: true,
+		body:    body,
+	}
+}
+
+// InjectStatus overrides responses for path with the given HTTP status code.
+// For status >= 400, a minimal JSON error envelope is returned.
+func (s *Server) InjectStatus(path string, status int) {
+	if status <= 0 {
+		status = http.StatusInternalServerError
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pathFaults[normalizeFaultPath(path)] = pathFault{
+		status:  status,
+		hasBody: false,
+	}
+}
+
+// ClearPathFault removes any injected status or raw body fault for path.
+func (s *Server) ClearPathFault(path string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.pathFaults, normalizeFaultPath(path))
+}
+
+// ClearFaults clears all injected path faults, session expiry, and pending
+// post-write create failures.
+func (s *Server) ClearFaults() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expireNextSession = false
+	s.failNextCreateArmed = false
+	s.failNextCreateStatus = 0
+	clear(s.pathFaults)
+}
+
+// SetPassword updates the password accepted by POST /api/auth/login.
+func (s *Server) SetPassword(password string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.password = password
+}
+
+// SetAPIKey updates the X-API-KEY accepted by v2 routes.
+func (s *Server) SetAPIKey(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.apiKey = key
+}
+
+// SetAPIKeyV1Drives500 toggles whether X-API-KEY requests to
+// /proxy/drive/api/v1/drives return HTTP 500 instead of HTTP 403, mirroring
+// observed real UNAS behavior on Drive v1 routes.
+func (s *Server) SetAPIKeyV1Drives500(enabled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.apiKeyV1Drives500 = enabled
+}
+
+// SetStrictValidation enables or disables strict allow-list and protocol
+// assertions (which call t.Errorf when a testing.TB was supplied).
+func (s *Server) SetStrictValidation(enabled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.strictValidation = enabled
+}
+
+// SetDrives replaces the server's drive inventory with a defensive copy.
+func (s *Server) SetDrives(drives []Drive) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.drives = cloneDrives(drives)
+}
+
+// SetNFS replaces the server's NFS configuration with a defensive copy.
+func (s *Server) SetNFS(nfs NFSSettings) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nfs = cloneNFS(nfs)
+}
+
+func normalizeFaultPath(path string) string {
+	path = strings.TrimSpace(path)
+	if idx := strings.IndexByte(path, '?'); idx >= 0 {
+		path = path[:idx]
+	}
+	if path != "" && !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	return path
+}
+
+func (s *Server) lookupPathFaultLocked(reqPath string) (pathFault, bool) {
+	if fault, ok := s.pathFaults[reqPath]; ok {
+		return fault, true
+	}
+	if trimmed, ok := strings.CutPrefix(reqPath, v1Prefix); ok {
+		if fault, ok := s.pathFaults[trimmed]; ok {
+			return fault, true
+		}
+	}
+	return pathFault{}, false
+}
+
+func writePathFault(w http.ResponseWriter, fault pathFault) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(fault.status)
+	if fault.hasBody {
+		_, _ = w.Write([]byte(fault.body))
+		return
+	}
+	if fault.status >= http.StatusBadRequest {
+		msg := http.StatusText(fault.status)
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", fault.status)
+		}
+		_, _ = fmt.Fprintf(w, `{"type":"single","data":null,"err":{"code":"INJECTED_%d","msg":%q}}`, fault.status, msg)
+	}
+}

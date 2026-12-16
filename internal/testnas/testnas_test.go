@@ -1,0 +1,563 @@
+package testnas_test
+
+import (
+	"bytes"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
+)
+
+func newTLSClient(t *testing.T, caPEM []byte) *http.Client {
+	t.Helper()
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		t.Fatal("failed to append server CAPEM to cert pool")
+	}
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &http.Client{
+		Jar: jar,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:    pool,
+				MinVersion: tls.VersionTLS12,
+			},
+		},
+	}
+}
+
+func loginSession(t *testing.T, c *http.Client, baseURL, user, pass string) (int, string) {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{"username": user, "password": pass})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := c.Post(baseURL+"/api/auth/login", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST /api/auth/login: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+	return resp.StatusCode, resp.Header.Get("X-CSRF-Token")
+}
+
+func TestTLSCertificateVerification(t *testing.T) {
+	srv := testnas.New(t)
+	if len(srv.CAPEM()) == 0 {
+		t.Fatal("expected non-empty CAPEM")
+	}
+
+	// Untrusted default client must reject the self-signed test CA.
+	untrusted := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+		},
+	}
+	if resp, err := untrusted.Get(srv.URL() + "/proxy/drive/api/v2/systems/device-info"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected TLS verification failure without CAPEM")
+	}
+
+	// Client configured with CAPEM must connect cleanly without InsecureSkipVerify.
+	trusted := newTLSClient(t, srv.CAPEM())
+	req, err := http.NewRequest(http.MethodGet, srv.URL()+"/proxy/drive/api/v2/systems/device-info", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-API-KEY", testnas.DefaultAPIKey)
+	resp, err := trusted.Do(req)
+	if err != nil {
+		t.Fatalf("trusted TLS request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+}
+
+func TestSessionLoginAndCSRFRotation(t *testing.T) {
+	srv := testnas.New(t)
+	c := newTLSClient(t, srv.CAPEM())
+
+	// Wrong credentials return 401 and increment attempts but not logins.
+	status, _ := loginSession(t, c, srv.URL(), testnas.DefaultUsername, "bad-pass")
+	if status != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on wrong password, got %d", status)
+	}
+	if srv.LoginAttempts() != 1 || srv.LoginCount() != 0 {
+		t.Fatalf("attempts=%d logins=%d, want 1/0", srv.LoginAttempts(), srv.LoginCount())
+	}
+
+	// Valid login issues TOKEN cookie and initial X-CSRF-Token.
+	status, csrf := loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
+	if status != http.StatusOK || csrf == "" {
+		t.Fatalf("login failed: status=%d csrf=%q", status, csrf)
+	}
+	if srv.LoginAttempts() != 2 || srv.LoginCount() != 1 {
+		t.Fatalf("attempts=%d logins=%d, want 2/1", srv.LoginAttempts(), srv.LoginCount())
+	}
+
+	// GET rotates CSRF via X-Updated-Csrf-Token.
+	resp, err := c.Get(srv.URL() + "/proxy/drive/api/v1/drives?expand=*,groups&includeNFSIsolated=true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedCSRF := resp.Header.Get("X-Updated-Csrf-Token")
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || updatedCSRF == "" || updatedCSRF == csrf {
+		t.Fatalf("expected rotated CSRF token, initial=%q updated=%q status=%d", csrf, updatedCSRF, resp.StatusCode)
+	}
+
+	// Write with stale CSRF token must be rejected with 403 ErrCSRF.
+	staleReq, err := http.NewRequest(http.MethodPatch, srv.URL()+"/proxy/drive/api/v1/shared/Media", strings.NewReader(`{"name":"Media2"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleReq.Header.Set("Content-Type", "application/json")
+	staleReq.Header.Set("X-CSRF-Token", csrf)
+	staleResp, err := c.Do(staleReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleBody, _ := io.ReadAll(staleResp.Body)
+	_ = staleResp.Body.Close()
+	if staleResp.StatusCode != http.StatusForbidden || !strings.Contains(string(staleBody), "ErrCSRF") {
+		t.Fatalf("expected 403 ErrCSRF, got %d %s", staleResp.StatusCode, staleBody)
+	}
+
+	// Write with updated CSRF token succeeds and rotates CSRF again.
+	okReq, err := http.NewRequest(http.MethodPatch, srv.URL()+"/proxy/drive/api/v1/shared/Media", strings.NewReader(`{"name":"Media2"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	okReq.Header.Set("Content-Type", "application/json")
+	okReq.Header.Set("X-CSRF-Token", updatedCSRF)
+	okResp, err := c.Do(okReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextCSRF := okResp.Header.Get("X-Updated-Csrf-Token")
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK || nextCSRF == "" || nextCSRF == updatedCSRF {
+		t.Fatalf("expected 200 and next CSRF rotation, got status=%d next=%q", okResp.StatusCode, nextCSRF)
+	}
+	if got := srv.Renames(); len(got) != 1 || got[0] != "Media->Media2" {
+		t.Fatalf("renames=%v, want [Media->Media2]", got)
+	}
+}
+
+func TestAPIKeyVsSessionAuth(t *testing.T) {
+	srv := testnas.New(t)
+	c := newTLSClient(t, srv.CAPEM())
+
+	doAPIKey := func(key, path string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, srv.URL()+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if key != "" {
+			req.Header.Set("X-API-KEY", key)
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	// Invalid API key -> 401.
+	if status, _ := doAPIKey("wrong-key", "/proxy/drive/api/v2/systems/device-info"); status != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong API key, got %d", status)
+	}
+
+	// Valid API key -> 200 on v2 endpoints.
+	status, body := doAPIKey(testnas.DefaultAPIKey, "/proxy/drive/api/v2/systems/device-info")
+	if status != http.StatusOK || !strings.Contains(body, `"UNAS Pro"`) || !strings.Contains(body, `"6.0.20"`) || !strings.Contains(body, `"4.6.4"`) {
+		t.Fatalf("unexpected v2 device-info response: %d %s", status, body)
+	}
+	status, body = doAPIKey(testnas.DefaultAPIKey, "/proxy/drive/api/v2/storage")
+	if status != http.StatusOK || !strings.Contains(body, `"raid1"`) || !strings.Contains(body, `"pool-1"`) {
+		t.Fatalf("unexpected v2 storage response: %d %s", status, body)
+	}
+
+	// Valid API key -> 403 invalid auth user ID on v1 routes.
+	status, body = doAPIKey(testnas.DefaultAPIKey, "/proxy/drive/api/v1/drives?expand=*,groups&includeNFSIsolated=true")
+	if status != http.StatusForbidden || !strings.Contains(body, `"FORBIDDEN"`) || !strings.Contains(body, `"invalid auth user ID"`) {
+		t.Fatalf("expected 403 invalid auth user ID on v1/drives, got %d %s", status, body)
+	}
+	status, body = doAPIKey(testnas.DefaultAPIKey, "/proxy/drive/api/v1/services/nfs/advanced-settings")
+	if status != http.StatusForbidden || !strings.Contains(body, `"invalid auth user ID"`) {
+		t.Fatalf("expected 403 on v1/nfs, got %d %s", status, body)
+	}
+
+	// Optional 500 mode on /v1/drives mirrors real UNAS behavior.
+	srv.SetAPIKeyV1Drives500(true)
+	status, _ = doAPIKey(testnas.DefaultAPIKey, "/proxy/drive/api/v1/drives?expand=*,groups&includeNFSIsolated=true")
+	if status != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on v1/drives in 500 mode, got %d", status)
+	}
+	status, _ = doAPIKey(testnas.DefaultAPIKey, "/proxy/drive/api/v1/services/nfs/advanced-settings")
+	if status != http.StatusForbidden {
+		t.Fatalf("expected 403 on other v1 routes in 500 mode, got %d", status)
+	}
+
+	// Session auth works on both v1 and v2.
+	status, _ = loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
+	if status != http.StatusOK {
+		t.Fatalf("login failed: %d", status)
+	}
+	for _, path := range []string{
+		"/proxy/drive/api/v1/drives?expand=*,groups&includeNFSIsolated=true",
+		"/proxy/drive/api/v1/services/nfs/advanced-settings",
+		"/proxy/drive/api/v2/systems/device-info",
+		"/proxy/drive/api/v2/storage",
+	} {
+		resp, err := c.Get(srv.URL() + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("session GET %s: expected 200, got %d", path, resp.StatusCode)
+		}
+	}
+}
+
+func TestStrictValidationAllowListsAndIsolation(t *testing.T) {
+	// Disable strict t.Errorf so we can intentionally send bad payloads and assert Violations().
+	srv := testnas.New(t, testnas.WithStrictValidation(false))
+	c := newTLSClient(t, srv.CAPEM())
+	status, csrf := loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
+	if status != http.StatusOK {
+		t.Fatalf("login failed: %d", status)
+	}
+
+	send := func(method, path, payload string) int {
+		t.Helper()
+		req, err := http.NewRequest(method, srv.URL()+path, strings.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", csrf)
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if next := resp.Header.Get("X-Updated-Csrf-Token"); next != "" {
+			csrf = next
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Unknown field in POST /shared rejected.
+	if got := send(http.MethodPost, "/proxy/drive/api/v1/shared", `{"name":"ok","unexpectedField":true}`); got != http.StatusBadRequest {
+		t.Fatalf("expected 400 for extra POST /shared field, got %d", got)
+	}
+	// Unknown field in PATCH /services/nfs/advanced-settings rejected.
+	if got := send(http.MethodPatch, "/proxy/drive/api/v1/services/nfs/advanced-settings", `{"connections":[],"domainName":"x"}`); got != http.StatusBadRequest {
+		t.Fatalf("expected 400 for extra PATCH /nfs field, got %d", got)
+	}
+	// Forged noRootSquash=true on non-isolated drive rejected.
+	if got := send(http.MethodPatch, "/proxy/drive/api/v1/services/nfs/advanced-settings",
+		`{"connections":[{"client":"192.0.2.20","async":false,"sharedDrives":[{"id":"d-backups","permission":"rw","noRootSquash":true}]}]}`); got != http.StatusBadRequest {
+		t.Fatalf("expected 400 for forged noRootSquash=true, got %d", got)
+	}
+	if len(srv.Violations()) != 3 {
+		t.Fatalf("expected 3 recorded violations, got %v", srv.Violations())
+	}
+}
+
+func TestFaultInjectionHooks(t *testing.T) {
+	srv := testnas.New(t)
+	c := newTLSClient(t, srv.CAPEM())
+	status, csrf := loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
+	if status != http.StatusOK {
+		t.Fatalf("login failed: %d", status)
+	}
+
+	// 1. ExpireSession causes next request to return 401 once.
+	srv.ExpireSession()
+	resp, err := c.Get(srv.URL() + "/proxy/drive/api/v1/drives?includeNFSIsolated=true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after ExpireSession, got %d", resp.StatusCode)
+	}
+	// Re-login succeeds cleanly.
+	status, csrf = loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
+	if status != http.StatusOK {
+		t.Fatalf("re-login failed: %d", status)
+	}
+
+	// 2. DropDrive + ReplaceDriveID + MutateDrive + MutateNFS.
+	if !srv.DropDrive("d-docs") {
+		t.Fatal("expected DropDrive(d-docs) to return true")
+	}
+	if srv.DropDrive("d-does-not-exist") {
+		t.Fatal("expected DropDrive(missing) to return false")
+	}
+	if !srv.ReplaceDriveID("d-media", "d-media-v2") {
+		t.Fatal("expected ReplaceDriveID to return true")
+	}
+	if !srv.MutateDrive("d-backups", func(d *testnas.Drive) { d.Quota = 999 }) {
+		t.Fatal("expected MutateDrive to return true")
+	}
+	srv.MutateNFS(func(n *testnas.NFSSettings) {
+		n.Connections[0].Async = true
+	})
+
+	drives := srv.Drives()
+	foundReplaced := false
+	foundMutated := false
+	for _, d := range drives {
+		if d.ID == "d-docs" {
+			t.Fatal("d-docs should have been dropped")
+		}
+		if d.ID == "d-media-v2" && d.Name == "Media" {
+			foundReplaced = true
+		}
+		if d.ID == "d-backups" && d.Quota == 999 {
+			foundMutated = true
+		}
+	}
+	if !foundReplaced || !foundMutated {
+		t.Fatalf("mutations not reflected: drives=%+v", drives)
+	}
+	if !srv.NFS().Connections[0].Async {
+		t.Fatal("expected MutateNFS change to persist")
+	}
+
+	// 3. FailNextCreateAfterWrite(502): drive IS created on NAS, HTTP returns 502.
+	srv.FailNextCreateAfterWrite(http.StatusBadGateway)
+	createReq, err := http.NewRequest(http.MethodPost, srv.URL()+"/proxy/drive/api/v1/shared",
+		strings.NewReader(`{"name":"ambiguous1","storagePoolId":"pool-1","quota":-1,"members":[],"groups":[],"security":"none","sambaRecycleEnabled":false,"isDuplicate":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	createReq.Header.Set("Content-Type", "application/json")
+	createReq.Header.Set("X-CSRF-Token", csrf)
+	createResp, err := c.Do(createReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next := createResp.Header.Get("X-Updated-Csrf-Token"); next != "" {
+		csrf = next
+	}
+	_ = createResp.Body.Close()
+	if createResp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 after FailNextCreateAfterWrite, got %d", createResp.StatusCode)
+	}
+	createdOnNAS := false
+	for _, d := range srv.Drives() {
+		if d.Name == "ambiguous1" {
+			createdOnNAS = true
+		}
+	}
+	if !createdOnNAS {
+		t.Fatal("drive should exist on NAS after FailNextCreateAfterWrite")
+	}
+
+	// 4. FailNextCreateAfterWrite(0): drive IS created on NAS, TCP connection dropped.
+	srv.FailNextCreateAfterWrite(0)
+	dropReq, err := http.NewRequest(http.MethodPost, srv.URL()+"/proxy/drive/api/v1/shared",
+		strings.NewReader(`{"name":"ambiguous2","storagePoolId":"pool-1","quota":-1,"members":[],"groups":[],"security":"none","sambaRecycleEnabled":false,"isDuplicate":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dropReq.Header.Set("Content-Type", "application/json")
+	dropReq.Header.Set("X-CSRF-Token", csrf)
+	if dropResp, dropErr := c.Do(dropReq); dropErr == nil {
+		_ = dropResp.Body.Close()
+		t.Fatalf("expected transport EOF/reset error, got HTTP %d", dropResp.StatusCode)
+	}
+	created2 := false
+	for _, d := range srv.Drives() {
+		if d.Name == "ambiguous2" {
+			created2 = true
+		}
+	}
+	if !created2 {
+		t.Fatal("ambiguous2 should exist on NAS after hijacked post-write disconnect")
+	}
+
+	// 5. InjectRawBody and InjectStatus + ClearPathFault.
+	srv.InjectRawBody("/proxy/drive/api/v1/drives", http.StatusOK, `{"unexpected":"drift"}`)
+	resp, err = c.Get(srv.URL() + "/proxy/drive/api/v1/drives?includeNFSIsolated=true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(rawBody) != `{"unexpected":"drift"}` {
+		t.Fatalf("unexpected InjectRawBody response: %d %s", resp.StatusCode, rawBody)
+	}
+
+	srv.InjectStatus("/proxy/drive/api/v1/services/nfs/advanced-settings", http.StatusServiceUnavailable)
+	resp, err = c.Get(srv.URL() + "/proxy/drive/api/v1/services/nfs/advanced-settings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 from InjectStatus, got %d", resp.StatusCode)
+	}
+
+	srv.ClearFaults()
+	resp, err = c.Get(srv.URL() + "/proxy/drive/api/v1/services/nfs/advanced-settings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 after ClearFaults, got %d", resp.StatusCode)
+	}
+}
+
+func TestConcurrentAccessRaceSafe(t *testing.T) {
+	srv := testnas.New(t)
+	c := newTLSClient(t, srv.CAPEM())
+	status, _ := loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
+	if status != http.StatusOK {
+		t.Fatalf("login failed: %d", status)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := c.Get(srv.URL() + "/proxy/drive/api/v1/drives?includeNFSIsolated=true")
+			if err != nil {
+				t.Errorf("GET drives: %v", err)
+				return
+			}
+			_ = resp.Body.Close()
+			_ = srv.Drives()
+			_ = srv.NFS()
+			_ = srv.Requests()
+		}()
+	}
+	wg.Wait()
+}
+
+func TestOptionsAndStateInspectionHelpers(t *testing.T) {
+	srv := testnas.New(t,
+		testnas.WithCredentials("admin", "secret123"),
+		testnas.WithAPIKey("custom-key"),
+		testnas.WithAPIKeyV1Drives500(true),
+		testnas.WithDrives([]testnas.Drive{
+			{ID: "d-1", Name: "My Share", Type: "shared", Status: "active", NFSIsolated: testnas.BoolPtr(false), StoragePoolID: "p-1"},
+			{ID: "d-2", Name: "Iso", Type: "shared", Status: "active", NFSIsolated: testnas.BoolPtr(true), StoragePoolID: "p-1"},
+		}),
+		testnas.WithNFS(testnas.NFSSettings{
+			Connections: []testnas.NFSConnection{
+				{Client: "192.0.2.50", SharedDrives: []testnas.NFSSharedDrive{{ID: "d-2", Permission: "rw", NoRootSquash: true}}},
+			},
+		}),
+		testnas.WithDeviceInfo(testnas.DeviceInfo{Simulated: true, Model: "UNAS Pro Custom", DriveVersion: "4.6.4"}),
+		testnas.WithStorageOverview(testnas.StorageOverview{Simulated: true, Pools: []testnas.StoragePool{{ID: "p-1", Name: "Pool 1"}}}),
+	)
+
+	c := newTLSClient(t, srv.CAPEM())
+	status, csrf := loginSession(t, c, srv.URL(), "admin", "secret123")
+	if status != http.StatusOK {
+		t.Fatalf("custom credential login failed: %d", status)
+	}
+
+	// Valid POST /shared + reject_400 sentinel.
+	doJSON := func(method, path, body string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(method, srv.URL()+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", csrf)
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if next := resp.Header.Get("X-Updated-Csrf-Token"); next != "" {
+			csrf = next
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, string(b)
+	}
+
+	if code, body := doJSON(http.MethodPost, "/proxy/drive/api/v1/shared", `{"name":"reject_400"}`); code != http.StatusBadRequest || !strings.Contains(body, "invalid shared drive name") {
+		t.Fatalf("expected 400 sentinel, got %d %s", code, body)
+	}
+	if code, body := doJSON(http.MethodPost, "/proxy/drive/api/v1/shared", `{"name":"models","storagePoolId":"p-1","quota":-1,"members":[],"groups":[],"security":"none","sambaRecycleEnabled":false,"isDuplicate":false}`); code != http.StatusOK {
+		t.Fatalf("expected 200 create, got %d %s", code, body)
+	}
+	if got := srv.CreatedNames(); len(got) != 1 || got[0] != "models" {
+		t.Fatalf("CreatedNames=%v", got)
+	}
+	if got := srv.Creates(); len(got) != 1 || got[0]["name"] != "models" {
+		t.Fatalf("Creates=%v", got)
+	}
+
+	// Escaped rename with space.
+	if code, body := doJSON(http.MethodPatch, "/proxy/drive/api/v1/shared/My%20Share", `{"name":"MyShare"}`); code != http.StatusOK {
+		t.Fatalf("expected 200 rename, got %d %s", code, body)
+	}
+	// Valid NFS PATCH preserving isolation on d-2.
+	if code, body := doJSON(http.MethodPatch, "/proxy/drive/api/v1/services/nfs/advanced-settings",
+		`{"connections":[{"client":"192.0.2.50","async":true,"sharedDrives":[{"id":"d-2","permission":"ro","noRootSquash":true}]}]}`); code != http.StatusOK {
+		t.Fatalf("expected 200 NFS patch, got %d %s", code, body)
+	}
+	if len(srv.Patches()) != 1 || len(srv.RawPatches()) != 1 {
+		t.Fatalf("patches=%d rawPatches=%d", len(srv.Patches()), len(srv.RawPatches()))
+	}
+
+	// Unknown write recorded in OtherWrites.
+	if code, _ := doJSON(http.MethodDelete, "/proxy/drive/api/v1/shared/models", `{}`); code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown route, got %d", code)
+	}
+	if got := srv.OtherWrites(); len(got) != 1 || got[0] != "DELETE /shared/models" {
+		t.Fatalf("OtherWrites=%v", got)
+	}
+
+	// Short path fault injection + ClearPathFault.
+	srv.InjectRawBody("/drives", http.StatusOK, `{"drives":[]}`)
+	resp, err := c.Get(srv.URL() + "/proxy/drive/api/v1/drives?includeNFSIsolated=true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(b) != `{"drives":[]}` {
+		t.Fatalf("expected injected short-path drives body, got %s", b)
+	}
+	srv.ClearPathFault("/drives")
+
+	// Setters + idempotent Close.
+	srv.SetPassword("newpass")
+	srv.SetAPIKey("newkey")
+	srv.SetStrictValidation(false)
+	srv.SetDrives(testnas.DefaultDrives())
+	srv.SetNFS(testnas.DefaultNFSSettings())
+	if len(srv.Drives()) != 5 || len(srv.NFS().Connections) != 2 {
+		t.Fatalf("unexpected state after SetDrives/SetNFS")
+	}
+	srv.Close()
+	srv.Close()
+}
