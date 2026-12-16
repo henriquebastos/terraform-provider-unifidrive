@@ -1,0 +1,302 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"net/http"
+	"strings"
+)
+
+const deviceInfoPath = "/systems/device-info"
+
+// CPUInfo mirrors the cpu object returned by GET /proxy/drive/api/v2/systems/device-info.
+type CPUInfo struct {
+	CurrentLoad float64 `json:"currentload"`
+	Temperature int     `json:"temperature"`
+}
+
+// MemoryInfo mirrors the memory object returned by GET /proxy/drive/api/v2/systems/device-info.
+// Values are reported in KiB by UniFi Drive on UNAS Pro (UniFi OS 6.0.20 / Drive 4.6.4).
+type MemoryInfo struct {
+	Available int64 `json:"available"`
+	Free      int64 `json:"free"`
+	Total     int64 `json:"total"`
+}
+
+// NetworkInterface mirrors one entry in networkInterfaces from
+// GET /proxy/drive/api/v2/systems/device-info.
+type NetworkInterface struct {
+	Interface     string `json:"interface"`
+	InterfaceName string `json:"interfaceName"`
+	Connected     bool   `json:"connected"`
+	LinkSpeed     string `json:"linkSpeed"`
+	MaxSpeed      string `json:"maxSpeed"`
+	Address       string `json:"address,omitempty"`
+	MAC           string `json:"mac,omitempty"`
+}
+
+// DeviceInfo mirrors the unwrapped JSON returned by
+// GET /proxy/drive/api/v2/systems/device-info on UNAS Pro (UniFi OS 6.0.20 / Drive 4.6.4).
+type DeviceInfo struct {
+	Model             string             `json:"model"`
+	Name              string             `json:"name"`
+	FirmwareVersion   string             `json:"firmwareVersion"`
+	Version           string             `json:"version"`
+	Status            string             `json:"status"`
+	StartupTime       string             `json:"startupTime"`
+	FabricID          string             `json:"fabricId"`
+	FabricName        string             `json:"fabricName"`
+	SFPAggregation    bool               `json:"sfpAggregation"`
+	CPU               CPUInfo            `json:"cpu"`
+	Memory            MemoryInfo         `json:"memory"`
+	NetworkInterfaces []NetworkInterface `json:"networkInterfaces"`
+}
+
+// OSSystemHardware mirrors the hardware sub-object of UniFi OS GET /api/system.
+type OSSystemHardware struct {
+	Shortname string `json:"shortname,omitempty"`
+	Name      string `json:"name,omitempty"`
+	SerialNo  string `json:"serialno,omitempty"`
+	UUID      string `json:"uuid,omitempty"`
+}
+
+// OSSystemInfo mirrors the unwrapped JSON returned by UniFi OS GET /api/system.
+type OSSystemInfo struct {
+	Name                string           `json:"name,omitempty"`
+	DeviceState         string           `json:"deviceState,omitempty"`
+	MAC                 string           `json:"mac,omitempty"`
+	Hardware            OSSystemHardware `json:"hardware,omitempty"`
+	CloudConnected      bool             `json:"cloudConnected"`
+	IsSingleUser        bool             `json:"isSingleUser"`
+	IsSSOEnabled        bool             `json:"isSsoEnabled"`
+	RemoteAccessEnabled bool             `json:"remoteAccessEnabled"`
+}
+
+// CapabilityStatus describes the observed support level of a UniFi Drive domain
+// under the active authentication mode.
+type CapabilityStatus string
+
+const (
+	CapabilityObservable          CapabilityStatus = "observable"
+	CapabilityManageable          CapabilityStatus = "manageable"
+	CapabilityRequiresSessionAuth CapabilityStatus = "requires_session_auth"
+	CapabilityUnverified          CapabilityStatus = "unverified"
+)
+
+// DomainCapability records the support classification and factual rationale for
+// one UniFi Drive capability domain.
+type DomainCapability struct {
+	Status CapabilityStatus `json:"status"`
+	Note   string           `json:"note,omitempty"`
+}
+
+// Capabilities summarizes device metadata, authentication mode, and per-domain
+// capability support without firing speculative 403/500 probe storms.
+type Capabilities struct {
+	AuthMode        AuthMode                    `json:"auth_mode"`
+	Model           string                      `json:"model"`
+	Name            string                      `json:"name"`
+	FirmwareVersion string                      `json:"firmware_version"`
+	DriveVersion    string                      `json:"drive_version"`
+	Domains         map[string]DomainCapability `json:"domains"`
+}
+
+type capCall struct {
+	done chan struct{}
+	val  Capabilities
+	err  error
+}
+
+// GetDeviceInfo fetches hardware and firmware metadata from
+// GET /proxy/drive/api/v2/systems/device-info. Works under both API key and
+// local session authentication.
+func (c *Client) GetDeviceInfo(ctx context.Context) (DeviceInfo, error) {
+	var info DeviceInfo
+	if err := c.callV2(ctx, http.MethodGet, deviceInfoPath, nil, &info); err != nil {
+		return DeviceInfo{}, err
+	}
+	if strings.TrimSpace(info.Model) == "" ||
+		strings.TrimSpace(info.FirmwareVersion) == "" ||
+		strings.TrimSpace(info.Version) == "" {
+		return DeviceInfo{}, &Error{
+			Kind:    KindContractDrift,
+			Status:  http.StatusOK,
+			Code:    "invalid_device_info",
+			Message: "device-info response missing required model, firmwareVersion, or version: read rejected",
+			Path:    deviceInfoPath,
+		}
+	}
+	return info, nil
+}
+
+// GetOSSystem fetches UniFi OS console metadata from GET /api/system.
+// Works under both API key and local session authentication.
+func (c *Client) GetOSSystem(ctx context.Context) (OSSystemInfo, error) {
+	var info OSSystemInfo
+	if err := c.callRaw(ctx, http.MethodGet, systemInfoPath, nil, &info); err != nil {
+		return OSSystemInfo{}, err
+	}
+	if strings.TrimSpace(info.Name) == "" &&
+		strings.TrimSpace(info.DeviceState) == "" &&
+		strings.TrimSpace(info.Hardware.Shortname) == "" &&
+		strings.TrimSpace(info.Hardware.Name) == "" {
+		return OSSystemInfo{}, &Error{
+			Kind:    KindContractDrift,
+			Status:  http.StatusOK,
+			Code:    "invalid_os_system",
+			Message: "OS system response missing expected device fields: read rejected",
+			Path:    systemInfoPath,
+		}
+	}
+	return info, nil
+}
+
+// ProbeCapabilities returns an evidence-based capability map combining
+// GetDeviceInfo and c.AuthMode(). Results are lazily computed once per Client
+// instance using single-flight deduplication so concurrent callers share one
+// GET /proxy/drive/api/v2/systems/device-info call without firing speculative
+// 403/500 probes against Drive v1 routes.
+func (c *Client) ProbeCapabilities(ctx context.Context) (Capabilities, error) {
+	for {
+		c.capMu.Lock()
+		if c.capCached {
+			out := cloneCapabilities(c.capValue)
+			c.capMu.Unlock()
+			return out, nil
+		}
+		if call := c.capInFlight; call != nil {
+			c.capMu.Unlock()
+			select {
+			case <-call.done:
+				if call.err == nil {
+					return cloneCapabilities(call.val), nil
+				}
+				if (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+					continue
+				}
+				return Capabilities{}, call.err
+			case <-ctx.Done():
+				return Capabilities{}, ctx.Err()
+			}
+		}
+
+		call := &capCall{done: make(chan struct{})}
+		c.capInFlight = call
+		c.capMu.Unlock()
+
+		info, err := c.GetDeviceInfo(ctx)
+		if err == nil {
+			call.val = buildCapabilities(c.authMode, info)
+		} else {
+			call.err = err
+		}
+
+		c.capMu.Lock()
+		if err == nil {
+			c.capValue = cloneCapabilities(call.val)
+			c.capCached = true
+		}
+		if c.capInFlight == call {
+			c.capInFlight = nil
+		}
+		close(call.done)
+		c.capMu.Unlock()
+
+		if err != nil {
+			return Capabilities{}, err
+		}
+		return cloneCapabilities(call.val), nil
+	}
+}
+
+func buildCapabilities(mode AuthMode, info DeviceInfo) Capabilities {
+	domains := map[string]DomainCapability{
+		"system_info": {
+			Status: CapabilityObservable,
+			Note:   "Verified via GET /proxy/drive/api/v2/systems/device-info (and GET /api/system).",
+		},
+		"storage_pools": {
+			Status: CapabilityObservable,
+			Note:   "Verified via GET /proxy/drive/api/v2/storage.",
+		},
+		"identities": {
+			Status: CapabilityObservable,
+			Note:   "Verified via GET /proxy/users/api/v2/users and /proxy/users/api/v2/user_groups.",
+		},
+		"blacklist": {
+			Status: CapabilityObservable,
+			Note:   "Verified via GET /proxy/drive/api/v1/blacklist under both API key and session auth.",
+		},
+	}
+
+	if mode == AuthModeAPIKey {
+		domains["drives"] = DomainCapability{
+			Status: CapabilityRequiresSessionAuth,
+			Note:   "Drive v1/v2 drives routes require a local MFA-less session account (API key returns HTTP 500).",
+		}
+		domains["shared_drives"] = DomainCapability{
+			Status: CapabilityRequiresSessionAuth,
+			Note:   "Shared drive create/read/rename routes require a local MFA-less session account.",
+		}
+		domains["nfs"] = DomainCapability{
+			Status: CapabilityRequiresSessionAuth,
+			Note:   "NFS advanced settings routes require a local MFA-less session account (API key returns HTTP 403 invalid auth user ID).",
+		}
+		domains["smb"] = DomainCapability{
+			Status: CapabilityRequiresSessionAuth,
+			Note:   "SMB advanced settings routes require a local MFA-less session account and remain unverified for writes.",
+		}
+		domains["snapshots"] = DomainCapability{
+			Status: CapabilityRequiresSessionAuth,
+			Note:   "Snapshot routes require a local MFA-less session account and remain unverified for writes.",
+		}
+		domains["access_control"] = DomainCapability{
+			Status: CapabilityRequiresSessionAuth,
+			Note:   "Drive ACL/member management routes require a local MFA-less session account and remain unverified.",
+		}
+	} else {
+		domains["drives"] = DomainCapability{
+			Status: CapabilityObservable,
+			Note:   "Verified via GET /proxy/drive/api/v1/drives under local session auth.",
+		}
+		domains["shared_drives"] = DomainCapability{
+			Status: CapabilityManageable,
+			Note:   "Create, read, and guarded rename supported via Drive v1 routes; delete is intentionally detach-only.",
+		}
+		domains["nfs"] = DomainCapability{
+			Status: CapabilityManageable,
+			Note:   "Read and guarded PATCH supported via /proxy/drive/api/v1/services/nfs/advanced-settings.",
+		}
+		domains["smb"] = DomainCapability{
+			Status: CapabilityUnverified,
+			Note:   "Route /proxy/drive/api/v1/services/smb/advanced-settings exists on hardware, but payload/write contract is not yet verified under session auth.",
+		}
+		domains["snapshots"] = DomainCapability{
+			Status: CapabilityUnverified,
+			Note:   "Route /proxy/drive/api/v1/systems/snapshot exists on hardware, but payload/write contract is not yet verified under session auth.",
+		}
+		domains["access_control"] = DomainCapability{
+			Status: CapabilityUnverified,
+			Note:   "Drive v1 ACL read/write contract is not yet verified against hardware under session auth.",
+		}
+	}
+
+	return Capabilities{
+		AuthMode:        mode,
+		Model:           info.Model,
+		Name:            info.Name,
+		FirmwareVersion: info.FirmwareVersion,
+		DriveVersion:    info.Version,
+		Domains:         domains,
+	}
+}
+
+func cloneCapabilities(in Capabilities) Capabilities {
+	out := in
+	if in.Domains != nil {
+		out.Domains = make(map[string]DomainCapability, len(in.Domains))
+		maps.Copy(out.Domains, in.Domains)
+	}
+	return out
+}

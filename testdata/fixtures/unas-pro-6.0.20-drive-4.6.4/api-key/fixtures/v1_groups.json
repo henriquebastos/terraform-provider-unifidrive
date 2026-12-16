@@ -1,0 +1,9 @@
+{
+  "data": null,
+  "err": {
+    "data": [],
+    "metadata": null,
+    "msg": "invalid auth user ID"
+  },
+  "type": "single"
+}

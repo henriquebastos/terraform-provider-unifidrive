@@ -1,0 +1,39 @@
+{
+  "cpu": {
+    "currentload": 0.02,
+    "temperature": 54
+  },
+  "fabricId": "",
+  "fabricName": "",
+  "firmwareVersion": "6.0.20",
+  "memory": {
+    "available": 6663680,
+    "free": 3270976,
+    "total": 8265408
+  },
+  "model": "UNASPRO",
+  "name": "UNAS Pro",
+  "networkInterfaces": [
+    {
+      "connected": false,
+      "interface": "ethernet",
+      "interfaceName": "enp0s1",
+      "linkSpeed": "",
+      "maxSpeed": "GbE"
+    },
+    {
+      "address": "[REDACTED_IP]",
+      "connected": true,
+      "interface": "sfp+",
+      "interfaceName": "enp0s2",
+      "linkSpeed": "10 GbE",
+      "mac": "[REDACTED]",
+      "maxSpeed": "10 GbE"
+    }
+  ],
+  "sfpAggregation": false,
+  "startupTime": "2026-12-13T03:31:40Z",
+  "status": "STATE_RUNNING",
+  "usbs": null,
+  "version": "4.6.4"
+}

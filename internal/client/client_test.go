@@ -270,13 +270,13 @@ func TestAPIKeyModeV1RejectedAndV2Supported(t *testing.T) {
 
 	// v2 route succeeds with X-API-KEY.
 	var info struct {
-		Model        string `json:"model"`
-		DriveVersion string `json:"driveVersion"`
+		Model   string `json:"model"`
+		Version string `json:"version"`
 	}
 	if err := c.callV2(ctx, http.MethodGet, "/systems/device-info", nil, &info); err != nil {
 		t.Fatalf("v2 GET failed: %v", err)
 	}
-	if info.Model != "UNAS Pro" || info.DriveVersion != "4.6.4" {
+	if info.Model != "UNASPRO" || info.Version != "4.6.4" {
 		t.Fatalf("unexpected v2 response: %+v", info)
 	}
 
@@ -389,6 +389,7 @@ func TestBaseURLStrictOriginValidation(t *testing.T) {
 		{"https://192.0.2.10?", "query"},
 		{"https://192.0.2.10#frag", "fragment"},
 		{"https://", "invalid HTTPS URL"},
+		{"https://:8443", "invalid HTTPS URL"},
 	}
 	for _, tc := range bad {
 		if _, err := New(Config{URL: tc.raw, APIKey: "k"}); err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -543,5 +544,79 @@ func TestTransportDoesNotBlindlyReplayMutations(t *testing.T) {
 	}
 	if !c.isPreExecAuthRejection(&Error{Kind: KindAuthFailed, Status: http.StatusForbidden, Code: "ErrCSRF", Message: "CSRF"}) {
 		t.Fatal("expected exact ErrCSRF 403 to be recognized as pre-exec auth rejection")
+	}
+}
+
+func TestLogin499MFALatchesAndPreventsLockout(t *testing.T) {
+	srv := testnas.New(t)
+	srv.FailLoginWithMFA()
+	c := newTestClient(t, srv, testnas.DefaultPassword)
+
+	const callers = 10
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = c.ListDrives(context.Background())
+		}(i)
+	}
+	wg.Wait()
+
+	if srv.LoginAttempts() != 1 {
+		t.Fatalf("expected HTTP 499 MFA login to latch after 1 attempt, got %d", srv.LoginAttempts())
+	}
+	for i, err := range errs {
+		var ce *Error
+		if !errors.As(err, &ce) || ce.Kind != KindAuthFailed || ce.Status != 499 {
+			t.Fatalf("caller %d: expected KindAuthFailed HTTP 499, got %v", i, err)
+		}
+		if !strings.Contains(ce.Message, "MFA") || !strings.Contains(ce.Message, "API key") {
+			t.Fatalf("caller %d: expected actionable MFA guidance, got %q", i, ce.Message)
+		}
+	}
+
+	// Subsequent call must still return the latched 499 without hitting /api/auth/login again.
+	if _, err := c.ReadNFS(context.Background()); !IsKind(err, KindAuthFailed) {
+		t.Fatalf("expected latched KindAuthFailed on subsequent call, got %v", err)
+	}
+	if srv.LoginAttempts() != 1 {
+		t.Fatalf("subsequent call retried latched 499 login: attempts=%d", srv.LoginAttempts())
+	}
+}
+
+func TestLogin429RateLimitLatches(t *testing.T) {
+	srv := testnas.New(t)
+	srv.FailLoginWithRateLimit()
+	c := newTestClient(t, srv, testnas.DefaultPassword)
+
+	const callers = 8
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = c.ListDrives(context.Background())
+		}(i)
+	}
+	wg.Wait()
+
+	if srv.LoginAttempts() != 1 {
+		t.Fatalf("expected HTTP 429 login to latch after 1 attempt, got %d", srv.LoginAttempts())
+	}
+	for i, err := range errs {
+		var ce *Error
+		if !errors.As(err, &ce) || ce.Kind != KindUnavailable || ce.Status != http.StatusTooManyRequests {
+			t.Fatalf("caller %d: expected KindUnavailable HTTP 429, got %v", i, err)
+		}
+	}
+
+	if _, err := c.GetDeviceInfo(context.Background()); !IsKind(err, KindUnavailable) {
+		t.Fatalf("expected latched KindUnavailable on subsequent call, got %v", err)
+	}
+	if srv.LoginAttempts() != 1 {
+		t.Fatalf("subsequent call retried latched 429 login: attempts=%d", srv.LoginAttempts())
 	}
 }

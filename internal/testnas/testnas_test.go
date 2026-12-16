@@ -183,14 +183,30 @@ func TestAPIKeyVsSessionAuth(t *testing.T) {
 		t.Fatalf("expected 401 for wrong API key, got %d", status)
 	}
 
-	// Valid API key -> 200 on v2 endpoints.
+	// Valid API key -> 200 on v2, blacklist, UniFi users v2, and /api/system endpoints.
 	status, body := doAPIKey(testnas.DefaultAPIKey, "/proxy/drive/api/v2/systems/device-info")
-	if status != http.StatusOK || !strings.Contains(body, `"UNAS Pro"`) || !strings.Contains(body, `"6.0.20"`) || !strings.Contains(body, `"4.6.4"`) {
+	if status != http.StatusOK || !strings.Contains(body, `"UNASPRO"`) || !strings.Contains(body, `"UNAS Pro"`) || !strings.Contains(body, `"6.0.20"`) || !strings.Contains(body, `"4.6.4"`) {
 		t.Fatalf("unexpected v2 device-info response: %d %s", status, body)
 	}
 	status, body = doAPIKey(testnas.DefaultAPIKey, "/proxy/drive/api/v2/storage")
-	if status != http.StatusOK || !strings.Contains(body, `"raid1"`) || !strings.Contains(body, `"pool-1"`) {
+	if status != http.StatusOK || !strings.Contains(body, `"raid5"`) || !strings.Contains(body, `"raid1"`) || !strings.Contains(body, `"pool-1"`) {
 		t.Fatalf("unexpected v2 storage response: %d %s", status, body)
+	}
+	status, body = doAPIKey(testnas.DefaultAPIKey, "/proxy/drive/api/v1/blacklist")
+	if status != http.StatusOK || !strings.Contains(body, `"personal-drive"`) {
+		t.Fatalf("unexpected v1/blacklist response under api_key: %d %s", status, body)
+	}
+	status, body = doAPIKey(testnas.DefaultAPIKey, "/proxy/users/api/v2/users")
+	if status != http.StatusOK || !strings.Contains(body, `"SUCCESS"`) {
+		t.Fatalf("unexpected users v2 response under api_key: %d %s", status, body)
+	}
+	status, body = doAPIKey(testnas.DefaultAPIKey, "/proxy/users/api/v2/user_groups")
+	if status != http.StatusOK || !strings.Contains(body, `"SUCCESS"`) {
+		t.Fatalf("unexpected user_groups v2 response under api_key: %d %s", status, body)
+	}
+	status, body = doAPIKey(testnas.DefaultAPIKey, "/api/system")
+	if status != http.StatusOK || !strings.Contains(body, `"UNASPRO"`) {
+		t.Fatalf("unexpected /api/system response under api_key: %d %s", status, body)
 	}
 
 	// Valid API key -> 403 invalid auth user ID on v1 routes.
@@ -471,8 +487,8 @@ func TestOptionsAndStateInspectionHelpers(t *testing.T) {
 				{Client: "192.0.2.50", SharedDrives: []testnas.NFSSharedDrive{{ID: "d-2", Permission: "rw", NoRootSquash: true}}},
 			},
 		}),
-		testnas.WithDeviceInfo(testnas.DeviceInfo{Simulated: true, Model: "UNAS Pro Custom", DriveVersion: "4.6.4"}),
-		testnas.WithStorageOverview(testnas.StorageOverview{Simulated: true, Pools: []testnas.StoragePool{{ID: "p-1", Name: "Pool 1"}}}),
+		testnas.WithDeviceInfo(testnas.DeviceInfo{Model: "UNASPRO", Name: "UNAS Pro Custom", FirmwareVersion: "6.0.20", Version: "4.6.4"}),
+		testnas.WithStorageOverview(testnas.StorageOverview{Pools: []testnas.StoragePool{{ID: "p-1", Number: 1, Status: "fullyOperational"}}}),
 	)
 
 	c := newTLSClient(t, srv.CAPEM())
@@ -741,5 +757,57 @@ func TestLoginFaultCountsAttemptAndMethodSpecificFaults(t *testing.T) {
 	_ = patchResp.Body.Close()
 	if patchResp.StatusCode != http.StatusOK || len(srv.Patches()) != 1 {
 		t.Fatalf("expected PATCH to bypass GET-only fault, status=%d patches=%d", patchResp.StatusCode, len(srv.Patches()))
+	}
+}
+
+func TestFailLoginWithMFAAndSeededDriveIDCounter(t *testing.T) {
+	srv := testnas.New(t, testnas.WithDrives([]testnas.Drive{
+		{ID: "d-new-1", Name: "Existing", Type: "shared", Status: "active", NFSIsolated: testnas.BoolPtr(false), StoragePoolID: "pool-1"},
+	}))
+	c := newTLSClient(t, srv.CAPEM())
+
+	srv.FailLoginWithMFA()
+	status, _ := loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
+	if status != 499 {
+		t.Fatalf("expected HTTP 499 on FailLoginWithMFA, got %d", status)
+	}
+
+	srv.ClearFaults()
+	srv.FailLoginWithRateLimit()
+	status, _ = loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("expected HTTP 429 on FailLoginWithRateLimit, got %d", status)
+	}
+
+	srv.ClearFaults()
+	status, csrf := loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
+	if status != http.StatusOK {
+		t.Fatalf("expected login success after ClearFaults, got %d", status)
+	}
+
+	// Creating a drive must skip pre-seeded ID "d-new-1" and allocate "d-new-2".
+	req, err := http.NewRequest(http.MethodPost, srv.URL()+"/proxy/drive/api/v1/shared",
+		strings.NewReader(`{"name":"fresh","storagePoolId":"pool-1","quota":-1,"members":[],"groups":[],"security":"none","sambaRecycleEnabled":false,"isDuplicate":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-CSRF-Token", csrf)
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("create failed: %d", resp.StatusCode)
+	}
+	var gotID string
+	for _, d := range srv.Drives() {
+		if d.Name == "fresh" {
+			gotID = d.ID
+		}
+	}
+	if gotID != "d-new-2" {
+		t.Fatalf("expected counter to skip seeded d-new-1 and allocate d-new-2, got %q", gotID)
 	}
 }

@@ -1,0 +1,327 @@
+{
+  "generated_at": "2026-12-16T04:24:01Z",
+  "tool_version": "dev (none)",
+  "read_only": true,
+  "auth_mode": "api_key",
+  "redact_ips": true,
+  "total": 16,
+  "succeeded": 5,
+  "endpoints": [
+    {
+      "name": "v2_device_info",
+      "category": "system",
+      "path": "/proxy/drive/api/v2/systems/device-info",
+      "status": 200,
+      "supported": true,
+      "content_type": "application/json; charset=utf-8",
+      "is_json": true,
+      "envelope_shape": "unwrapped",
+      "top_level_keys": [
+        "cpu",
+        "fabricId",
+        "fabricName",
+        "firmwareVersion",
+        "memory",
+        "model",
+        "name",
+        "networkInterfaces",
+        "sfpAggregation",
+        "startupTime",
+        "status",
+        "usbs",
+        "version"
+      ],
+      "raw_size": 590,
+      "fixture_file": "fixtures/v2_device_info.json"
+    },
+    {
+      "name": "v2_storage",
+      "category": "storage",
+      "path": "/proxy/drive/api/v2/storage",
+      "status": 200,
+      "supported": true,
+      "content_type": "application/json; charset=utf-8",
+      "is_json": true,
+      "envelope_shape": "unwrapped",
+      "top_level_keys": [
+        "cacheSlots",
+        "disks",
+        "expansions",
+        "pools"
+      ],
+      "raw_size": 4493,
+      "fixture_file": "fixtures/v2_storage.json"
+    },
+    {
+      "name": "v1_drives",
+      "category": "drives",
+      "path": "/proxy/drive/api/v1/drives?expand=*,groups\u0026includeNFSIsolated=true",
+      "status": 500,
+      "supported": false,
+      "content_type": "application/json; charset=utf-8",
+      "is_json": true,
+      "envelope_shape": "enveloped",
+      "envelope_has_error": true,
+      "envelope_err_code": "ErrInternalServerError",
+      "envelope_err_msg": "Internal Server Error",
+      "top_level_keys": [
+        "err"
+      ],
+      "raw_size": 71,
+      "fixture_file": "fixtures/v1_drives.json"
+    },
+    {
+      "name": "v1_nfs_advanced_settings",
+      "category": "nfs",
+      "path": "/proxy/drive/api/v1/services/nfs/advanced-settings",
+      "status": 403,
+      "supported": false,
+      "content_type": "application/json",
+      "is_json": true,
+      "envelope_shape": "enveloped",
+      "envelope_type": "single",
+      "envelope_has_error": true,
+      "envelope_err_msg": "invalid auth user ID",
+      "top_level_keys": [
+        "data",
+        "err",
+        "type"
+      ],
+      "raw_size": 92,
+      "fixture_file": "fixtures/v1_nfs_advanced_settings.json"
+    },
+    {
+      "name": "v1_services",
+      "category": "services",
+      "path": "/proxy/drive/api/v1/services",
+      "status": 404,
+      "supported": false,
+      "content_type": "application/json; charset=utf-8",
+      "is_json": true,
+      "envelope_shape": "enveloped",
+      "envelope_has_error": true,
+      "envelope_err_code": "ErrNotFound",
+      "envelope_err_msg": "route not found",
+      "top_level_keys": [
+        "err"
+      ],
+      "raw_size": 54,
+      "fixture_file": "fixtures/v1_services.json"
+    },
+    {
+      "name": "v1_services_smb",
+      "category": "smb",
+      "path": "/proxy/drive/api/v1/services/smb",
+      "status": 404,
+      "supported": false,
+      "content_type": "application/json; charset=utf-8",
+      "is_json": true,
+      "envelope_shape": "enveloped",
+      "envelope_has_error": true,
+      "envelope_err_code": "ErrNotFound",
+      "envelope_err_msg": "route not found",
+      "top_level_keys": [
+        "err"
+      ],
+      "raw_size": 54,
+      "fixture_file": "fixtures/v1_services_smb.json"
+    },
+    {
+      "name": "v1_services_smb_advanced_settings",
+      "category": "smb",
+      "path": "/proxy/drive/api/v1/services/smb/advanced-settings",
+      "status": 403,
+      "supported": false,
+      "content_type": "application/json",
+      "is_json": true,
+      "envelope_shape": "enveloped",
+      "envelope_type": "single",
+      "envelope_has_error": true,
+      "envelope_err_msg": "invalid auth user ID",
+      "top_level_keys": [
+        "data",
+        "err",
+        "type"
+      ],
+      "raw_size": 92,
+      "fixture_file": "fixtures/v1_services_smb_advanced_settings.json"
+    },
+    {
+      "name": "v1_systems_snapshot",
+      "category": "snapshots",
+      "path": "/proxy/drive/api/v1/systems/snapshot",
+      "status": 403,
+      "supported": false,
+      "content_type": "application/json",
+      "is_json": true,
+      "envelope_shape": "enveloped",
+      "envelope_type": "single",
+      "envelope_has_error": true,
+      "envelope_err_msg": "invalid auth user ID",
+      "top_level_keys": [
+        "data",
+        "err",
+        "type"
+      ],
+      "raw_size": 92,
+      "fixture_file": "fixtures/v1_systems_snapshot.json"
+    },
+    {
+      "name": "v1_snapshots",
+      "category": "snapshots",
+      "path": "/proxy/drive/api/v1/snapshots",
+      "status": 404,
+      "supported": false,
+      "content_type": "application/json; charset=utf-8",
+      "is_json": true,
+      "envelope_shape": "enveloped",
+      "envelope_has_error": true,
+      "envelope_err_code": "ErrNotFound",
+      "envelope_err_msg": "route not found",
+      "top_level_keys": [
+        "err"
+      ],
+      "raw_size": 54,
+      "fixture_file": "fixtures/v1_snapshots.json"
+    },
+    {
+      "name": "v1_users",
+      "category": "identities",
+      "path": "/proxy/drive/api/v1/users",
+      "status": 403,
+      "supported": false,
+      "content_type": "application/json",
+      "is_json": true,
+      "envelope_shape": "enveloped",
+      "envelope_type": "single",
+      "envelope_has_error": true,
+      "envelope_err_msg": "invalid auth user ID",
+      "top_level_keys": [
+        "data",
+        "err",
+        "type"
+      ],
+      "raw_size": 92,
+      "fixture_file": "fixtures/v1_users.json"
+    },
+    {
+      "name": "v1_groups",
+      "category": "identities",
+      "path": "/proxy/drive/api/v1/groups",
+      "status": 403,
+      "supported": false,
+      "content_type": "application/json",
+      "is_json": true,
+      "envelope_shape": "enveloped",
+      "envelope_type": "single",
+      "envelope_has_error": true,
+      "envelope_err_msg": "invalid auth user ID",
+      "top_level_keys": [
+        "data",
+        "err",
+        "type"
+      ],
+      "raw_size": 92,
+      "fixture_file": "fixtures/v1_groups.json"
+    },
+    {
+      "name": "v2_unifi_users",
+      "category": "identities",
+      "path": "/proxy/users/api/v2/users",
+      "status": 200,
+      "supported": true,
+      "content_type": "application/json; charset=utf-8",
+      "is_json": true,
+      "envelope_shape": "enveloped",
+      "envelope_err_msg": "success",
+      "top_level_keys": [
+        "code",
+        "codeS",
+        "data",
+        "msg",
+        "num",
+        "page",
+        "show_source",
+        "total",
+        "update_time"
+      ],
+      "raw_size": 8607,
+      "fixture_file": "fixtures/v2_unifi_users.json"
+    },
+    {
+      "name": "v2_unifi_user_groups",
+      "category": "identities",
+      "path": "/proxy/users/api/v2/user_groups",
+      "status": 200,
+      "supported": true,
+      "content_type": "application/json; charset=utf-8",
+      "is_json": true,
+      "envelope_shape": "enveloped",
+      "envelope_err_msg": "success",
+      "top_level_keys": [
+        "code",
+        "codeS",
+        "data",
+        "msg"
+      ],
+      "raw_size": 54,
+      "fixture_file": "fixtures/v2_unifi_user_groups.json"
+    },
+    {
+      "name": "v1_blacklist",
+      "category": "validation",
+      "path": "/proxy/drive/api/v1/blacklist",
+      "status": 200,
+      "supported": true,
+      "content_type": "application/json",
+      "is_json": true,
+      "envelope_shape": "enveloped",
+      "envelope_type": "single",
+      "top_level_keys": [
+        "data",
+        "err",
+        "type"
+      ],
+      "raw_size": 1477,
+      "fixture_file": "fixtures/v1_blacklist.json"
+    },
+    {
+      "name": "v1_shared_links",
+      "category": "sharing",
+      "path": "/proxy/drive/api/v1/shared/links",
+      "status": 403,
+      "supported": false,
+      "content_type": "application/json",
+      "is_json": true,
+      "envelope_shape": "enveloped",
+      "envelope_type": "single",
+      "envelope_has_error": true,
+      "envelope_err_msg": "invalid auth user ID",
+      "top_level_keys": [
+        "data",
+        "err",
+        "type"
+      ],
+      "raw_size": 92,
+      "fixture_file": "fixtures/v1_shared_links.json"
+    },
+    {
+      "name": "v1_links",
+      "category": "sharing",
+      "path": "/proxy/drive/api/v1/links",
+      "status": 404,
+      "supported": false,
+      "content_type": "application/json; charset=utf-8",
+      "is_json": true,
+      "envelope_shape": "enveloped",
+      "envelope_has_error": true,
+      "envelope_err_code": "ErrNotFound",
+      "envelope_err_msg": "route not found",
+      "top_level_keys": [
+        "err"
+      ],
+      "raw_size": 54,
+      "fixture_file": "fixtures/v1_links.json"
+    }
+  ]
+}

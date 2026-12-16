@@ -1,0 +1,155 @@
+package client
+
+import (
+	"context"
+	"net/http"
+	"testing"
+
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
+)
+
+func TestGetStorageGoldenFixtureAndHelpers(t *testing.T) {
+	fixture := loadGoldenFixture(t, "v2_storage.json")
+	srv := testnas.New(t)
+	srv.InjectRawBody("/proxy/drive/api/v2/storage", http.StatusOK, fixture)
+
+	apiClient, err := New(Config{URL: srv.URL(), APIKey: testnas.DefaultAPIKey, CAPEM: srv.CAPEM()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionClient := newTestClient(t, srv, testnas.DefaultPassword)
+
+	for _, c := range []*Client{apiClient, sessionClient} {
+		inv, err := c.GetStorage(context.Background())
+		if err != nil {
+			t.Fatalf("GetStorage (%s): %v", c.AuthMode(), err)
+		}
+		if len(inv.Pools) != 1 {
+			t.Fatalf("expected 1 pool, got %d", len(inv.Pools))
+		}
+		p := inv.Pools[0]
+		if p.ID != "11111111-1111-4111-8111-111111111111" || p.Number != 1 {
+			t.Fatalf("unexpected pool identity: %+v", p)
+		}
+		if p.Capacity != 7992834523136 || p.Usage != 2164391936 {
+			t.Fatalf("unexpected pool capacity/usage: %+v", p)
+		}
+		if got, want := p.AvailableBytes(), int64(7992834523136-2164391936); got != want {
+			t.Fatalf("AvailableBytes() = %d, want %d", got, want)
+		}
+		// Configured vs Active RAID level must NEVER be conflated.
+		if p.ConfiguredRAIDLevel() != "raid5" {
+			t.Fatalf("ConfiguredRAIDLevel() = %q, want raid5", p.ConfiguredRAIDLevel())
+		}
+		if p.ActiveRAIDLevel() != "raid1" {
+			t.Fatalf("ActiveRAIDLevel() = %q, want raid1", p.ActiveRAIDLevel())
+		}
+		rg, ok := p.ActiveRAIDGroup()
+		if !ok || rg.ID != "10000001:20000002:30000003:40000004" || rg.CurrentProtection != 1 || rg.ExpectedProtection != 1 || rg.IsSSDCache {
+			t.Fatalf("unexpected ActiveRAIDGroup: ok=%v rg=%+v", ok, rg)
+		}
+		if p.IsDegraded() {
+			t.Fatalf("healthy 2-disk raid5->raid1 pool must not report degraded: %+v", p)
+		}
+		if !p.IsOperational() {
+			t.Fatalf("fullyOperational pool should report operational: %+v", p)
+		}
+		if p.DataScrubbing == nil || p.DataScrubbing.Status != "idle" || p.DataScrubbing.Schedule.Enabled {
+			t.Fatalf("unexpected DataScrubbing: %+v", p.DataScrubbing)
+		}
+
+		// 7 bays: 2 populated optimal HDDs, 5 empty.
+		if len(inv.Disks) != 7 {
+			t.Fatalf("expected 7 disk bays, got %d", len(inv.Disks))
+		}
+		populated, empty := 0, 0
+		for _, d := range inv.Disks {
+			switch d.State {
+			case "optimal":
+				populated++
+				if d.Type != "HDD" || d.Model != "ST8000VN004-3CP101" || d.Size != 8001563222016 || d.RPM != 7200 || !d.SMARTTestSupported {
+					t.Fatalf("unexpected populated disk: %+v", d)
+				}
+				if d.PoolID != p.ID || d.RAIDGroupID != p.ActiveRAIDGroupID {
+					t.Fatalf("disk %s pool/raidGroup mismatch: %+v", d.SlotID, d)
+				}
+			case "empty":
+				empty++
+			default:
+				t.Fatalf("unexpected disk state %q on slot %s", d.State, d.SlotID)
+			}
+		}
+		if populated != 2 || empty != 5 {
+			t.Fatalf("populated=%d empty=%d, want 2/5", populated, empty)
+		}
+	}
+}
+
+func TestStoragePoolHelperEdgeCases(t *testing.T) {
+	// Usage exceeding capacity clamps AvailableBytes to 0.
+	over := StoragePool{Capacity: 100, Usage: 150}
+	if over.AvailableBytes() != 0 {
+		t.Fatalf("expected 0 available bytes, got %d", over.AvailableBytes())
+	}
+
+	// ActiveRAIDLevel never falls back to PreferLevel/ConfigLevel.
+	noActive := StoragePool{ID: "p1", PreferLevel: "raid5"}
+	if noActive.ConfiguredRAIDLevel() != "raid5" {
+		t.Fatalf("expected ConfiguredRAIDLevel fallback to preferLevel, got %q", noActive.ConfiguredRAIDLevel())
+	}
+	if noActive.ActiveRAIDLevel() != "" {
+		t.Fatalf("ActiveRAIDLevel must not fall back to preferLevel, got %q", noActive.ActiveRAIDLevel())
+	}
+
+	// Single non-SSD-cache RAIDGroup selected when activeRaidGroupId is empty.
+	implicit := StoragePool{
+		ID:     "p2",
+		Status: "fullyOperational",
+		RAIDGroups: []RAIDGroup{
+			{ID: "cache-1", IsSSDCache: true, ConfigLevel: "raid0", CurrentLevel: "raid0"},
+			{ID: "data-1", IsSSDCache: false, ConfigLevel: "raid6", CurrentLevel: "raid5", CurrentProtection: 1, ExpectedProtection: 2},
+		},
+	}
+	if implicit.ConfiguredRAIDLevel() != "raid6" || implicit.ActiveRAIDLevel() != "raid5" {
+		t.Fatalf("unexpected implicit RAID levels: config=%q active=%q", implicit.ConfiguredRAIDLevel(), implicit.ActiveRAIDLevel())
+	}
+	if !implicit.IsDegraded() {
+		t.Fatal("expected pool with currentProtection < expectedProtection to report degraded")
+	}
+	if implicit.IsOperational() {
+		t.Fatal("degraded pool must not report operational")
+	}
+
+	// Status or dataStatus containing "degraded" reports degraded.
+	if !(StoragePool{ID: "p3", Status: "degraded"}).IsDegraded() {
+		t.Fatal("expected status=degraded to report IsDegraded=true")
+	}
+	if !(StoragePool{ID: "p4", Status: "fullyOperational", DataStatus: "degraded"}).IsDegraded() {
+		t.Fatal("expected dataStatus=degraded to report IsDegraded=true")
+	}
+}
+
+func TestGetStorageFailClosedValidation(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"missing_pools", `{"disks":[]}`},
+		{"null_pools", `{"pools":null,"disks":[]}`},
+		{"empty_pool_id", `{"pools":[{"id":"","status":"fullyOperational"}],"disks":[]}`},
+		{"duplicate_pool_id", `{"pools":[{"id":"p1","status":"fullyOperational"},{"id":"p1","status":"fullyOperational"}],"disks":[]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := testnas.New(t)
+			srv.InjectRawBody("/proxy/drive/api/v2/storage", http.StatusOK, tc.body)
+			c, err := New(Config{URL: srv.URL(), APIKey: testnas.DefaultAPIKey, CAPEM: srv.CAPEM()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.GetStorage(context.Background()); !IsKind(err, KindContractDrift) {
+				t.Fatalf("%s: expected KindContractDrift, got %v", tc.name, err)
+			}
+		})
+	}
+}

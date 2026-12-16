@@ -92,7 +92,6 @@ func TestCreateSharedDrive(t *testing.T) {
 	want := map[string]any{
 		"name": "projects", "storagePoolId": "pool-1", "quota": float64(-1),
 		"members": []any{}, "groups": []any{}, "security": "none",
-		"dataSync": "standard", "recordSize": "128K", "compressionLevel": "lz4", "deduplication": "off",
 		"sambaRecycleEnabled": false, "isDuplicate": false,
 	}
 	if len(got) != len(want) {
@@ -102,6 +101,125 @@ func TestCreateSharedDrive(t *testing.T) {
 		if fmt.Sprint(got[k]) != fmt.Sprint(v) {
 			t.Fatalf("POST %s = %v, expected %v", k, got[k], v)
 		}
+	}
+}
+
+func TestCreateFirstSharedDriveOnEmptyNAS(t *testing.T) {
+	// NAS with 0 existing drives (no template drive to copy from), resolved
+	// directly from GET /proxy/drive/api/v2/storage.
+	srv := testnas.New(t, testnas.WithDrives([]testnas.Drive{}))
+	c := newTestClient(t, srv, testnas.DefaultPassword)
+
+	d, err := c.CreateSharedDrive(context.Background(), "models", "")
+	if err != nil {
+		t.Fatalf("creating first shared drive failed: %v", err)
+	}
+	if d.ID == "" || d.Name != "models" || d.StoragePoolID != "pool-1" || d.Type != "shared" {
+		t.Fatalf("unexpected created drive: %+v", d)
+	}
+	creates := srv.Creates()
+	if len(creates) != 1 {
+		t.Fatalf("expected 1 create, got %d", len(creates))
+	}
+	for _, omitted := range []string{"dataSync", "recordSize", "compressionLevel", "deduplication"} {
+		if _, present := creates[0][omitted]; present {
+			t.Fatalf("expected %q to be omitted when resolving pool from v2/storage, got %v", omitted, creates[0])
+		}
+	}
+}
+
+func TestCreateSharedDriveLegacyFallbackWithoutV2Storage(t *testing.T) {
+	// Legacy mock without /proxy/drive/api/v2/storage (returns 404) falls back
+	// to discovering the pool and template fields from existing shared drives.
+	srv := testnas.New(t)
+	srv.InjectStatus("/proxy/drive/api/v2/storage", http.StatusNotFound)
+	c := newTestClient(t, srv, testnas.DefaultPassword)
+
+	d, err := c.CreateSharedDrive(context.Background(), "legacy_share", "")
+	if err != nil {
+		t.Fatalf("legacy fallback create failed: %v", err)
+	}
+	if d.StoragePoolID != "pool-1" {
+		t.Fatalf("unexpected pool: %+v", d)
+	}
+	creates := srv.Creates()
+	if len(creates) != 1 || creates[0]["dataSync"] != "standard" || creates[0]["recordSize"] != "128K" ||
+		creates[0]["compressionLevel"] != "lz4" || creates[0]["deduplication"] != "off" {
+		t.Fatalf("expected legacy template options in fallback mode, got %v", creates)
+	}
+}
+
+func TestPlanCreateSharedDriveWithPools(t *testing.T) {
+	pools := []StoragePool{
+		{ID: "p-op-1", Status: "fullyOperational", DataStatus: "fullyOperational"},
+		{ID: "p-deg", Status: "degraded", DataStatus: "degraded"},
+	}
+	// 0 existing drives + 1 operational + 1 degraded -> picks the sole operational pool.
+	chosen, tmpl, err := PlanCreateSharedDriveWithPools(nil, pools, "models", "")
+	if err != nil || chosen != "p-op-1" || tmpl.ID != "" {
+		t.Fatalf("expected p-op-1 with empty template, got chosen=%q tmpl=%+v err=%v", chosen, tmpl, err)
+	}
+
+	// Explicit pool verified against pools even if degraded.
+	if chosen, _, err := PlanCreateSharedDriveWithPools(nil, pools, "models", "p-deg"); err != nil || chosen != "p-deg" {
+		t.Fatalf("expected explicit p-deg, got chosen=%q err=%v", chosen, err)
+	}
+
+	// Unknown explicit pool rejected.
+	if _, _, err := PlanCreateSharedDriveWithPools(nil, pools, "models", "p-missing"); err == nil || !strings.Contains(err.Error(), "unknown pool") {
+		t.Fatalf("expected unknown pool rejection, got %v", err)
+	}
+
+	// Multiple operational pools require explicit storage_pool_id.
+	twoOp := []StoragePool{
+		{ID: "p1", Status: "fullyOperational"},
+		{ID: "p2", Status: "fullyOperational"},
+	}
+	if _, _, err := PlanCreateSharedDriveWithPools(nil, twoOp, "models", ""); err == nil || !strings.Contains(err.Error(), "set storage_pool_id") {
+		t.Fatalf("expected set storage_pool_id error, got %v", err)
+	}
+
+	// Zero operational pools rejected when pool is empty.
+	onlyDeg := []StoragePool{{ID: "p-deg", Status: "degraded"}}
+	if _, _, err := PlanCreateSharedDriveWithPools(nil, onlyDeg, "models", ""); err == nil || !strings.Contains(err.Error(), "no operational storage pool") {
+		t.Fatalf("expected no operational storage pool error, got %v", err)
+	}
+}
+
+func TestGetBlacklistGoldenFixtureAndBothAuthModes(t *testing.T) {
+	fixture := loadGoldenFixture(t, "v1_blacklist.json")
+	srv := testnas.New(t)
+	srv.InjectRawBody("/proxy/drive/api/v1/blacklist", http.StatusOK, fixture)
+
+	apiClient, err := New(Config{URL: srv.URL(), APIKey: testnas.DefaultAPIKey, CAPEM: srv.CAPEM()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionClient := newTestClient(t, srv, testnas.DefaultPassword)
+
+	for _, c := range []*Client{apiClient, sessionClient} {
+		names, err := c.GetBlacklist(context.Background())
+		if err != nil {
+			t.Fatalf("GetBlacklist (%s): %v", c.AuthMode(), err)
+		}
+		if len(names) != 132 {
+			t.Fatalf("expected 132 reserved names in UNAS Pro fixture, got %d", len(names))
+		}
+		has := map[string]bool{}
+		for _, n := range names {
+			has[n] = true
+		}
+		for _, want := range []string{"root", "home", "homes", "personal-drive", "sambashare", "unifi-drive"} {
+			if !has[want] {
+				t.Fatalf("expected %q in blacklist", want)
+			}
+		}
+	}
+
+	// Null data fails closed with KindContractDrift.
+	srv.InjectRawBody("/proxy/drive/api/v1/blacklist", http.StatusOK, `{"type":"single","err":null,"data":null}`)
+	if _, err := apiClient.GetBlacklist(context.Background()); !IsKind(err, KindContractDrift) {
+		t.Fatalf("expected KindContractDrift for null blacklist data, got %v", err)
 	}
 }
 

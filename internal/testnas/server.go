@@ -16,9 +16,11 @@ import (
 )
 
 const (
-	loginPath = "/api/auth/login"
-	v1Prefix  = "/proxy/drive/api/v1"
-	v2Prefix  = "/proxy/drive/api/v2"
+	loginPath     = "/api/auth/login"
+	systemPath    = "/api/system"
+	v1Prefix      = "/proxy/drive/api/v1"
+	v2Prefix      = "/proxy/drive/api/v2"
+	usersV2Prefix = "/proxy/users/api/v2"
 )
 
 // Allow-lists enforced on write endpoints to catch client protocol bugs early.
@@ -98,7 +100,14 @@ func WithNFS(nfs NFSSettings) Option {
 // WithDeviceInfo overrides the simulated GET /v2/systems/device-info payload.
 func WithDeviceInfo(info DeviceInfo) Option {
 	return func(s *Server) {
-		s.deviceInfo = info
+		s.deviceInfo = cloneDeviceInfo(info)
+	}
+}
+
+// WithOSSystemInfo overrides the simulated GET /api/system payload.
+func WithOSSystemInfo(info OSSystemInfo) Option {
+	return func(s *Server) {
+		s.osSystem = info
 	}
 }
 
@@ -106,6 +115,27 @@ func WithDeviceInfo(info DeviceInfo) Option {
 func WithStorageOverview(storage StorageOverview) Option {
 	return func(s *Server) {
 		s.storage = cloneStorageOverview(storage)
+	}
+}
+
+// WithUsers overrides the simulated GET /proxy/users/api/v2/users inventory.
+func WithUsers(users []IdentityUser) Option {
+	return func(s *Server) {
+		s.users = cloneUsers(users)
+	}
+}
+
+// WithGroups overrides the simulated GET /proxy/users/api/v2/user_groups inventory.
+func WithGroups(groups []IdentityGroup) Option {
+	return func(s *Server) {
+		s.groups = cloneGroups(groups)
+	}
+}
+
+// WithBlacklist overrides the simulated GET /proxy/drive/api/v1/blacklist entries.
+func WithBlacklist(names []string) Option {
+	return func(s *Server) {
+		s.blacklist = slices.Clone(names)
 	}
 }
 
@@ -134,7 +164,11 @@ type Server struct {
 	drives     []Drive
 	nfs        NFSSettings
 	deviceInfo DeviceInfo
+	osSystem   OSSystemInfo
 	storage    StorageOverview
+	users      []IdentityUser
+	groups     []IdentityGroup
+	blacklist  []string
 
 	token         int
 	session       string
@@ -151,10 +185,12 @@ type Server struct {
 	violations   []string
 	requests     []RecordedRequest
 
-	expireNextSession    bool
-	failNextCreateArmed  bool
-	failNextCreateStatus int
-	pathFaults           map[pathFaultKey]pathFault
+	expireNextSession      bool
+	failLoginWithMFA       bool
+	failLoginWithRateLimit bool
+	failNextCreateArmed    bool
+	failNextCreateStatus   int
+	pathFaults             map[pathFaultKey]pathFault
 }
 
 // New starts a stateful TLS testnas Server. If t is non-nil, Close is
@@ -169,7 +205,11 @@ func New(t testing.TB, opts ...Option) *Server {
 		drives:           DefaultDrives(),
 		nfs:              DefaultNFSSettings(),
 		deviceInfo:       DefaultDeviceInfo(),
+		osSystem:         DefaultOSSystemInfo(),
 		storage:          DefaultStorageOverview(),
+		users:            DefaultUsers(),
+		groups:           DefaultGroups(),
+		blacklist:        DefaultBlacklist(),
 		pathFaults:       make(map[pathFaultKey]pathFault),
 	}
 	for _, opt := range opts {
@@ -352,6 +392,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
+	case r.URL.Path == systemPath && r.Method == http.MethodGet:
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(s.osSystem)
+	case strings.HasPrefix(r.URL.Path, usersV2Prefix):
+		s.handleUsersV2Locked(w, r, strings.TrimPrefix(r.URL.Path, usersV2Prefix))
 	case strings.HasPrefix(r.URL.Path, v1Prefix):
 		s.handleV1Locked(w, r, strings.TrimPrefix(r.URL.Path, v1Prefix))
 	case strings.HasPrefix(r.URL.Path, v2Prefix):
@@ -368,6 +414,18 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLoginLocked(w http.ResponseWriter, r *http.Request) {
+	if s.failLoginWithMFA {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(499)
+		_, _ = io.WriteString(w, `{"code":"MFA_REQUIRED","message":"MFA required"}`)
+		return
+	}
+	if s.failLoginWithRateLimit {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"code":"RATE_LIMITED","message":"Too many login attempts"}`)
+		return
+	}
 	var creds map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&creds)
 	user, _ := creds["username"].(string)
@@ -430,6 +488,15 @@ func (s *Server) authenticateLocked(w http.ResponseWriter, r *http.Request) (str
 			writeRawError(w, http.StatusUnauthorized, "UNAUTHORIZED", "invalid api key")
 			return "api_key", false
 		}
+		if r.Method == http.MethodGet && r.URL.Path == v1Prefix+"/blacklist" {
+			return "api_key", true
+		}
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, usersV2Prefix+"/") {
+			return "api_key", true
+		}
+		if r.Method == http.MethodGet && r.URL.Path == systemPath {
+			return "api_key", true
+		}
 		if strings.HasPrefix(r.URL.Path, v1Prefix) {
 			if s.apiKeyV1Drives500 && r.URL.Path == v1Prefix+"/drives" {
 				writeRawError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR", "internal server error")
@@ -466,6 +533,9 @@ func (s *Server) handleV1Locked(w http.ResponseWriter, r *http.Request, path str
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{"drives": s.drives})
 
+	case path == "/blacklist" && r.Method == http.MethodGet:
+		writeEnvelope(w, http.StatusOK, s.blacklist, nil)
+
 	case path == "/services/nfs/advanced-settings" && r.Method == http.MethodGet:
 		writeEnvelope(w, http.StatusOK, s.nfsViewLocked(), nil)
 
@@ -500,6 +570,43 @@ func (s *Server) handleV2Locked(w http.ResponseWriter, r *http.Request, path str
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(s.storage)
+
+	default:
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			s.otherWrites = append(s.otherWrites, r.Method+" "+r.URL.Path)
+		}
+		writeEnvelope(w, http.StatusNotFound, nil, map[string]string{
+			"code": "ErrNotFound",
+			"msg":  "route not found",
+		})
+	}
+}
+
+func (s *Server) handleUsersV2Locked(w http.ResponseWriter, r *http.Request, path string) {
+	switch {
+	case path == "/users" && r.Method == http.MethodGet:
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code":        1,
+			"codeS":       "SUCCESS",
+			"msg":         "success",
+			"data":        s.users,
+			"num":         len(s.users),
+			"page":        1,
+			"total":       len(s.users),
+			"show_source": false,
+		})
+
+	case path == "/user_groups" && r.Method == http.MethodGet:
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code":  1,
+			"codeS": "SUCCESS",
+			"msg":   "success",
+			"data":  s.groups,
+		})
 
 	default:
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -631,8 +738,7 @@ func (s *Server) handleCreateSharedDriveLocked(w http.ResponseWriter, r *http.Re
 
 	s.creates = append(s.creates, cloneMapAny(payload))
 	s.createdNames = append(s.createdNames, name)
-	s.nextDriveSeq++
-	driveID := fmt.Sprintf("d-new-%d", s.nextDriveSeq)
+	driveID := s.allocateDriveIDLocked()
 	s.drives = append(s.drives, Drive{
 		ID:               driveID,
 		Name:             name,
@@ -665,6 +771,25 @@ func (s *Server) handleCreateSharedDriveLocked(w http.ResponseWriter, r *http.Re
 	}
 
 	writeEnvelope(w, http.StatusOK, nil, nil)
+}
+
+func (s *Server) allocateDriveIDLocked() string {
+	for {
+		s.nextDriveSeq++
+		candidate := fmt.Sprintf("d-new-%d", s.nextDriveSeq)
+		if !s.hasDriveIDLocked(candidate) {
+			return candidate
+		}
+	}
+}
+
+func (s *Server) hasDriveIDLocked(id string) bool {
+	for _, d := range s.drives {
+		if d.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleRenameSharedDriveLocked(w http.ResponseWriter, r *http.Request, path string) {

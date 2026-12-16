@@ -93,6 +93,27 @@ func (c *Client) ListDrives(ctx context.Context) ([]Drive, error) {
 	return r.Drives, nil
 }
 
+// GetBlacklist fetches the list of OS/service-reserved share names from
+// GET /proxy/drive/api/v1/blacklist. Hardware verification on UNAS Pro
+// (UniFi OS 6.0.20 / Drive 4.6.4) confirmed this route succeeds under both
+// API key and local session authentication.
+func (c *Client) GetBlacklist(ctx context.Context) ([]string, error) {
+	var names []string
+	if err := c.callV1AllowAPIKey(ctx, http.MethodGet, "/blacklist", nil, &names); err != nil {
+		return nil, err
+	}
+	if names == nil {
+		return nil, &Error{
+			Kind:    KindContractDrift,
+			Status:  http.StatusOK,
+			Code:    "invalid_blacklist",
+			Message: "response without blacklist entries: read rejected",
+			Path:    "/blacklist",
+		}
+	}
+	return names, nil
+}
+
 // DriveByName returns the drive with this name, or an error if there is
 // none or more than one.
 func (c *Client) DriveByName(ctx context.Context, name string) (Drive, error) {
@@ -529,15 +550,29 @@ type createBody struct {
 }
 
 // PlanCreateSharedDrive checks that a shared drive can be created, without
-// writing anything, and returns the chosen storage pool and the drive used
-// as a template for the pool settings. It fails when the name is invalid or
-// already taken (case-insensitively), when the pool is unknown, or when no
-// pool is given while the existing shared drives use several.
+// writing anything, using existing shared drives to discover storage pools.
+// Prefer PlanCreateSharedDriveWithPools when storage inventory from
+// GET /proxy/drive/api/v2/storage is available.
 func PlanCreateSharedDrive(ds []Drive, name, pool string) (string, Drive, error) {
+	return PlanCreateSharedDriveWithPools(ds, nil, name, pool)
+}
+
+// PlanCreateSharedDriveWithPools checks that a shared drive can be created,
+// without writing anything, and returns the chosen storage pool and an optional
+// legacy template drive.
+//
+// When pools from GET /proxy/drive/api/v2/storage is non-empty, pool resolution
+// uses the authoritative storage inventory directly (supporting creation of the
+// first shared drive on a NAS with zero existing shared drives) and returns an
+// empty template Drive so POST /shared omits template-copied storage options
+// unless explicitly provided. When pools is empty (legacy mocks or older
+// firmware without v2/storage), it falls back to discovering pools from
+// existing shared drives in ds.
+func PlanCreateSharedDriveWithPools(ds []Drive, pools []StoragePool, name, pool string) (string, Drive, error) {
 	if err := ValidateSharedDriveName(name); err != nil {
 		return "", Drive{}, err
 	}
-	pools := map[string]Drive{}
+	drivePools := map[string]Drive{}
 	var order []string
 	for _, d := range ds {
 		if strings.EqualFold(d.Name, name) {
@@ -550,19 +585,53 @@ func PlanCreateSharedDrive(ds []Drive, name, pool string) (string, Drive, error)
 			}
 		}
 		if d.Type == "shared" && d.StoragePoolID != "" {
-			if _, seen := pools[d.StoragePoolID]; !seen {
-				pools[d.StoragePoolID] = d
+			if _, seen := drivePools[d.StoragePoolID]; !seen {
+				drivePools[d.StoragePoolID] = d
 				order = append(order, d.StoragePoolID)
 			}
 		}
 	}
+
+	if len(pools) > 0 {
+		byID := make(map[string]StoragePool, len(pools))
+		var operationalIDs []string
+		var allIDs []string
+		for _, p := range pools {
+			if strings.TrimSpace(p.ID) == "" {
+				continue
+			}
+			if _, seen := byID[p.ID]; seen {
+				continue
+			}
+			byID[p.ID] = p
+			allIDs = append(allIDs, p.ID)
+			if p.IsOperational() {
+				operationalIDs = append(operationalIDs, p.ID)
+			}
+		}
+		if pool == "" {
+			switch len(operationalIDs) {
+			case 1:
+				return operationalIDs[0], Drive{}, nil
+			case 0:
+				return "", Drive{}, fmt.Errorf("unifidrive: no operational storage pool found among [%s]: check pool health or set storage_pool_id", strings.Join(allIDs, ", "))
+			default:
+				return "", Drive{}, fmt.Errorf("unifidrive: %d operational storage pools found (%s): set storage_pool_id", len(operationalIDs), strings.Join(operationalIDs, ", "))
+			}
+		}
+		if _, ok := byID[pool]; !ok {
+			return "", Drive{}, fmt.Errorf("unifidrive: storage pool %q not found in storage inventory: unknown pool", pool)
+		}
+		return pool, Drive{}, nil
+	}
+
 	if pool == "" {
 		if len(order) != 1 {
 			return "", Drive{}, fmt.Errorf("unifidrive: %d storage pools found (%s): set storage_pool_id", len(order), strings.Join(order, ", "))
 		}
 		pool = order[0]
 	}
-	template, ok := pools[pool]
+	template, ok := drivePools[pool]
 	if !ok {
 		return "", Drive{}, fmt.Errorf("unifidrive: no shared drive on pool %q: unknown pool", pool)
 	}
@@ -598,7 +667,14 @@ func (c *Client) CreateSharedDrive(ctx context.Context, name, pool string) (Driv
 			preflightIDs[d.ID] = true
 		}
 
-		chosenPool, template, err := PlanCreateSharedDrive(ds, name, pool)
+		var pools []StoragePool
+		if storageInv, storageErr := c.GetStorage(ctx); storageErr == nil {
+			pools = storageInv.Pools
+		} else if !IsKind(storageErr, KindNotFound) && !IsKind(storageErr, KindUnsupported) {
+			return Drive{}, storageErr
+		}
+
+		chosenPool, template, err := PlanCreateSharedDriveWithPools(ds, pools, name, pool)
 		if err != nil {
 			return Drive{}, err
 		}

@@ -32,14 +32,18 @@ import (
 )
 
 const (
-	loginPath   = "/api/auth/login"
-	apiV1Prefix = "/proxy/drive/api/v1"
-	apiV2Prefix = "/proxy/drive/api/v2"
-	apiPrefix   = apiV1Prefix
+	loginPath      = "/api/auth/login"
+	systemInfoPath = "/api/system"
+	apiV1Prefix    = "/proxy/drive/api/v1"
+	apiV2Prefix    = "/proxy/drive/api/v2"
+	usersV2Prefix  = "/proxy/users/api/v2"
+	apiPrefix      = apiV1Prefix
 
 	csrfHeader        = "X-CSRF-Token"
 	csrfHeaderUpdated = "X-Updated-Csrf-Token"
 	apiKeyHeader      = "X-API-KEY"
+
+	statusLoginMFARequired = 499
 
 	// Timeout bounds enforced by New.
 	MinTimeout     = 5 * time.Second
@@ -117,6 +121,13 @@ type Client struct {
 	csrf       string
 	loggedIn   bool
 	sessionGen uint64 // monotonically incremented on each successful login
+
+	// capMu protects lazy single-flight ProbeCapabilities caching. Never held
+	// across network I/O.
+	capMu       sync.Mutex
+	capCached   bool
+	capValue    Capabilities
+	capInFlight *capCall
 }
 
 // ProbeResult captures a read-only HTTP GET observation for contract discovery.
@@ -214,7 +225,7 @@ func validateBaseURL(raw string) (*url.URL, error) {
 		return nil, errors.New("unifidrive: the URL must start with https:// (credentials would otherwise travel in clear text)")
 	}
 	u, err := url.Parse(raw)
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Opaque != "" || u.Host == "" {
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Opaque != "" || u.Host == "" || u.Hostname() == "" {
 		return nil, errors.New("unifidrive: invalid HTTPS URL")
 	}
 	if u.User != nil {
@@ -350,6 +361,32 @@ func (c *Client) login(ctx context.Context) error {
 		c.loginErr = e
 		return e
 	}
+	if resp.StatusCode == statusLoginMFARequired {
+		// UniFi OS returns HTTP 499 when an account requires MFA. Latch
+		// permanently so parallel calls do not retry into HTTP 429 lockout.
+		e := &Error{
+			Kind:    KindAuthFailed,
+			Status:  resp.StatusCode,
+			Code:    "login_mfa_required",
+			Message: "login requires MFA (HTTP 499); use an API key for supported v2 inventory or a local MFA-less account for Drive v1 routes",
+			Path:    loginPath,
+		}
+		c.loginErr = e
+		return e
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		// Latch rate-limit failures for the client lifetime so concurrent
+		// calls do not worsen the lockout.
+		e := &Error{
+			Kind:    KindUnavailable,
+			Status:  resp.StatusCode,
+			Code:    "login_rate_limited",
+			Message: "login rate-limited by NAS (HTTP 429); wait before retrying and avoid accounts requiring MFA",
+			Path:    loginPath,
+		}
+		c.loginErr = e
+		return e
+	}
 	if readErr != nil {
 		if errors.Is(readErr, errResponseTooLarge) {
 			return &Error{
@@ -419,6 +456,15 @@ type envelope struct {
 	Data json.RawMessage `json:"data"`
 }
 
+// envelopeMode controls whether doPrefix unwraps Drive's {type, err, data}
+// envelope or decodes the full JSON body directly into out.
+type envelopeMode uint8
+
+const (
+	envelopeDrive envelopeMode = iota
+	envelopeRaw
+)
+
 // call sends a request to Drive v1 (session-only) and decodes data into out.
 func (c *Client) call(ctx context.Context, method, path string, in, out any) error {
 	return c.callV1(ctx, method, path, in, out)
@@ -426,15 +472,28 @@ func (c *Client) call(ctx context.Context, method, path string, in, out any) err
 
 // callV1 sends a request to /proxy/drive/api/v1 (requires a local session).
 func (c *Client) callV1(ctx context.Context, method, path string, in, out any) error {
-	return c.callWithPrefix(ctx, apiV1Prefix, method, path, in, out, true)
+	return c.callWithPrefix(ctx, apiV1Prefix, method, path, in, out, true, envelopeDrive)
+}
+
+// callV1AllowAPIKey sends a request to /proxy/drive/api/v1 for routes verified
+// to work under both session and API key auth (such as GET /blacklist).
+func (c *Client) callV1AllowAPIKey(ctx context.Context, method, path string, in, out any) error {
+	return c.callWithPrefix(ctx, apiV1Prefix, method, path, in, out, false, envelopeDrive)
 }
 
 // callV2 sends a request to /proxy/drive/api/v2 (supports both session and API key).
 func (c *Client) callV2(ctx context.Context, method, path string, in, out any) error {
-	return c.callWithPrefix(ctx, apiV2Prefix, method, path, in, out, false)
+	return c.callWithPrefix(ctx, apiV2Prefix, method, path, in, out, false, envelopeDrive)
 }
 
-func (c *Client) callWithPrefix(ctx context.Context, prefix, method, path string, in, out any, sessionOnly bool) error {
+// callRaw sends a request to an absolute path (such as /api/system or
+// /proxy/users/api/v2/users) without Drive envelope unwrapping, allowing
+// callers to validate non-Drive envelopes directly.
+func (c *Client) callRaw(ctx context.Context, method, fullPath string, in, out any) error {
+	return c.callWithPrefix(ctx, "", method, fullPath, in, out, false, envelopeRaw)
+}
+
+func (c *Client) callWithPrefix(ctx context.Context, prefix, method, path string, in, out any, sessionOnly bool, mode envelopeMode) error {
 	if c.authMode == AuthModeAPIKey {
 		if sessionOnly {
 			return &Error{
@@ -444,7 +503,7 @@ func (c *Client) callWithPrefix(ctx context.Context, prefix, method, path string
 				Path:    path,
 			}
 		}
-		return c.doPrefix(ctx, prefix, method, path, in, out)
+		return c.doPrefix(ctx, prefix, method, path, in, out, mode)
 	}
 
 	c.mu.Lock()
@@ -459,7 +518,7 @@ func (c *Client) callWithPrefix(ctx context.Context, prefix, method, path string
 		c.mu.Unlock()
 	}
 
-	err := c.doPrefix(ctx, prefix, method, path, in, out)
+	err := c.doPrefix(ctx, prefix, method, path, in, out, mode)
 	if err == nil {
 		return nil
 	}
@@ -473,13 +532,13 @@ func (c *Client) callWithPrefix(ctx context.Context, prefix, method, path string
 			if err := c.loginIfStale(ctx, gen); err != nil {
 				return err
 			}
-			return c.doPrefix(ctx, prefix, method, path, in, out)
+			return c.doPrefix(ctx, prefix, method, path, in, out, mode)
 		}
 	}
 	return err
 }
 
-func (c *Client) doPrefix(ctx context.Context, prefix, method, path string, in, out any) error {
+func (c *Client) doPrefix(ctx context.Context, prefix, method, path string, in, out any, mode envelopeMode) error {
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -554,12 +613,16 @@ func (c *Client) doPrefix(ctx context.Context, prefix, method, path string, in, 
 			var keys map[string]json.RawMessage
 			if json.Unmarshal(raw, &keys) == nil {
 				bodyHasErr = hasNonNullJSONValue(keys["err"]) || hasNonNullJSONValue(keys["error"])
-				_, hasData := keys["data"]
-				_, hasErrKey := keys["err"]
-				_, hasType := keys["type"]
-				noEnvelope = !hasData && !hasErrKey && !hasType
-				if !noEnvelope {
-					_ = json.Unmarshal(raw, &env)
+				if mode == envelopeRaw {
+					noEnvelope = true
+				} else {
+					_, hasData := keys["data"]
+					_, hasErrKey := keys["err"]
+					_, hasType := keys["type"]
+					noEnvelope = !hasData && !hasErrKey && !hasType
+					if !noEnvelope {
+						_ = json.Unmarshal(raw, &env)
+					}
 				}
 			} else {
 				// Valid non-object JSON (e.g. array/primitive).
@@ -827,6 +890,8 @@ func defaultStatusCodeMsg(status int) (string, string) {
 		return "precondition_failed", "precondition failed"
 	case status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented:
 		return "unsupported", "operation not supported by NAS"
+	case status == statusLoginMFARequired:
+		return "login_mfa_required", "login requires MFA"
 	case status >= 300 && status < 400:
 		return "redirect", "unexpected redirect"
 	case status == http.StatusTooManyRequests || status >= 500:
@@ -845,7 +910,7 @@ func classifyHTTPStatus(mode AuthMode, status int, code, msg string) ErrorKind {
 		return KindAuthModeUnsupported
 	}
 	switch status {
-	case http.StatusUnauthorized, http.StatusForbidden:
+	case http.StatusUnauthorized, http.StatusForbidden, statusLoginMFARequired:
 		return KindAuthFailed
 	case http.StatusNotFound:
 		return KindNotFound

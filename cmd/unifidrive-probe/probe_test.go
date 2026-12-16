@@ -215,16 +215,18 @@ func TestRunProbeAPIKeyMode(t *testing.T) {
 	if err := json.Unmarshal(summaryBytes, &report); err != nil {
 		t.Fatal(err)
 	}
-	if report.AuthMode != "api_key" || report.Succeeded != 2 {
-		t.Fatalf("expected api_key mode with 2 supported v2 endpoints, got mode=%s succeeded=%d", report.AuthMode, report.Succeeded)
+	if report.AuthMode != "api_key" || report.Succeeded != 5 {
+		t.Fatalf("expected api_key mode with 5 supported endpoints (matching UNAS Pro hardware), got mode=%s succeeded=%d", report.AuthMode, report.Succeeded)
 	}
 
 	byName := make(map[string]EndpointReport, len(report.Endpoints))
 	for _, ep := range report.Endpoints {
 		byName[ep.Name] = ep
 	}
-	if byName["v2_device_info"].Status != http.StatusOK || byName["v2_storage"].Status != http.StatusOK {
-		t.Fatalf("expected 200 on v2 routes: device=%+v storage=%+v", byName["v2_device_info"], byName["v2_storage"])
+	for _, name := range []string{"v2_device_info", "v2_storage", "v2_unifi_users", "v2_unifi_user_groups", "v1_blacklist"} {
+		if byName[name].Status != http.StatusOK || !byName[name].Supported {
+			t.Fatalf("expected 200/supported on %s under api_key: %+v", name, byName[name])
+		}
 	}
 	if byName["v1_drives"].Status != http.StatusInternalServerError {
 		t.Fatalf("expected 500 on v1_drives, got %+v", byName["v1_drives"])

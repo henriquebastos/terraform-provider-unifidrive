@@ -25,6 +25,22 @@ func (s *Server) ExpireSession() {
 	s.expireNextSession = true
 }
 
+// FailLoginWithMFA forces POST /api/auth/login to return HTTP 499 (UniFi OS
+// MFA required response) until ClearFaults is called.
+func (s *Server) FailLoginWithMFA() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failLoginWithMFA = true
+}
+
+// FailLoginWithRateLimit forces POST /api/auth/login to return HTTP 429 until
+// ClearFaults is called.
+func (s *Server) FailLoginWithRateLimit() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failLoginWithRateLimit = true
+}
+
 // DropDrive removes the drive with the given ID from the server state.
 // It returns true if a matching drive was found and removed.
 func (s *Server) DropDrive(id string) bool {
@@ -163,12 +179,14 @@ func (s *Server) ClearMethodPathFault(method, path string) {
 	})
 }
 
-// ClearFaults clears all injected path faults, session expiry, and pending
-// post-write create failures.
+// ClearFaults clears all injected path faults, session expiry, login MFA/rate
+// limit faults, and pending post-write create failures.
 func (s *Server) ClearFaults() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expireNextSession = false
+	s.failLoginWithMFA = false
+	s.failLoginWithRateLimit = false
 	s.failNextCreateArmed = false
 	s.failNextCreateStatus = 0
 	clear(s.pathFaults)

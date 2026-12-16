@@ -15,7 +15,7 @@ const (
 	DefaultUsername = "terraform"
 	// DefaultPassword is the default local session password accepted by Server.
 	DefaultPassword = "test-secret"
-	// DefaultAPIKey is the default X-API-KEY accepted on v2 read-only endpoints.
+	// DefaultAPIKey is the default X-API-KEY accepted on supported read-only endpoints.
 	DefaultAPIKey = "test-api-key-valid"
 )
 
@@ -61,50 +61,190 @@ type NFSSettings struct {
 	Connections []NFSConnection `json:"connections"`
 }
 
-// DeviceInfo is a simulated baseline payload for GET /proxy/drive/api/v2/systems/device-info.
-//
-// NOTE: This is a simulated baseline representing UNAS Pro (UniFi OS 6.0.20 /
-// Drive 4.6.4) until confirmed by golden fixtures from cmd/unifidrive-probe.
+// CPUInfo mirrors cpu in GET /proxy/drive/api/v2/systems/device-info.
+type CPUInfo struct {
+	CurrentLoad float64 `json:"currentload"`
+	Temperature int     `json:"temperature"`
+}
+
+// MemoryInfo mirrors memory (in KiB) in GET /proxy/drive/api/v2/systems/device-info.
+type MemoryInfo struct {
+	Available int64 `json:"available"`
+	Free      int64 `json:"free"`
+	Total     int64 `json:"total"`
+}
+
+// NetworkInterface mirrors one networkInterfaces entry in
+// GET /proxy/drive/api/v2/systems/device-info.
+type NetworkInterface struct {
+	Interface     string `json:"interface"`
+	InterfaceName string `json:"interfaceName"`
+	Connected     bool   `json:"connected"`
+	LinkSpeed     string `json:"linkSpeed"`
+	MaxSpeed      string `json:"maxSpeed"`
+	Address       string `json:"address,omitempty"`
+	MAC           string `json:"mac,omitempty"`
+}
+
+// DeviceInfo mirrors the real UNAS Pro (UniFi OS 6.0.20 / Drive 4.6.4) payload
+// for GET /proxy/drive/api/v2/systems/device-info.
 type DeviceInfo struct {
-	Simulated       bool   `json:"simulated"`
-	Model           string `json:"model"`
-	ShortName       string `json:"shortName"`
-	Hostname        string `json:"hostname"`
-	FirmwareVersion string `json:"firmwareVersion"`
-	UniFiOSVersion  string `json:"unifiOsVersion"`
-	DriveVersion    string `json:"driveVersion"`
-	UptimeSeconds   int64  `json:"uptimeSeconds"`
+	Model             string             `json:"model"`
+	Name              string             `json:"name"`
+	FirmwareVersion   string             `json:"firmwareVersion"`
+	Version           string             `json:"version"`
+	Status            string             `json:"status"`
+	StartupTime       string             `json:"startupTime"`
+	FabricID          string             `json:"fabricId"`
+	FabricName        string             `json:"fabricName"`
+	SFPAggregation    bool               `json:"sfpAggregation"`
+	CPU               CPUInfo            `json:"cpu"`
+	Memory            MemoryInfo         `json:"memory"`
+	NetworkInterfaces []NetworkInterface `json:"networkInterfaces"`
+	USBs              any                `json:"usbs"`
 }
 
-// StorageDisk is a simulated baseline disk entry for GET /proxy/drive/api/v2/storage.
-type StorageDisk struct {
-	Bay           int    `json:"bay"`
-	Model         string `json:"model"`
-	CapacityBytes int64  `json:"capacityBytes"`
-	Health        string `json:"health"`
-	Status        string `json:"status"`
+// OSSystemHardware mirrors the hardware sub-object of GET /api/system.
+type OSSystemHardware struct {
+	Shortname string `json:"shortname,omitempty"`
+	Name      string `json:"name,omitempty"`
+	SerialNo  string `json:"serialno,omitempty"`
+	UUID      string `json:"uuid,omitempty"`
 }
 
-// StoragePool is a simulated baseline pool entry for GET /proxy/drive/api/v2/storage.
+// OSSystemInfo mirrors the unwrapped JSON returned by GET /api/system.
+type OSSystemInfo struct {
+	Name                string           `json:"name,omitempty"`
+	DeviceState         string           `json:"deviceState,omitempty"`
+	MAC                 string           `json:"mac,omitempty"`
+	Hardware            OSSystemHardware `json:"hardware,omitempty"`
+	CloudConnected      bool             `json:"cloudConnected"`
+	IsSingleUser        bool             `json:"isSingleUser"`
+	IsSSOEnabled        bool             `json:"isSsoEnabled"`
+	RemoteAccessEnabled bool             `json:"remoteAccessEnabled"`
+}
+
+// RAIDGroup mirrors one raidGroups entry in GET /proxy/drive/api/v2/storage.
+type RAIDGroup struct {
+	ID                  string  `json:"id"`
+	Number              int     `json:"number"`
+	ConfigLevel         string  `json:"configLevel"`
+	CurrentLevel        string  `json:"currentLevel"`
+	CurrentProtection   int     `json:"currentProtection"`
+	ExpectedProtection  int     `json:"expectedProtection"`
+	Estimate            int64   `json:"estimate"`
+	Progress            float64 `json:"progress"`
+	IsSSDCache          bool    `json:"isSSDCache"`
+	RecommendedDiskSize int64   `json:"recommendedDiskSize"`
+	RemnantReason       string  `json:"remnantReason"`
+}
+
+// DataScrubbingSchedule mirrors dataScrubbing.schedule in GET /proxy/drive/api/v2/storage.
+type DataScrubbingSchedule struct {
+	Enabled bool `json:"enabled"`
+}
+
+// DataScrubbing mirrors dataScrubbing in GET /proxy/drive/api/v2/storage.
+type DataScrubbing struct {
+	Status      string                `json:"status"`
+	Estimate    any                   `json:"estimate"`
+	LastTaskRun any                   `json:"lastTaskRun"`
+	NextRun     any                   `json:"nextRun"`
+	Schedule    DataScrubbingSchedule `json:"schedule"`
+}
+
+// StoragePool mirrors one pool entry in GET /proxy/drive/api/v2/storage.
 type StoragePool struct {
-	ID                  string        `json:"id"`
-	Name                string        `json:"name"`
-	Status              string        `json:"status"`
-	ConfiguredRAIDLevel string        `json:"configuredRaidLevel"`
-	ActiveRAIDLevel     string        `json:"activeRaidLevel"`
-	TotalBytes          int64         `json:"totalBytes"`
-	UsedBytes           int64         `json:"usedBytes"`
-	AvailableBytes      int64         `json:"availableBytes"`
-	Disks               []StorageDisk `json:"disks"`
+	ID                 string         `json:"id"`
+	Number             int            `json:"number"`
+	Status             string         `json:"status"`
+	DataStatus         string         `json:"dataStatus"`
+	InitializingStatus string         `json:"initializingStatus"`
+	Type               string         `json:"type"`
+	Capacity           int64          `json:"capacity"`
+	Usage              int64          `json:"usage"`
+	PreferLevel        string         `json:"preferLevel"`
+	ActiveRAIDGroupID  string         `json:"activeRaidGroupId"`
+	RAIDGroups         []RAIDGroup    `json:"raidGroups"`
+	DataScrubbing      *DataScrubbing `json:"dataScrubbing,omitempty"`
 }
 
-// StorageOverview is a simulated baseline payload for GET /proxy/drive/api/v2/storage.
-//
-// NOTE: This is a simulated baseline representing a 2x8TB RAID 1 pool on UNAS
-// Pro (UniFi OS 6.0.20 / Drive 4.6.4) until confirmed by cmd/unifidrive-probe.
+// StorageDisk mirrors one bay entry in GET /proxy/drive/api/v2/storage.
+type StorageDisk struct {
+	SlotID                   string   `json:"slotId"`
+	State                    string   `json:"state"`
+	Type                     string   `json:"type"`
+	Model                    string   `json:"model"`
+	Serial                   string   `json:"serial"`
+	Firmware                 string   `json:"firmware"`
+	Size                     int64    `json:"size"`
+	PoolID                   string   `json:"poolId"`
+	RAIDGroupID              string   `json:"raidGroupId"`
+	MetadataGroupID          string   `json:"metadataGroupId"`
+	Location                 string   `json:"location"`
+	HealthScore              int      `json:"healthScore"`
+	Temperature              int      `json:"temperature"`
+	RPM                      int      `json:"rpm"`
+	PowerOnHours             int64    `json:"powerOnHours"`
+	ATA                      string   `json:"ata"`
+	SATA                     string   `json:"sata"`
+	NVMeVersion              string   `json:"nvmeVersion"`
+	SectorFormat             string   `json:"sectorFormat"`
+	BadSectorCount           int64    `json:"badSectorCount"`
+	UncorrectableSectorCount int64    `json:"uncorrectableSectorCount"`
+	SMARTReadErrorCount      int64    `json:"smartReadErrorCount"`
+	SMARTTestSupported       bool     `json:"smartTestSupported"`
+	ReadErrorRate            int64    `json:"readErrorRate"`
+	ReadKBPS                 int64    `json:"readKBPS"`
+	WriteKBPS                int64    `json:"writeKBPS"`
+	IsGlobalHotSpare         bool     `json:"isGlobalHotSpare"`
+	IsLocalHotSpare          bool     `json:"isLocalHotSpare"`
+	IncompatibleReasons      []string `json:"incompatibleReasons"`
+	RiskReasons              []string `json:"riskReasons"`
+}
+
+// StorageOverview mirrors the real UNAS Pro (UniFi OS 6.0.20 / Drive 4.6.4)
+// payload for GET /proxy/drive/api/v2/storage.
 type StorageOverview struct {
-	Simulated bool          `json:"simulated"`
-	Pools     []StoragePool `json:"pools"`
+	CacheSlots []any         `json:"cacheSlots"`
+	Expansions any           `json:"expansions"`
+	Pools      []StoragePool `json:"pools"`
+	Disks      []StorageDisk `json:"disks"`
+}
+
+// IdentityRole mirrors one entry in a UniFi OS user's roles array.
+type IdentityRole struct {
+	UniqueID   string `json:"unique_id"`
+	Name       string `json:"name"`
+	SystemRole bool   `json:"system_role"`
+	Level      int    `json:"level"`
+	CreateTime string `json:"create_time,omitempty"`
+	UpdateTime string `json:"update_time,omitempty"`
+}
+
+// IdentityUser mirrors one user in GET /proxy/users/api/v2/users.
+type IdentityUser struct {
+	UniqueID          string              `json:"unique_id"`
+	SSOUUID           string              `json:"sso_uuid,omitempty"`
+	Username          string              `json:"username,omitempty"`
+	FirstName         string              `json:"first_name,omitempty"`
+	LastName          string              `json:"last_name,omitempty"`
+	FullName          string              `json:"full_name,omitempty"`
+	Email             string              `json:"email,omitempty"`
+	Status            string              `json:"status,omitempty"`
+	UserStatus        string              `json:"user_status,omitempty"`
+	OnlyLocalAccount  bool                `json:"only_local_account"`
+	LocalAccountExist bool                `json:"local_account_exist"`
+	Roles             []IdentityRole      `json:"roles,omitempty"`
+	Permissions       map[string][]string `json:"permissions,omitempty"`
+	Groups            []string            `json:"groups"`
+}
+
+// IdentityGroup mirrors one group in GET /proxy/users/api/v2/user_groups.
+type IdentityGroup struct {
+	UniqueID      string   `json:"unique_id"`
+	Name          string   `json:"name"`
+	MemberUserIDs []string `json:"member_user_ids,omitempty"`
 }
 
 // RecordedRequest captures metadata about each HTTP request handled by Server.
@@ -188,42 +328,264 @@ func DefaultNFSSettings() NFSSettings {
 	}
 }
 
-// DefaultDeviceInfo returns the simulated UNAS Pro 6.0.20 / Drive 4.6.4 metadata.
+// DefaultDeviceInfo returns the real-shape UNAS Pro 6.0.20 / Drive 4.6.4 metadata.
 func DefaultDeviceInfo() DeviceInfo {
 	return DeviceInfo{
-		Simulated:       true,
-		Model:           "UNAS Pro",
-		ShortName:       "UNASPRO",
-		Hostname:        "unas-pro-sim",
+		Model:           "UNASPRO",
+		Name:            "UNAS Pro",
 		FirmwareVersion: "6.0.20",
-		UniFiOSVersion:  "6.0.20",
-		DriveVersion:    "4.6.4",
-		UptimeSeconds:   86400,
+		Version:         "4.6.4",
+		Status:          "STATE_RUNNING",
+		StartupTime:     "2026-12-13T03:31:40Z",
+		FabricID:        "",
+		FabricName:      "",
+		SFPAggregation:  false,
+		CPU: CPUInfo{
+			CurrentLoad: 0.02,
+			Temperature: 54,
+		},
+		Memory: MemoryInfo{
+			Available: 6663680,
+			Free:      3270976,
+			Total:     8265408,
+		},
+		NetworkInterfaces: []NetworkInterface{
+			{
+				Interface:     "ethernet",
+				InterfaceName: "enp0s1",
+				Connected:     false,
+				LinkSpeed:     "",
+				MaxSpeed:      "GbE",
+			},
+			{
+				Interface:     "sfp+",
+				InterfaceName: "enp0s2",
+				Connected:     true,
+				LinkSpeed:     "10 GbE",
+				MaxSpeed:      "10 GbE",
+				Address:       "192.0.2.10",
+				MAC:           "02:00:00:00:00:01",
+			},
+		},
+		USBs: nil,
 	}
 }
 
-// DefaultStorageOverview returns the simulated RAID 1 2x8TB pool metadata.
+// DefaultOSSystemInfo returns the real-shape UniFi OS GET /api/system payload.
+func DefaultOSSystemInfo() OSSystemInfo {
+	return OSSystemInfo{
+		Name:        "UNAS Pro",
+		DeviceState: "setup",
+		MAC:         "02:00:00:00:00:01",
+		Hardware: OSSystemHardware{
+			Shortname: "UNASPRO",
+			Name:      "UNAS Pro",
+			SerialNo:  "SIM-UNAS-0001",
+			UUID:      "55555555-5555-4555-8555-555555555555",
+		},
+		CloudConnected:      true,
+		IsSingleUser:        false,
+		IsSSOEnabled:        true,
+		RemoteAccessEnabled: false,
+	}
+}
+
+// DefaultStorageOverview returns the real-shape UNAS Pro 6.0.20 / Drive 4.6.4
+// storage inventory: 1 pool ("pool-1", configured raid5 / active raid1 across
+// 2 populated 8TB HDD bays and 5 empty bays).
 func DefaultStorageOverview() StorageOverview {
-	const eightTB int64 = 8_000_000_000_000
-	const usedBytes int64 = 1_200_000_000_000
+	const (
+		raidGroupID = "10000001:20000002:30000003:40000004"
+		diskSize    = int64(8001563222016)
+		poolCap     = int64(7992834523136)
+		poolUsage   = int64(2164391936)
+	)
+	emptyBay := func(slot string) StorageDisk {
+		return StorageDisk{
+			SlotID:              slot,
+			State:               "empty",
+			IncompatibleReasons: []string{},
+			RiskReasons:         []string{},
+		}
+	}
 	return StorageOverview{
-		Simulated: true,
+		CacheSlots: []any{},
+		Expansions: nil,
 		Pools: []StoragePool{
 			{
-				ID:                  "pool-1",
-				Name:                "Storage Pool 1",
-				Status:              "healthy",
-				ConfiguredRAIDLevel: "raid1",
-				ActiveRAIDLevel:     "raid1",
-				TotalBytes:          eightTB,
-				UsedBytes:           usedBytes,
-				AvailableBytes:      eightTB - usedBytes,
-				Disks: []StorageDisk{
-					{Bay: 1, Model: "SIM-HDD-8TB", CapacityBytes: eightTB, Health: "healthy", Status: "active"},
-					{Bay: 2, Model: "SIM-HDD-8TB", CapacityBytes: eightTB, Health: "healthy", Status: "active"},
+				ID:                 "pool-1",
+				Number:             1,
+				Status:             "fullyOperational",
+				DataStatus:         "fullyOperational",
+				InitializingStatus: "successful",
+				Type:               "none",
+				Capacity:           poolCap,
+				Usage:              poolUsage,
+				PreferLevel:        "raid5",
+				ActiveRAIDGroupID:  raidGroupID,
+				RAIDGroups: []RAIDGroup{
+					{
+						ID:                  raidGroupID,
+						Number:              1,
+						ConfigLevel:         "raid5",
+						CurrentLevel:        "raid1",
+						CurrentProtection:   1,
+						ExpectedProtection:  1,
+						Estimate:            0,
+						Progress:            0,
+						IsSSDCache:          false,
+						RecommendedDiskSize: diskSize,
+						RemnantReason:       "",
+					},
+				},
+				DataScrubbing: &DataScrubbing{
+					Status:      "idle",
+					Estimate:    nil,
+					LastTaskRun: nil,
+					NextRun:     nil,
+					Schedule:    DataScrubbingSchedule{Enabled: false},
 				},
 			},
 		},
+		Disks: []StorageDisk{
+			{
+				SlotID:              "1",
+				State:               "optimal",
+				Type:                "HDD",
+				Model:               "ST8000VN004-3CP101",
+				Serial:              "SIM-HDD-SERIAL-0001",
+				Firmware:            "SC60",
+				Size:                diskSize,
+				PoolID:              "pool-1",
+				RAIDGroupID:         raidGroupID,
+				HealthScore:         5,
+				Temperature:         47,
+				RPM:                 7200,
+				PowerOnHours:        130,
+				ATA:                 "ACS-4",
+				SATA:                "SATA 3.3",
+				SectorFormat:        "512E",
+				SMARTTestSupported:  true,
+				ReadErrorRate:       216398975,
+				IncompatibleReasons: []string{},
+				RiskReasons:         []string{},
+			},
+			{
+				SlotID:              "2",
+				State:               "optimal",
+				Type:                "HDD",
+				Model:               "ST8000VN004-3CP101",
+				Serial:              "SIM-HDD-SERIAL-0002",
+				Firmware:            "SC60",
+				Size:                diskSize,
+				PoolID:              "pool-1",
+				RAIDGroupID:         raidGroupID,
+				HealthScore:         5,
+				Temperature:         46,
+				RPM:                 7200,
+				PowerOnHours:        130,
+				ATA:                 "ACS-4",
+				SATA:                "SATA 3.3",
+				SectorFormat:        "512E",
+				SMARTTestSupported:  true,
+				ReadErrorRate:       216145984,
+				IncompatibleReasons: []string{},
+				RiskReasons:         []string{},
+			},
+			emptyBay("3"),
+			emptyBay("4"),
+			emptyBay("5"),
+			emptyBay("6"),
+			emptyBay("7"),
+		},
+	}
+}
+
+// DefaultUsers returns baseline synthetic UniFi OS users matching the real
+// /proxy/users/api/v2/users payload shape.
+func DefaultUsers() []IdentityUser {
+	return []IdentityUser{
+		{
+			UniqueID:          "44444444-4444-4444-8444-444444444444",
+			SSOUUID:           "33333333-3333-4333-8333-333333333333",
+			Username:          "owner",
+			FirstName:         "Console",
+			LastName:          "Owner",
+			FullName:          "Console Owner",
+			Email:             "owner@example.invalid",
+			Status:            "ACTIVE",
+			UserStatus:        "ACTIVE",
+			OnlyLocalAccount:  false,
+			LocalAccountExist: true,
+			Roles: []IdentityRole{
+				{
+					UniqueID:   "22222222-2222-4222-8222-222222222222",
+					Name:       "Owner",
+					SystemRole: true,
+					Level:      1,
+					CreateTime: "2025-05-17T00:00:00Z",
+					UpdateTime: "2025-05-17T00:00:00Z",
+				},
+			},
+			Permissions: map[string][]string{
+				"drive.management":       {"admin"},
+				"system.management.user": {"admin"},
+			},
+			Groups: []string{},
+		},
+		{
+			UniqueID:          "66666666-6666-4666-8666-666666666666",
+			Username:          "alice",
+			FirstName:         "Alice",
+			LastName:          "Example",
+			FullName:          "Alice Example",
+			Email:             "alice@example.invalid",
+			Status:            "ACTIVE",
+			UserStatus:        "ACTIVE",
+			OnlyLocalAccount:  true,
+			LocalAccountExist: true,
+			Roles: []IdentityRole{
+				{
+					UniqueID:   "88888888-8888-4888-8888-888888888888",
+					Name:       "Member",
+					SystemRole: false,
+					Level:      10,
+				},
+			},
+			Permissions: map[string][]string{
+				"drive.management": {"viewer"},
+			},
+			Groups: []string{"77777777-7777-4777-8777-777777777777"},
+		},
+	}
+}
+
+// DefaultGroups returns baseline synthetic UniFi OS user groups matching
+// /proxy/users/api/v2/user_groups.
+func DefaultGroups() []IdentityGroup {
+	return []IdentityGroup{
+		{
+			UniqueID:      "77777777-7777-4777-8777-777777777777",
+			Name:          "engineering",
+			MemberUserIDs: []string{"66666666-6666-4666-8666-666666666666"},
+		},
+	}
+}
+
+// DefaultBlacklist returns a representative baseline of reserved share names
+// returned by GET /proxy/drive/api/v1/blacklist on UNAS Pro.
+func DefaultBlacklist() []string {
+	return []string{
+		"adm",
+		"backup",
+		"home",
+		"homes",
+		"nobody",
+		"personal-drive",
+		"root",
+		"sambashare",
+		"unifi-drive",
+		"users",
 	}
 }
 
@@ -270,14 +632,60 @@ func cloneNFS(in NFSSettings) NFSSettings {
 	return out
 }
 
+func cloneDeviceInfo(in DeviceInfo) DeviceInfo {
+	out := in
+	out.NetworkInterfaces = slices.Clone(in.NetworkInterfaces)
+	return out
+}
+
 func cloneStorageOverview(in StorageOverview) StorageOverview {
 	out := StorageOverview{
-		Simulated: in.Simulated,
-		Pools:     make([]StoragePool, len(in.Pools)),
+		CacheSlots: cloneSliceAny(in.CacheSlots),
+		Expansions: in.Expansions,
+		Pools:      make([]StoragePool, len(in.Pools)),
+		Disks:      make([]StorageDisk, len(in.Disks)),
+	}
+	if in.CacheSlots == nil {
+		out.CacheSlots = []any{}
 	}
 	for i, p := range in.Pools {
-		p.Disks = slices.Clone(p.Disks)
+		p.RAIDGroups = slices.Clone(p.RAIDGroups)
+		if p.DataScrubbing != nil {
+			ds := *p.DataScrubbing
+			p.DataScrubbing = &ds
+		}
 		out.Pools[i] = p
+	}
+	for i, d := range in.Disks {
+		d.IncompatibleReasons = slices.Clone(d.IncompatibleReasons)
+		d.RiskReasons = slices.Clone(d.RiskReasons)
+		out.Disks[i] = d
+	}
+	return out
+}
+
+func cloneUsers(in []IdentityUser) []IdentityUser {
+	out := make([]IdentityUser, len(in))
+	for i, u := range in {
+		u.Roles = slices.Clone(u.Roles)
+		u.Groups = slices.Clone(u.Groups)
+		if u.Permissions != nil {
+			perms := make(map[string][]string, len(u.Permissions))
+			for k, vals := range u.Permissions {
+				perms[k] = slices.Clone(vals)
+			}
+			u.Permissions = perms
+		}
+		out[i] = u
+	}
+	return out
+}
+
+func cloneGroups(in []IdentityGroup) []IdentityGroup {
+	out := make([]IdentityGroup, len(in))
+	for i, g := range in {
+		g.MemberUserIDs = slices.Clone(g.MemberUserIDs)
+		out[i] = g
 	}
 	return out
 }
@@ -301,6 +709,9 @@ func cloneMapAny(in map[string]any) map[string]any {
 }
 
 func cloneSliceAny(in []any) []any {
+	if in == nil {
+		return nil
+	}
 	out := make([]any, len(in))
 	for i, v := range in {
 		switch typed := v.(type) {
