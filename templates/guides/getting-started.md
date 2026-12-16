@@ -124,12 +124,19 @@ Recommended options, in order of preference:
    the hostname or IP in `url`, and pass that CA via `ca_cert_file` (or
    `UNIFIDRIVE_CA_CERT_FILE`) or `ca_cert_pem` (or `UNIFIDRIVE_CA_CERT_PEM`).
 2. **Pin the console's own CA/certificate** if it includes a matching SAN for
-   your `url`:
+   your `url`. Obtain the certificate through an already-authenticated admin
+   channel (such as the UniFi OS console settings or verified host filesystem).
+   If you fetch the presented certificate over the network with `openssl`,
+   **always verify its SHA-256 fingerprint out-of-band** against the console
+   before trusting it:
    ```shell
    openssl s_client -showcerts -connect 192.0.2.10:443 </dev/null 2>/dev/null \
      | openssl x509 -outform PEM > unifi-ca.pem
+
+   # Verify this SHA-256 fingerprint out-of-band against the NAS before pinning:
+   openssl x509 -in unifi-ca.pem -noout -fingerprint -sha256
    ```
-   Then configure `ca_cert_file = "${path.module}/unifi-ca.pem"`.
+   Once authenticated, configure `ca_cert_file = "${path.module}/unifi-ca.pem"`.
 3. **Last resort only (`insecure_skip_verify = true`):** If the NAS presents
    the default `CN=unifi.local` certificate without a matching IP/DNS SAN and
    you cannot replace it yet, Go's TLS verifier will reject the hostname

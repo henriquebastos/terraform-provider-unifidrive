@@ -56,7 +56,7 @@ func TestGetStorageGoldenFixtureAndHelpers(t *testing.T) {
 		if !p.IsOperational() {
 			t.Fatalf("fullyOperational pool should report operational: %+v", p)
 		}
-		if p.DataScrubbing == nil || p.DataScrubbing.Status != "idle" || p.DataScrubbing.Schedule.Enabled {
+		if p.DataScrubbing == nil || p.DataScrubbing.Status != "idle" || p.DataScrubbing.Schedule == nil || p.DataScrubbing.Schedule.Enabled == nil || *p.DataScrubbing.Schedule.Enabled {
 			t.Fatalf("unexpected DataScrubbing: %+v", p.DataScrubbing)
 		}
 

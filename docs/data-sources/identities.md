@@ -22,9 +22,11 @@ output "drive_admin_ids" {
   ]
 }
 
-output "groups_by_name" {
+# Grouped by name (list of IDs per name) so duplicate group names never cause
+# an HCL evaluation error.
+output "group_ids_by_name" {
   value = {
-    for g in data.unifidrive_identities.all.groups : g.name => g.id
+    for g in data.unifidrive_identities.all.groups : g.name => g.id...
   }
 }
 ```

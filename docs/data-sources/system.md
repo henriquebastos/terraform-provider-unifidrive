@@ -65,7 +65,7 @@ Read-Only:
 - `observable` (Boolean) Whether this domain can be read under the active authentication mode.
 - `reason` (String) Factual explanation for the reported capability status.
 - `status` (String) Capability status (`observable`, `manageable`, `requires_session_auth`, or `unverified`).
-- `verification_basis` (String) Verification basis for this domain (`hardware_verified`, `simulated`, or `unverified`).
+- `verification_basis` (String) Verification basis for this domain under the active auth mode (`hardware_verified`, `inferred`, `simulated`, or `unverified`).
 
 
 <a id="nestedatt--network_interfaces"></a>

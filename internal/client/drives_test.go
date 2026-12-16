@@ -814,3 +814,237 @@ func TestConcurrentDriveOperationsRaceSafe(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCreateAndRenameRecheckBlacklistAcrossAuthRetry(t *testing.T) {
+	t.Run("create_blacklist_mutated_between_auth_retry", func(t *testing.T) {
+		var (
+			mu         sync.Mutex
+			postCalls  int
+			blacklists = [][]string{{"root"}, {"root", "late_reserved"}}
+			blIdx      int
+		)
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case r.URL.Path == "/api/auth/login":
+				http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "tok", Path: "/"})
+				w.Header().Set("X-CSRF-Token", "csrf-1")
+				w.WriteHeader(http.StatusOK)
+			case r.URL.Path == "/proxy/drive/api/v1/drives":
+				_ = json.NewEncoder(w).Encode(map[string]any{"drives": []Drive{}})
+			case r.URL.Path == "/proxy/drive/api/v2/storage":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"pools": []StoragePool{{
+						ID: "pool-1", Number: 1, Status: "fullyOperational", DataStatus: "fullyOperational",
+						Capacity: 1000, Usage: 100,
+					}},
+					"disks": []StorageDisk{},
+				})
+			case r.URL.Path == "/proxy/drive/api/v1/blacklist":
+				cur := blacklists[len(blacklists)-1]
+				if blIdx < len(blacklists) {
+					cur = blacklists[blIdx]
+					blIdx++
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"type": "single", "err": nil, "data": cur})
+			case r.URL.Path == "/proxy/drive/api/v1/shared" && r.Method == http.MethodPost:
+				postCalls++
+				if postCalls == 1 {
+					// First attempt rejected before execution due to expired session;
+					// retry must re-read blacklist and abort before a second POST.
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		c, err := New(Config{URL: srv.URL, Username: "u", Password: "p", InsecureSkipVerify: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.CreateSharedDrive(context.Background(), "late_reserved", "pool-1")
+		var ce *Error
+		if !errors.As(err, &ce) || ce.Kind != KindConflict || ce.Code != "blacklisted_name" {
+			t.Fatalf("expected KindConflict blacklisted_name on retry, got %v", err)
+		}
+		mu.Lock()
+		gotPosts := postCalls
+		mu.Unlock()
+		if gotPosts != 1 {
+			t.Fatalf("expected only the 401-rejected first POST and zero retried POSTs, got %d", gotPosts)
+		}
+	})
+
+	t.Run("rename_blacklist_mutated_between_auth_retry", func(t *testing.T) {
+		var (
+			mu         sync.Mutex
+			patchCalls int
+			blacklists = [][]string{{"root"}, {"root", "Media_reserved"}}
+			blIdx      int
+		)
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case r.URL.Path == "/api/auth/login":
+				http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "tok", Path: "/"})
+				w.Header().Set("X-CSRF-Token", "csrf-1")
+				w.WriteHeader(http.StatusOK)
+			case r.URL.Path == "/proxy/drive/api/v1/drives":
+				_ = json.NewEncoder(w).Encode(map[string]any{"drives": []Drive{
+					{ID: "d-1", Name: "Media", Type: "shared", Status: "active", NFSIsolated: ptr(false), StoragePoolID: "pool-1"},
+				}})
+			case r.URL.Path == "/proxy/drive/api/v1/blacklist":
+				cur := blacklists[len(blacklists)-1]
+				if blIdx < len(blacklists) {
+					cur = blacklists[blIdx]
+					blIdx++
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"type": "single", "err": nil, "data": cur})
+			case strings.HasPrefix(r.URL.Path, "/proxy/drive/api/v1/shared/") && r.Method == http.MethodPatch:
+				patchCalls++
+				if patchCalls == 1 {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		c, err := New(Config{URL: srv.URL, Username: "u", Password: "p", InsecureSkipVerify: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = c.RenameSharedDriveWithOptions(context.Background(), "d-1", "Media_reserved", "")
+		var ce *Error
+		if !errors.As(err, &ce) || ce.Kind != KindConflict || ce.Code != "blacklisted_name" {
+			t.Fatalf("expected KindConflict blacklisted_name on retry, got %v", err)
+		}
+		mu.Lock()
+		gotPatches := patchCalls
+		mu.Unlock()
+		if gotPatches != 1 {
+			t.Fatalf("expected only the 401-rejected first PATCH and zero retried PATCHs, got %d", gotPatches)
+		}
+	})
+}
+
+func TestCreateSharedDriveStrictStorageFallbackPredicate(t *testing.T) {
+	t.Run("storage_405_allows_legacy_fallback", func(t *testing.T) {
+		srv := testnas.New(t)
+		srv.InjectStatus("/proxy/drive/api/v2/storage", http.StatusMethodNotAllowed)
+		defer srv.ClearFaults()
+
+		c := newTestClient(t, srv, testnas.DefaultPassword)
+		d, err := c.CreateSharedDrive(context.Background(), "legacy_405", "")
+		if err != nil {
+			t.Fatalf("expected legacy fallback on storage HTTP 405, got %v", err)
+		}
+		if d.StoragePoolID != "pool-1" {
+			t.Fatalf("expected legacy pool-1, got %q", d.StoragePoolID)
+		}
+	})
+
+	t.Run("wrong_path_and_non_missing_kinds_rejected", func(t *testing.T) {
+		if IsMissingRouteError(&Error{Kind: KindNotFound, Status: http.StatusNotFound, Path: "/api/auth/login"}, storagePath, apiV2Prefix+storagePath) {
+			t.Fatal("login 404 must never match storage missing-route predicate")
+		}
+		if IsMissingRouteError(&Error{Kind: KindUnavailable, Status: http.StatusNotFound, Path: storagePath}, storagePath, apiV2Prefix+storagePath) {
+			t.Fatal("KindUnavailable on 404 must never match missing-route predicate")
+		}
+		if IsMissingRouteError(&Error{Kind: KindContractDrift, Status: http.StatusMethodNotAllowed, Path: storagePath}, storagePath, apiV2Prefix+storagePath) {
+			t.Fatal("KindContractDrift on 405 must never match missing-route predicate")
+		}
+	})
+
+	t.Run("storage_404_mid_body_read_failure_no_fallback_zero_writes", func(t *testing.T) {
+		var postCalls int
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/auth/login":
+				http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "tok", Path: "/"})
+				w.Header().Set("X-CSRF-Token", "csrf-1")
+				w.WriteHeader(http.StatusOK)
+			case "/proxy/drive/api/v1/drives":
+				_ = json.NewEncoder(w).Encode(map[string]any{"drives": []Drive{
+					{ID: "d-1", Name: "Media", Type: "shared", Status: "active", StoragePoolID: "pool-1"},
+				}})
+			case "/proxy/drive/api/v2/storage":
+				w.Header().Set("Content-Length", "1024")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"err":"truncated`))
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						_ = conn.Close()
+					}
+				}
+			case "/proxy/drive/api/v1/shared":
+				postCalls++
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		c, err := New(Config{URL: srv.URL, Username: "u", Password: "p", InsecureSkipVerify: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.CreateSharedDrive(context.Background(), "projects", ""); !IsKind(err, KindUnavailable) {
+			t.Fatalf("expected KindUnavailable on truncated 404 body (no fallback), got %v", err)
+		}
+		if postCalls != 0 {
+			t.Fatalf("expected zero POST /shared writes on truncated storage 404, got %d", postCalls)
+		}
+	})
+
+	t.Run("storage_405_oversized_response_no_fallback_zero_writes", func(t *testing.T) {
+		var postCalls int
+		chunk := strings.Repeat("a", 1<<20)
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/auth/login":
+				http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "tok", Path: "/"})
+				w.Header().Set("X-CSRF-Token", "csrf-1")
+				w.WriteHeader(http.StatusOK)
+			case "/proxy/drive/api/v1/drives":
+				_ = json.NewEncoder(w).Encode(map[string]any{"drives": []Drive{
+					{ID: "d-1", Name: "Media", Type: "shared", Status: "active", StoragePoolID: "pool-1"},
+				}})
+			case "/proxy/drive/api/v2/storage":
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				for i := 0; i < 33; i++ {
+					if _, err := w.Write([]byte(chunk)); err != nil {
+						return
+					}
+				}
+			case "/proxy/drive/api/v1/shared":
+				postCalls++
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		c, err := New(Config{URL: srv.URL, Username: "u", Password: "p", InsecureSkipVerify: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.CreateSharedDrive(context.Background(), "projects", ""); !IsKind(err, KindContractDrift) {
+			t.Fatalf("expected KindContractDrift on oversized 405 body (no fallback), got %v", err)
+		}
+		if postCalls != 0 {
+			t.Fatalf("expected zero POST /shared writes on oversized storage 405, got %d", postCalls)
+		}
+	})
+}

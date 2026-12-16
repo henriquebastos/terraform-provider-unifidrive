@@ -42,7 +42,7 @@ To bring existing NAS shares under management without modifying them:
 
 1. Read `data.unifidrive_drives` to locate each share's UUID.
 2. Add a `resource "unifidrive_shared_drive"` block with the exact current
-   `name` and an `import` block (or run `tofu import`):
+   `name` and a declarative `import` block (or run `tofu import`):
 
    ```hcl
    import {
@@ -55,7 +55,12 @@ To bring existing NAS shares under management without modifying them:
    }
    ```
 
-3. Run `tofu plan` and confirm **0 changes** before making edits.
+3. Run `tofu plan` and confirm it proposes an **import-only** plan (1 to
+   import, 0 to create, 0 to change, 0 to destroy).
+4. Run `tofu apply` to persist the imported resource (and its baseline private
+   TOCTOU digest) into state, then optionally remove the `import` block.
+5. Run `tofu plan -detailed-exitcode` and confirm exit `0` (**0 changes**)
+   before making edits.
 
 Personal drives (`type = "personal"`) are rejected on import and read.
 
@@ -115,7 +120,11 @@ Instead, `Read` keeps the resource in state and distinguishes two cases:
 
 - **Shared drive not found on NAS (`NotFound`):** The tracked ID is absent from
   a valid inventory read and no other drive has the same name.
-  - **Recovery:** If the deletion was intentional, detach it via `removed { lifecycle { destroy = false } }` with `tofu apply -refresh=false` (or `tofu state rm`). If it was restored under a new ID, detach the stale entry and `tofu import` the restored ID.
+  - **Recovery:** If the deletion was intentional, detach it using the
+    multiline `removed` block shown in [section 3](#3-detaching-without-data-loss)
+    (including `from = unifidrive_shared_drive.<name>`) with
+    `tofu apply -refresh=false`, or run `tofu state rm`. If it was restored
+    under a new ID, detach the stale entry and `tofu import` the restored ID.
 - **Shared drive identity mismatch (`IdentityMismatch`):** The tracked ID is
   absent, but another drive with the same name exists under a different ID
   (reported in the diagnostic). The provider refuses to silently adopt the
@@ -161,7 +170,11 @@ store it in Terraform private state during `Read`, `Create`, `ModifyPlan`, and
 - **Legacy states and `-refresh=false`:** Updates fail closed with
   `Missing update precondition digest` if private state does not contain a
   valid digest (for example right after migrating an upstream state file and
-  running `plan -refresh=false`). Run a normal refresh plan first.
+  running `plan -refresh=false`). Because a speculative `tofu plan` only
+  refreshes in memory and does not write updated private state back to
+  `terraform.tfstate`, run `tofu apply -refresh-only` (or
+  `terraform apply -refresh-only`) to persist baseline private digests into
+  state before any `-refresh=false` workflow.
 
 ## 8. Explicit Limits When the State File Itself Is Lost
 

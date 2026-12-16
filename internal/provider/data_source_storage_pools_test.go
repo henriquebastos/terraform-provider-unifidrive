@@ -6,6 +6,9 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
+	"github.com/hashicorp/terraform-plugin-testing/statecheck"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
 )
@@ -69,8 +72,6 @@ func TestStoragePoolsDataSourceAPIKeyAndSession(t *testing.T) {
 						resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "disks.0.rpm", "7200"),
 						resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "disks.0.power_on_hours", "130"),
 						resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "disks.0.smart_test_supported", "true"),
-						resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "disks.0.incompatible_reasons.#", "0"),
-						resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "disks.0.risk_reasons.#", "0"),
 
 						resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "disks.1.slot_id", "2"),
 						resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "disks.1.state", "optimal"),
@@ -84,6 +85,13 @@ func TestStoragePoolsDataSourceAPIKeyAndSession(t *testing.T) {
 						resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "disks.6.slot_id", "7"),
 						resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "disks.6.state", "empty"),
 					),
+					ConfigStateChecks: []statecheck.StateCheck{
+						// Typed empty-list checks fail if lists are null instead of [].
+						statecheck.ExpectKnownValue("data.unifidrive_storage_pools.all", tfjsonpath.New("disks").AtSliceIndex(0).AtMapKey("incompatible_reasons"), knownvalue.ListSizeExact(0)),
+						statecheck.ExpectKnownValue("data.unifidrive_storage_pools.all", tfjsonpath.New("disks").AtSliceIndex(0).AtMapKey("risk_reasons"), knownvalue.ListSizeExact(0)),
+						statecheck.ExpectKnownValue("data.unifidrive_storage_pools.all", tfjsonpath.New("disks").AtSliceIndex(2).AtMapKey("incompatible_reasons"), knownvalue.ListSizeExact(0)),
+						statecheck.ExpectKnownValue("data.unifidrive_storage_pools.all", tfjsonpath.New("disks").AtSliceIndex(2).AtMapKey("risk_reasons"), knownvalue.ListSizeExact(0)),
+					},
 				}},
 			})
 			assertNoMutatingHTTPRequests(t, srv, 0)
@@ -91,70 +99,122 @@ func TestStoragePoolsDataSourceAPIKeyAndSession(t *testing.T) {
 	}
 }
 
-func TestStoragePoolsSortingNullActiveRAIDAndDegraded(t *testing.T) {
-	srv := startNAS(t, testnas.WithStorageOverview(testnas.StorageOverview{
-		Pools: []testnas.StoragePool{
+func TestStoragePoolsSortingNullActiveRAIDScrubbingAndDegraded(t *testing.T) {
+	srv := startNAS(t)
+	// Raw payload exercises:
+	// - pool-1: dataScrubbing.schedule omitted -> data_scrubbing_enabled null; currentLevel whitespace -> active_raid_level null
+	// - pool-2: dataScrubbing.schedule.enabled explicit null -> data_scrubbing_enabled null; currentLevel "Unknown" -> active_raid_level null
+	// - pool-3: dataScrubbing.schedule.enabled explicit false -> false; raidGroups empty -> typed empty list []
+	// - pool-4: dataScrubbing.schedule.enabled explicit true -> true; preferLevel "UNKNOWN", configLevel "   " -> null
+	srv.InjectRawBody("/proxy/drive/api/v2/storage", http.StatusOK, `{
+		"pools": [
 			{
-				ID:          "pool-b",
-				Number:      2,
-				Status:      "degraded",
-				DataStatus:  "degraded",
-				Capacity:    1000,
-				Usage:       200,
-				PreferLevel: "raid5",
-				// No active RAID group -> active_raid_level must be null (NEVER conflated with preferLevel).
-				RAIDGroups: []testnas.RAIDGroup{},
+				"id": "pool-4",
+				"number": 4,
+				"status": "fullyOperational",
+				"dataStatus": "fullyOperational",
+				"capacity": 4000,
+				"usage": 500,
+				"preferLevel": "UNKNOWN",
+				"activeRaidGroupId": "rg-4",
+				"dataScrubbing": {"status": "running", "schedule": {"enabled": true}},
+				"raidGroups": [{
+					"id": "rg-4", "number": 1, "configLevel": "   ", "currentLevel": "raid1",
+					"currentProtection": 1, "expectedProtection": 1
+				}]
 			},
 			{
-				ID:                "pool-a",
-				Number:            1,
-				Status:            "fullyOperational",
-				DataStatus:        "fullyOperational",
-				Capacity:          4000,
-				Usage:             1000,
-				PreferLevel:       "raid5",
-				ActiveRAIDGroupID: "rg-1",
-				RAIDGroups: []testnas.RAIDGroup{
-					{
-						ID:                 "rg-1",
-						Number:             1,
-						ConfigLevel:        "raid5",
-						CurrentLevel:       "", // unknown active RAID level -> null
-						CurrentProtection:  0,
-						ExpectedProtection: 1,
-					},
-				},
+				"id": "pool-3",
+				"number": 3,
+				"status": "degraded",
+				"dataStatus": "degraded",
+				"capacity": 1000,
+				"usage": 200,
+				"preferLevel": "raid5",
+				"dataScrubbing": {"status": "idle", "schedule": {"enabled": false}},
+				"raidGroups": []
 			},
-		},
-		Disks: []testnas.StorageDisk{
-			{SlotID: "nvme0", State: "optimal"},
-			{SlotID: "10", State: "empty"},
-			{SlotID: "2", State: "optimal"},
-			{SlotID: "1", State: "optimal"},
-		},
-	}))
+			{
+				"id": "pool-2",
+				"number": 2,
+				"status": "fullyOperational",
+				"dataStatus": "fullyOperational",
+				"capacity": 4000,
+				"usage": 1000,
+				"preferLevel": "raid5",
+				"activeRaidGroupId": "rg-2",
+				"dataScrubbing": {"status": "idle", "schedule": {"enabled": null}},
+				"raidGroups": [{
+					"id": "rg-2", "number": 1, "configLevel": "raid5", "currentLevel": "Unknown",
+					"currentProtection": 1, "expectedProtection": 1
+				}]
+			},
+			{
+				"id": "pool-1",
+				"number": 1,
+				"status": "fullyOperational",
+				"dataStatus": "fullyOperational",
+				"capacity": 4000,
+				"usage": 1000,
+				"preferLevel": "raid5",
+				"activeRaidGroupId": "rg-1",
+				"dataScrubbing": {"status": "idle"},
+				"raidGroups": [{
+					"id": "rg-1", "number": 1, "configLevel": "raid5", "currentLevel": "   ",
+					"currentProtection": 0, "expectedProtection": 1
+				}]
+			}
+		],
+		"disks": [
+			{"slotId": "nvme0", "state": "optimal"},
+			{"slotId": "10", "state": "empty"},
+			{"slotId": "2", "state": "optimal"},
+			{"slotId": "1", "state": "optimal"}
+		]
+	}`)
+	defer srv.ClearFaults()
 
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
 		Steps: []resource.TestStep{{
 			Config: providerConfigAPIKey(srv) + `data "unifidrive_storage_pools" "all" {}`,
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.#", "2"),
-				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.0.id", "pool-a"),
+				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.#", "4"),
+
+				// pool-1: whitespace active RAID -> null; omitted schedule -> data_scrubbing_enabled null; degraded protection
+				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.0.id", "pool-1"),
 				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.0.configured_raid_level", "raid5"),
 				resource.TestCheckNoResourceAttr("data.unifidrive_storage_pools.all", "pools.0.active_raid_level"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_storage_pools.all", "pools.0.raid_groups.0.current_level"),
+				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.0.data_scrubbing_status", "idle"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_storage_pools.all", "pools.0.data_scrubbing_enabled"),
 				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.0.is_degraded", "true"),
 				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.0.is_operational", "false"),
-				resource.TestCheckNoResourceAttr("data.unifidrive_storage_pools.all", "pools.0.data_scrubbing_status"),
-				resource.TestCheckNoResourceAttr("data.unifidrive_storage_pools.all", "pools.0.data_scrubbing_enabled"),
 
-				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.1.id", "pool-b"),
+				// pool-2: "Unknown" active RAID -> null; explicit JSON null schedule.enabled -> null
+				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.1.id", "pool-2"),
 				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.1.configured_raid_level", "raid5"),
 				resource.TestCheckNoResourceAttr("data.unifidrive_storage_pools.all", "pools.1.active_raid_level"),
-				resource.TestCheckNoResourceAttr("data.unifidrive_storage_pools.all", "pools.1.current_protection"),
-				resource.TestCheckNoResourceAttr("data.unifidrive_storage_pools.all", "pools.1.expected_protection"),
-				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.1.is_degraded", "true"),
-				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.1.is_operational", "false"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_storage_pools.all", "pools.1.raid_groups.0.current_level"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_storage_pools.all", "pools.1.data_scrubbing_enabled"),
+
+				// pool-3: empty raid_groups -> null active RAID & protections; explicit false schedule.enabled
+				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.2.id", "pool-3"),
+				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.2.configured_raid_level", "raid5"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_storage_pools.all", "pools.2.active_raid_level"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_storage_pools.all", "pools.2.current_protection"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_storage_pools.all", "pools.2.expected_protection"),
+				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.2.data_scrubbing_enabled", "false"),
+				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.2.is_degraded", "true"),
+				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.2.is_operational", "false"),
+
+				// pool-4: "UNKNOWN" preferred & whitespace config -> null; active raid1 preserved; explicit true schedule.enabled
+				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.3.id", "pool-4"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_storage_pools.all", "pools.3.preferred_raid_level"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_storage_pools.all", "pools.3.configured_raid_level"),
+				resource.TestCheckNoResourceAttr("data.unifidrive_storage_pools.all", "pools.3.raid_groups.0.config_level"),
+				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.3.active_raid_level", "raid1"),
+				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "pools.3.data_scrubbing_enabled", "true"),
 
 				// Numeric slots sorted numerically before lexical slots: 1, 2, 10, nvme0.
 				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "disks.0.slot_id", "1"),
@@ -162,6 +222,11 @@ func TestStoragePoolsSortingNullActiveRAIDAndDegraded(t *testing.T) {
 				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "disks.2.slot_id", "10"),
 				resource.TestCheckResourceAttr("data.unifidrive_storage_pools.all", "disks.3.slot_id", "nvme0"),
 			),
+			ConfigStateChecks: []statecheck.StateCheck{
+				statecheck.ExpectKnownValue("data.unifidrive_storage_pools.all", tfjsonpath.New("pools").AtSliceIndex(2).AtMapKey("raid_groups"), knownvalue.ListSizeExact(0)),
+				statecheck.ExpectKnownValue("data.unifidrive_storage_pools.all", tfjsonpath.New("disks").AtSliceIndex(0).AtMapKey("incompatible_reasons"), knownvalue.ListSizeExact(0)),
+				statecheck.ExpectKnownValue("data.unifidrive_storage_pools.all", tfjsonpath.New("disks").AtSliceIndex(0).AtMapKey("risk_reasons"), knownvalue.ListSizeExact(0)),
+			},
 		}},
 	})
 }

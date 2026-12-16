@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
@@ -680,5 +681,156 @@ func TestSharedDriveLiveBlacklistCreateAndRename(t *testing.T) {
 				Check:  createsOnly(srv, "projects"),
 			}},
 		})
+	})
+
+	// Blocker #1 & #5: Known name is validated against live blacklist even when
+	// storage_pool_id is unknown at plan time, and the raw proposed name is
+	// omitted from the rejection diagnostic.
+	t.Run("unknown_pool_still_rejects_blacklisted_name_without_echoing_name", func(t *testing.T) {
+		ctx := context.Background()
+		const sensitiveName = "sensitive_marker_name_77"
+		srv := startNAS(t, testnas.WithBlacklist([]string{sensitiveName}))
+		ps := configuredProtoServer(t, srv)
+		typ := protoSharedDriveType(t, ps)
+
+		nullPrior := mustDynamicValue(t, typ, tftypes.NewValue(typ, nil))
+		cfgVal := tftypes.NewValue(typ, map[string]tftypes.Value{
+			"id":                       tftypes.NewValue(tftypes.String, nil),
+			"name":                     tftypes.NewValue(tftypes.String, sensitiveName),
+			"allow_rename":             tftypes.NewValue(tftypes.Bool, nil),
+			"type":                     tftypes.NewValue(tftypes.String, nil),
+			"status":                   tftypes.NewValue(tftypes.String, nil),
+			"nfs_isolated":             tftypes.NewValue(tftypes.Bool, nil),
+			"quota":                    tftypes.NewValue(tftypes.Number, nil),
+			"observed_quota_bytes":     tftypes.NewValue(tftypes.Number, nil),
+			"observed_quota_unlimited": tftypes.NewValue(tftypes.Bool, nil),
+			"observed_quota_known":     tftypes.NewValue(tftypes.Bool, nil),
+			"encryption_status":        tftypes.NewValue(tftypes.String, nil),
+			"snapshot_enabled":         tftypes.NewValue(tftypes.Bool, nil),
+			"remote_backup_enabled":    tftypes.NewValue(tftypes.Bool, nil),
+			"storage_pool_id":          tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+		})
+		proposedVal := tftypes.NewValue(typ, map[string]tftypes.Value{
+			"id":                       tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+			"name":                     tftypes.NewValue(tftypes.String, sensitiveName),
+			"allow_rename":             tftypes.NewValue(tftypes.Bool, false),
+			"type":                     tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+			"status":                   tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+			"nfs_isolated":             tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+			"quota":                    tftypes.NewValue(tftypes.Number, tftypes.UnknownValue),
+			"observed_quota_bytes":     tftypes.NewValue(tftypes.Number, tftypes.UnknownValue),
+			"observed_quota_unlimited": tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+			"observed_quota_known":     tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+			"encryption_status":        tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+			"snapshot_enabled":         tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+			"remote_backup_enabled":    tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+			"storage_pool_id":          tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+		})
+
+		since := len(srv.Requests())
+		resp, err := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+			TypeName:         "unifidrive_shared_drive",
+			PriorState:       nullPrior,
+			ProposedNewState: mustDynamicValue(t, typ, proposedVal),
+			Config:           mustDynamicValue(t, typ, cfgVal),
+		})
+		if err != nil {
+			t.Fatalf("PlanResourceChange rpc err: %v", err)
+		}
+		if !diagHasErrorContaining(resp.Diagnostics, "Reserved shared drive name") {
+			t.Fatalf("expected Reserved shared drive name diagnostic, got: %+v", resp.Diagnostics)
+		}
+		for _, d := range resp.Diagnostics {
+			if strings.Contains(d.Summary+d.Detail, sensitiveName) {
+				t.Fatalf("blacklist diagnostic echoed proposed drive name %q: %s: %s", sensitiveName, d.Summary, d.Detail)
+			}
+		}
+		assertNoMutatingHTTPRequests(t, srv, since)
+	})
+
+	// Blocker #11: Direct protocol apply tests prove Create and rename Update
+	// enforce live blacklist changes occurring after a valid plan with zero writes.
+	t.Run("apply_time_blacklist_enforced_on_create_and_rename", func(t *testing.T) {
+		ctx := context.Background()
+		const lateReserved = "late_blacklisted_share"
+		srv := startNAS(t)
+		ps := configuredProtoServer(t, srv)
+		typ := protoSharedDriveType(t, ps)
+
+		// First confirm plan succeeds while name is NOT blacklisted.
+		nullPrior := mustDynamicValue(t, typ, tftypes.NewValue(typ, nil))
+		createPlanned := mustDynamicValue(t, typ, protoSharedDriveVal(typ, "", lateReserved, false))
+		planResp, err := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+			TypeName:         "unifidrive_shared_drive",
+			PriorState:       nullPrior,
+			ProposedNewState: createPlanned,
+			Config:           createPlanned,
+		})
+		if err != nil {
+			t.Fatalf("PlanResourceChange(create) rpc err: %v", err)
+		}
+		for _, d := range planResp.Diagnostics {
+			if d.Severity == tfprotov6.DiagnosticSeverityError {
+				t.Fatalf("unexpected create plan error before blacklist change: %s: %s", d.Summary, d.Detail)
+			}
+		}
+
+		// Now mutate NAS blacklist before ApplyResourceChange(Create).
+		srv.InjectRawBody("/proxy/drive/api/v1/blacklist", http.StatusOK,
+			`{"type":"single","err":null,"data":["`+lateReserved+`"]}`)
+		defer srv.ClearFaults()
+
+		since := len(srv.Requests())
+		applyCreateResp, err := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+			TypeName:     "unifidrive_shared_drive",
+			PriorState:   nullPrior,
+			PlannedState: planResp.PlannedState,
+			Config:       createPlanned,
+		})
+		if err != nil {
+			t.Fatalf("ApplyResourceChange(create) rpc err: %v", err)
+		}
+		if !diagHasErrorContaining(applyCreateResp.Diagnostics, "Reserved shared drive name") {
+			t.Fatalf("expected apply-time Reserved shared drive name error on Create, got: %+v", applyCreateResp.Diagnostics)
+		}
+		for _, d := range applyCreateResp.Diagnostics {
+			if strings.Contains(d.Summary+d.Detail, lateReserved) {
+				t.Fatalf("apply-time blacklist diagnostic echoed proposed name %q: %s: %s", lateReserved, d.Summary, d.Detail)
+			}
+		}
+		assertNoMutatingHTTPRequests(t, srv, since)
+		if len(srv.CreatedNames()) != 0 {
+			t.Fatalf("expected zero creations, got %v", srv.CreatedNames())
+		}
+
+		// Now test rename Update with a valid prior digest after blacklist mutates.
+		digest := liveDriveDigest(t, srv, "d-media")
+		prior := mustDynamicValue(t, typ, protoSharedDriveVal(typ, "d-media", "Media", true))
+		plannedRename := mustDynamicValue(t, typ, protoSharedDriveVal(typ, "d-media", lateReserved, true))
+		priv := protoPrivateMap(t, map[string]any{privateKeyDriveDigest: digest})
+
+		since = len(srv.Requests())
+		applyRenameResp, err := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+			TypeName:       "unifidrive_shared_drive",
+			PriorState:     prior,
+			PlannedState:   plannedRename,
+			Config:         plannedRename,
+			PlannedPrivate: priv,
+		})
+		if err != nil {
+			t.Fatalf("ApplyResourceChange(rename) rpc err: %v", err)
+		}
+		if !diagHasErrorContaining(applyRenameResp.Diagnostics, "Reserved shared drive name") {
+			t.Fatalf("expected apply-time Reserved shared drive name error on Rename, got: %+v", applyRenameResp.Diagnostics)
+		}
+		for _, d := range applyRenameResp.Diagnostics {
+			if strings.Contains(d.Summary+d.Detail, lateReserved) {
+				t.Fatalf("apply-time rename blacklist diagnostic echoed proposed name %q: %s: %s", lateReserved, d.Summary, d.Detail)
+			}
+		}
+		assertNoMutatingHTTPRequests(t, srv, since)
+		if len(srv.Renames()) != 0 {
+			t.Fatalf("expected zero renames, got %v", srv.Renames())
+		}
 	})
 }

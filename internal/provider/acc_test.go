@@ -7,16 +7,29 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 )
 
-// TestAccDrivesDataSource runs against a real NAS, read-only. It is skipped
-// unless TF_ACC=1 and UNIFIDRIVE_URL (plus UNIFIDRIVE_USERNAME,
-// UNIFIDRIVE_PASSWORD and, if needed, UNIFIDRIVE_CA_CERT_FILE or
-// UNIFIDRIVE_INSECURE_SKIP_VERIFY) are set. It never writes to the NAS.
-func TestAccDrivesDataSource(t *testing.T) {
-	if os.Getenv("TF_ACC") == "" {
-		t.Skip("acceptance test: set TF_ACC=1 to run it against a real NAS")
+func sessionAccDrivesSkipReason(getenv func(string) string) string {
+	if getenv("TF_ACC") != "1" {
+		return "acceptance test: set TF_ACC=1 to run against a real NAS"
 	}
-	if os.Getenv(envURL) == "" {
-		t.Skip("acceptance test: " + envURL + " is not set")
+	if getenv(envURL) == "" {
+		return "acceptance test: " + envURL + " is not set"
+	}
+	if getenv(envAPIKey) != "" {
+		return "session acceptance test: skipped when " + envAPIKey + " is set (Drive v1 requires local session credentials)"
+	}
+	if getenv(envUsername) == "" || getenv(envPassword) == "" {
+		return "session acceptance test: " + envUsername + " and " + envPassword + " must be set"
+	}
+	return ""
+}
+
+// TestAccDrivesDataSource runs against a real NAS, read-only, using local
+// session credentials. It is skipped unless TF_ACC=1, UNIFIDRIVE_URL,
+// UNIFIDRIVE_USERNAME, and UNIFIDRIVE_PASSWORD are set (and UNIFIDRIVE_API_KEY
+// is unset). It never writes to the NAS.
+func TestAccDrivesDataSource(t *testing.T) {
+	if reason := sessionAccDrivesSkipReason(os.Getenv); reason != "" {
+		t.Skip(reason)
 	}
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),

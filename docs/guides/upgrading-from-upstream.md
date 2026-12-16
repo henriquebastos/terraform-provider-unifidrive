@@ -51,25 +51,35 @@ terraform state replace-provider \
 *(If your upstream state recorded `registry.opentofu.org/kdtheory/unifidrive`,
 substitute that as the source address.)*
 
-## 3. Run a Normal Refresh Plan (Zero Diff)
+## 3. Verify Zero Diff and Persist Baseline Private Digests
 
-Run a standard plan with refresh enabled:
+First, verify zero drift with a standard refresh plan:
 
 ```shell
 tofu plan -detailed-exitcode
 ```
 
-What happens on this first refresh:
+Confirm exit `0` (**no changes**): all new attributes added by this fork
+(`observed_quota_bytes`, `observed_quota_unlimited`, `observed_quota_known`,
+`snapshot_enabled`, `remote_backup_enabled`, `allow_client_removal`) are
+additive Schema v0 fields that populate cleanly on refresh.
 
-- **Zero resource changes (`exit 0`):** All new attributes added by this fork
-  (`observed_quota_bytes`, `observed_quota_unlimited`, `observed_quota_known`,
-  `snapshot_enabled`, `remote_backup_enabled`, `allow_client_removal`) are
-  additive Schema v0 fields that populate cleanly on refresh.
-- **TOCTOU baseline established:** The first normal refresh writes the private
-  SHA-256 precondition digests (`drive_digest` / `nfs_digest`) into state.
-  Do **not** skip this step with `-refresh=false` before applying updates—an
-  update planned with `-refresh=false` against a legacy state lacking a private
-  digest intentionally fails closed with `Missing update precondition digest`.
+Next, persist the refreshed observations and private SHA-256 TOCTOU digests
+(`drive_digest` / `nfs_digest`) into your state file:
+
+```shell
+tofu apply -refresh-only
+```
+
+*(With Terraform, run `terraform apply -refresh-only`.)*
+
+**Why `apply -refresh-only` matters:** A speculative `tofu plan` refreshes in
+memory only and does not persist private state back to `terraform.tfstate`.
+Persisting the baseline digests ensures that any later `-refresh=false` plan or
+update carries a valid precondition digest rather than failing closed with
+`Missing update precondition digest`. (In a normal `tofu plan -out=tfplan` ->
+`tofu apply tfplan` workflow with refresh enabled, the saved plan also carries
+the refreshed digest forward for that apply.)
 
 ## 4. `quota` Attribute Deprecation
 

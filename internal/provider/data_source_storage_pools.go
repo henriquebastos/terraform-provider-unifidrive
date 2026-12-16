@@ -292,8 +292,8 @@ func (d *storagePoolsDataSource) Read(ctx context.Context, _ datasource.ReadRequ
 			rgModels = append(rgModels, raidGroupModel{
 				ID:                       types.StringValue(rg.ID),
 				Number:                   types.Int64Value(int64(rg.Number)),
-				ConfigLevel:              stringValueOrNull(rg.ConfigLevel),
-				CurrentLevel:             stringValueOrNull(rg.CurrentLevel),
+				ConfigLevel:              raidLevelOrNull(rg.ConfigLevel),
+				CurrentLevel:             raidLevelOrNull(rg.CurrentLevel),
 				CurrentProtection:        types.Int64Value(int64(rg.CurrentProtection)),
 				ExpectedProtection:       types.Int64Value(int64(rg.ExpectedProtection)),
 				Progress:                 types.Float64Value(rg.Progress),
@@ -314,7 +314,9 @@ func (d *storagePoolsDataSource) Read(ctx context.Context, _ datasource.ReadRequ
 		scrubEnabled := types.BoolNull()
 		if p.DataScrubbing != nil {
 			scrubStatus = stringValueOrNull(p.DataScrubbing.Status)
-			scrubEnabled = types.BoolValue(p.DataScrubbing.Schedule.Enabled)
+			if p.DataScrubbing.Schedule != nil {
+				scrubEnabled = boolPtrValueOrNull(p.DataScrubbing.Schedule.Enabled)
+			}
 		}
 
 		poolModels = append(poolModels, storagePoolModel{
@@ -327,9 +329,9 @@ func (d *storagePoolsDataSource) Read(ctx context.Context, _ datasource.ReadRequ
 			TotalBytes:           types.Int64Value(p.Capacity),
 			UsedBytes:            types.Int64Value(p.Usage),
 			AvailableBytes:       types.Int64Value(p.AvailableBytes()),
-			PreferredRAIDLevel:   stringValueOrNull(p.PreferLevel),
-			ConfiguredRAIDLevel:  stringValueOrNull(p.ConfiguredRAIDLevel()),
-			ActiveRAIDLevel:      stringValueOrNull(p.ActiveRAIDLevel()),
+			PreferredRAIDLevel:   raidLevelOrNull(p.PreferLevel),
+			ConfiguredRAIDLevel:  raidLevelOrNull(p.ConfiguredRAIDLevel()),
+			ActiveRAIDLevel:      raidLevelOrNull(p.ActiveRAIDLevel()),
 			CurrentProtection:    curProt,
 			ExpectedProtection:   expProt,
 			IsDegraded:           types.BoolValue(p.IsDegraded()),
@@ -383,6 +385,14 @@ func (d *storagePoolsDataSource) Read(ctx context.Context, _ datasource.ReadRequ
 		Disks: diskModels,
 	}
 	r.Diagnostics.Append(r.State.Set(ctx, &m)...)
+}
+
+func raidLevelOrNull(s string) types.String {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || strings.EqualFold(trimmed, "unknown") {
+		return types.StringNull()
+	}
+	return types.StringValue(trimmed)
 }
 
 func compareSlotIDs(a, b string) bool {

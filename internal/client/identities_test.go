@@ -303,4 +303,23 @@ func TestIdentitiesFailClosedEnvelopeValidation(t *testing.T) {
 			}
 		})
 	}
+
+	// Failed UniFi Users envelopes must never echo personal names, usernames,
+	// emails, or tokens from untrusted server msg fields.
+	srv := testnas.New(t)
+	srv.InjectRawBody("/proxy/users/api/v2/users", http.StatusOK,
+		`{"code":5001,"codeS":"ERR_DENIED","msg":"denied for Jane Q. Private (jprivate, jane@private.example) token=secret-tok-99","data":[]}`)
+	c, err := New(Config{URL: srv.URL(), APIKey: testnas.DefaultAPIKey, CAPEM: srv.CAPEM()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.ListUsers(context.Background())
+	if !IsKind(err, KindContractDrift) {
+		t.Fatalf("expected KindContractDrift, got %v", err)
+	}
+	for _, forbidden := range []string{"Jane Q. Private", "jprivate", "jane@private.example", "secret-tok-99"} {
+		if strings.Contains(err.Error(), forbidden) {
+			t.Fatalf("identity envelope error leaked %q: %v", forbidden, err)
+		}
+	}
 }

@@ -500,6 +500,16 @@ func (c *Client) RenameSharedDriveWithOptions(ctx context.Context, id, newName, 
 		}
 
 		seenGen := c.currentSessionGen()
+		if blErr := c.checkLiveBlacklist(ctx, newName, "/shared"); blErr != nil {
+			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(blErr) {
+				if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
+					return loginErr
+				}
+				continue
+			}
+			return blErr
+		}
+
 		patchPath := "/shared/" + url.PathEscape(current.Name)
 		if err := c.call(ctx, http.MethodPatch, patchPath, map[string]string{"name": newName}, nil); err != nil {
 			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(err) {
@@ -677,11 +687,12 @@ func PlanCreateSharedDriveWithPools(ds []Drive, pools []StoragePool, name, pool 
 	return pool, template, nil
 }
 
-// isMissingStorageRouteError reports whether err is a confirmed route-absent
-// response (HTTP 404 or 405) originating specifically from the v2/storage
-// endpoint. Login errors, 5xx errors (including 501), auth failures, and
-// contract drift never trigger legacy fallback.
-func isMissingStorageRouteError(err error) bool {
+// IsMissingRouteError reports whether err is a confirmed route-absent response
+// (HTTP 404 with KindNotFound or HTTP 405 with KindUnsupported) originating
+// specifically from one of allowedPaths. Mid-body read errors (KindUnavailable),
+// oversized/malformed responses (KindContractDrift), 5xx, auth failures, and
+// errors from other paths (such as /api/auth/login) always return false.
+func IsMissingRouteError(err error, allowedPaths ...string) bool {
 	if err == nil {
 		return false
 	}
@@ -689,10 +700,47 @@ func isMissingStorageRouteError(err error) bool {
 	if !errors.As(err, &ce) {
 		return false
 	}
-	if ce.Path != storagePath && ce.Path != apiV2Prefix+storagePath {
+	validMissing := (ce.Status == http.StatusNotFound && ce.Kind == KindNotFound) ||
+		(ce.Status == http.StatusMethodNotAllowed && ce.Kind == KindUnsupported)
+	if !validMissing {
 		return false
 	}
-	return ce.Status == http.StatusNotFound || ce.Status == http.StatusMethodNotAllowed
+	for _, p := range allowedPaths {
+		if ce.Path == p {
+			return true
+		}
+	}
+	return false
+}
+
+// isMissingStorageRouteError reports whether err is a confirmed route-absent
+// response (HTTP 404 or 405) originating specifically from the v2/storage
+// endpoint. Login errors, mid-body read failures, oversized responses, 5xx
+// errors (including 501), auth failures, and contract drift never trigger
+// legacy fallback.
+func isMissingStorageRouteError(err error) bool {
+	return IsMissingRouteError(err, storagePath, apiV2Prefix+storagePath)
+}
+
+func (c *Client) checkLiveBlacklist(ctx context.Context, name, actionPath string) error {
+	blacklist, err := c.GetBlacklist(ctx)
+	if err != nil {
+		if IsMissingRouteError(err, "/blacklist", apiV1Prefix+"/blacklist") {
+			return nil
+		}
+		return err
+	}
+	for _, reserved := range blacklist {
+		if strings.EqualFold(reserved, name) {
+			return &Error{
+				Kind:    KindConflict,
+				Code:    "blacklisted_name",
+				Path:    actionPath,
+				Message: "proposed shared drive name is reserved by the NAS blacklist (GET /proxy/drive/api/v1/blacklist)",
+			}
+		}
+	}
+	return nil
 }
 
 // CreateSharedDrive creates an empty shared drive under createDriveMu, then
@@ -735,13 +783,22 @@ func (c *Client) CreateSharedDrive(ctx context.Context, name, pool string) (Driv
 		if err != nil {
 			return Drive{}, err
 		}
+		seenGen := c.currentSessionGen()
+		if blErr := c.checkLiveBlacklist(ctx, name, "/shared"); blErr != nil {
+			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(blErr) {
+				if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
+					return Drive{}, loginErr
+				}
+				continue
+			}
+			return Drive{}, blErr
+		}
 		body := createBody{
 			Name: name, StoragePoolID: chosenPool, Quota: -1,
 			Members: []string{}, Groups: []string{}, Security: "none",
 			DataSync: template.DataSync, RecordSize: template.RecordSize,
 			CompressionLevel: template.CompressionLevel, Deduplication: template.Deduplication,
 		}
-		seenGen := c.currentSessionGen()
 		if err := c.call(ctx, http.MethodPost, "/shared", body, nil); err != nil {
 			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(err) {
 				if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {

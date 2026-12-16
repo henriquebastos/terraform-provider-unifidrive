@@ -93,7 +93,7 @@ func (d *systemDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 		descCapStatus     = "Capability status (`observable`, `manageable`, `requires_session_auth`, or `unverified`)."
 		descCapObservable = "Whether this domain can be read under the active authentication mode."
 		descCapManageable = "Whether this domain supports managed Terraform resources under the active authentication mode."
-		descCapBasis      = "Verification basis for this domain (`hardware_verified`, `simulated`, or `unverified`)."
+		descCapBasis      = "Verification basis for this domain under the active auth mode (`hardware_verified`, `inferred`, `simulated`, or `unverified`)."
 		descCapReason     = "Factual explanation for the reported capability status."
 	)
 	str := func(desc string) schema.StringAttribute {
@@ -222,7 +222,7 @@ func (d *systemDataSource) Read(ctx context.Context, _ datasource.ReadRequest, r
 
 	capModels := make(map[string]systemCapabilityModel, len(caps.Domains))
 	for domainName, dom := range caps.Domains {
-		capModels[domainName] = capabilityModelFromDomain(domainName, dom)
+		capModels[domainName] = capabilityModelFromDomain(caps.AuthMode, domainName, dom)
 	}
 
 	m := systemDataSourceModel{
@@ -246,26 +246,36 @@ func (d *systemDataSource) Read(ctx context.Context, _ datasource.ReadRequest, r
 	r.Diagnostics.Append(r.State.Set(ctx, &m)...)
 }
 
-func capabilityModelFromDomain(name string, dom client.DomainCapability) systemCapabilityModel {
+func capabilityModelFromDomain(mode client.AuthMode, name string, dom client.DomainCapability) systemCapabilityModel {
 	observable := dom.Status == client.CapabilityObservable || dom.Status == client.CapabilityManageable
 	manageable := dom.Status == client.CapabilityManageable
 	return systemCapabilityModel{
 		Status:            types.StringValue(string(dom.Status)),
 		Observable:        types.BoolValue(observable),
 		Manageable:        types.BoolValue(manageable),
-		VerificationBasis: types.StringValue(verificationBasisForDomain(name, dom.Status)),
+		VerificationBasis: types.StringValue(verificationBasisForDomain(mode, name, dom.Status)),
 		Reason:            types.StringValue(dom.Note),
 	}
 }
 
-func verificationBasisForDomain(name string, status client.CapabilityStatus) string {
-	switch name {
-	case "system_info", "storage_pools", "identities", "blacklist":
-		return "hardware_verified"
-	case "drives", "shared_drives", "nfs":
-		if status == client.CapabilityRequiresSessionAuth {
+func verificationBasisForDomain(mode client.AuthMode, name string, status client.CapabilityStatus) string {
+	if mode == client.AuthModeAPIKey {
+		switch name {
+		case "system_info", "storage_pools", "identities", "blacklist":
 			return "hardware_verified"
+		case "drives", "nfs":
+			if status == client.CapabilityRequiresSessionAuth {
+				return "hardware_verified"
+			}
+			return "inferred"
+		case "shared_drives":
+			return "inferred"
+		default:
+			return "unverified"
 		}
+	}
+	switch name {
+	case "system_info", "storage_pools", "identities", "blacklist", "drives", "shared_drives", "nfs":
 		return "simulated"
 	default:
 		return "unverified"

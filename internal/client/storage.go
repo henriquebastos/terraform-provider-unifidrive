@@ -53,17 +53,19 @@ type RAIDGroup struct {
 }
 
 // DataScrubbingSchedule mirrors dataScrubbing.schedule on a StoragePool.
+// Enabled is a pointer so omitted/null JSON values remain distinguishable from
+// an explicit false.
 type DataScrubbingSchedule struct {
-	Enabled bool `json:"enabled"`
+	Enabled *bool `json:"enabled,omitempty"`
 }
 
 // DataScrubbing mirrors dataScrubbing on a StoragePool.
 type DataScrubbing struct {
-	Status      string                `json:"status"`
-	Estimate    json.RawMessage       `json:"estimate,omitempty"`
-	LastTaskRun json.RawMessage       `json:"lastTaskRun,omitempty"`
-	NextRun     json.RawMessage       `json:"nextRun,omitempty"`
-	Schedule    DataScrubbingSchedule `json:"schedule"`
+	Status      string                 `json:"status"`
+	Estimate    json.RawMessage        `json:"estimate,omitempty"`
+	LastTaskRun json.RawMessage        `json:"lastTaskRun,omitempty"`
+	NextRun     json.RawMessage        `json:"nextRun,omitempty"`
+	Schedule    *DataScrubbingSchedule `json:"schedule,omitempty"`
 }
 
 // StorageDisk mirrors one drive bay entry in GET /proxy/drive/api/v2/storage.

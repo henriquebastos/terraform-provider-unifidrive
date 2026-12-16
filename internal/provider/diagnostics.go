@@ -111,6 +111,13 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 
 	msg := redactDiagText(ce.Message, dctx.Secrets...)
 	detail := redactDiagText(ce.Detail, dctx.Secrets...)
+	if isIdentityResource(dctx.ResourceType) && ce.Status > 0 {
+		// Suppress arbitrary server-originated error prose on UniFi Users
+		// endpoints so personal names, usernames, emails, or echoed credentials
+		// from failed responses never leak into diagnostics.
+		msg = ""
+		detail = ""
+	}
 	resType := dctx.ResourceType
 	if resType == "" {
 		resType = "unifidrive_shared_drive"
@@ -145,20 +152,12 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 			}
 			return "Shared drive not found on NAS", b.String()
 		}
-		if ce.Status == 0 {
+		if ce.Status == 0 && ce.Code == "not_found" {
 			switch dctx.ResourceType {
 			case "unifidrive_user":
-				detailText := msg
-				if detailText == "" {
-					detailText = "No UniFi OS user matched the requested lookup."
-				}
-				return "UniFi OS user not found", detailText + " Inspect available users with `data.unifidrive_identities`."
+				return "UniFi OS user not found", "No UniFi OS user matched the requested lookup. Inspect available users with `data.unifidrive_identities`."
 			case "unifidrive_group":
-				detailText := msg
-				if detailText == "" {
-					detailText = "No UniFi OS user group matched the requested lookup."
-				}
-				return "UniFi OS user group not found", detailText + " Inspect available groups with `data.unifidrive_identities`."
+				return "UniFi OS user group not found", "No UniFi OS user group matched the requested lookup. Inspect available groups with `data.unifidrive_identities`."
 			default:
 				if msg != "" {
 					return "UniFi Drive object not found", msg
@@ -331,13 +330,17 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 		return "Ambiguous write result on UniFi Drive NAS", b.String()
 
 	case client.KindConflict:
+		if ce.Code == "blacklisted_name" {
+			return "Reserved shared drive name",
+				"The proposed shared drive name is reserved by the NAS blacklist (GET /proxy/drive/api/v1/blacklist) and cannot be used."
+		}
 		summary := "UniFi Drive conflict"
 		switch {
 		case dctx.Action == "create shared drive":
 			summary = "Creation rejected"
-		case dctx.ResourceType == "unifidrive_user":
+		case dctx.ResourceType == "unifidrive_user" && ce.Status == 0 && ce.Code == "ambiguous_username":
 			summary = "Ambiguous UniFi OS user lookup"
-		case dctx.ResourceType == "unifidrive_group":
+		case dctx.ResourceType == "unifidrive_group" && ce.Status == 0 && ce.Code == "ambiguous_group_name":
 			summary = "Ambiguous UniFi OS user group lookup"
 		}
 		var b strings.Builder
@@ -370,6 +373,15 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 			summary = fmt.Sprintf("Unable to %s", dctx.Action)
 		}
 		return summary, joinNonEmpty(msg, detail, redactDiagText(ce.Error(), dctx.Secrets...))
+	}
+}
+
+func isIdentityResource(resType string) bool {
+	switch resType {
+	case "unifidrive_identities", "unifidrive_user", "unifidrive_group":
+		return true
+	default:
+		return false
 	}
 }
 

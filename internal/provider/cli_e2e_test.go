@@ -376,8 +376,10 @@ resource "unifidrive_nfs_clients" "all" {
 		}
 		assertNoMutatingHTTPRequests(t, srv, since)
 
-		// Now run normal refresh plan -> mutate NAS -> apply plan: must abort on TOCTOU.
-		h.mustRun("plan", "-out=safe.tfplan")
+		// Now persist baseline digests with apply -refresh-only and prove a
+		// subsequent separate plan -refresh=false succeeds AND still aborts on TOCTOU.
+		h.mustRun("apply", "-refresh-only", "-auto-approve")
+		h.mustRun("plan", "-refresh=false", "-out=safe.tfplan")
 		if !srv.MutateDrive("d-media", func(d *testnas.Drive) { d.Quota = 1234 }) {
 			t.Fatal("failed to mutate d-media")
 		}
@@ -386,7 +388,7 @@ resource "unifidrive_nfs_clients" "all" {
 		since = len(srv.Requests())
 		out, code = h.run("apply", "safe.tfplan")
 		if code == 0 {
-			t.Fatalf("expected TOCTOU precondition failure after normal refresh plan, got exit 0:\n%s", out)
+			t.Fatalf("expected TOCTOU precondition failure after apply -refresh-only + plan -refresh=false, got exit 0:\n%s", out)
 		}
 		if !strings.Contains(out, "precondition failed") {
 			t.Fatalf("expected precondition failed diagnostic, got:\n%s", out)

@@ -59,8 +59,10 @@ encryption).
 
 - **Fail-closed refresh:** If a tracked `unifidrive_shared_drive` vanishes or
   is replaced under a new ID, `Read` keeps the resource in state and emits
-  explicit recovery instructions (`removed { lifecycle { destroy = false } }`,
-  `state rm`, or `import`) instead of proposing an empty recreate.
+  explicit recovery instructions (using a multiline `removed` block with
+  `destroy = false`, `state rm`, or `import`—see
+  [Lifecycle and Recovery](docs/guides/lifecycle-and-recovery.md)) instead of
+  proposing an empty recreate.
 - **No deletion, ever:** Removing `unifidrive_shared_drive` or
   `unifidrive_nfs_clients` detaches state only; NAS shares and files stay intact.
 - **TOCTOU precondition checks:** Updates store canonical SHA-256 digests
@@ -134,7 +136,11 @@ make test-upgrade  # OpenTofu/Terraform CLI E2E tests (TOCTOU, upstream v0 upgra
 make lint          # golangci-lint
 make generate      # format examples and regenerate docs/ with tfplugindocs
 make probe         # run read-only endpoint discovery probe against a NAS
-make test-acc      # read-only hardware acceptance tests (TF_ACC=1)
+make test-acc      # read-only hardware acceptance tests (TF_ACC=1; auto-selects API-key v2 or session v1 suite)
+
+# Run only the read-only API-key v2 hardware acceptance test directly:
+TF_ACC=1 UNIFIDRIVE_URL="https://192.0.2.10" UNIFIDRIVE_API_KEY="<key>" \
+  go test -v -count=1 -run '^TestAccHardwareReadOnlyV2$' ./internal/provider/...
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). To report a vulnerability, see

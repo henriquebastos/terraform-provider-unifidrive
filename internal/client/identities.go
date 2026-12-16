@@ -199,10 +199,10 @@ func decodeUniFiUsersEnvelope(env unifiUsersEnvelope, path string) (json.RawMess
 		}
 	}
 	if *env.Code != 1 || env.CodeS != "SUCCESS" {
-		codeS := sanitizeErrorField(env.CodeS, RedactOptions{})
-		msg := sanitizeErrorField(env.Msg, RedactOptions{})
-		lowerCode := strings.ToLower(codeS)
-		lowerMsg := strings.ToLower(msg)
+		rawCodeS := sanitizeErrorField(env.CodeS, RedactOptions{})
+		rawMsg := sanitizeErrorField(env.Msg, RedactOptions{})
+		lowerCode := strings.ToLower(rawCodeS)
+		lowerMsg := strings.ToLower(rawMsg)
 		kind := KindContractDrift
 		if strings.Contains(lowerCode, "auth") ||
 			strings.Contains(lowerCode, "forbidden") ||
@@ -212,17 +212,21 @@ func decodeUniFiUsersEnvelope(env unifiUsersEnvelope, path string) (json.RawMess
 			strings.Contains(lowerMsg, "permission") {
 			kind = KindAuthFailed
 		}
-		if msg == "" {
-			msg = fmt.Sprintf("UniFi Users envelope returned code=%d codeS=%q", *env.Code, codeS)
+		safeCode := sanitizeDiagIdent(rawCodeS)
+		if safeCode == "" || safeCode == "[REDACTED]" {
+			safeCode = fmt.Sprintf("code_%d", *env.Code)
 		}
-		if codeS == "" {
-			codeS = fmt.Sprintf("code_%d", *env.Code)
+		// Never copy arbitrary env.Msg text into diagnostics: UniFi Users error
+		// bodies may contain personal names, usernames, emails, or echoed tokens.
+		message := fmt.Sprintf("UniFi Users envelope returned non-success status (code=%d, codeS=%q)", *env.Code, safeCode)
+		if kind == KindAuthFailed {
+			message = fmt.Sprintf("UniFi Users API rejected request (code=%d, codeS=%q)", *env.Code, safeCode)
 		}
 		return nil, &Error{
 			Kind:    kind,
 			Status:  http.StatusOK,
-			Code:    codeS,
-			Message: msg,
+			Code:    safeCode,
+			Message: message,
 			Path:    path,
 		}
 	}

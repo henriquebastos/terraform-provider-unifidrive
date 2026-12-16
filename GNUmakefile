@@ -55,8 +55,10 @@ test-upgrade:
 		echo "error: zero TestCLI tests executed or passed" >&2; exit 1; \
 	fi
 
-# Read-only acceptance tests against a real NAS (needs UNIFIDRIVE_URL,
-# UNIFIDRIVE_USERNAME and UNIFIDRIVE_PASSWORD).
+# Read-only acceptance tests against a real NAS:
+#   - API key v2 inventory: UNIFIDRIVE_URL + UNIFIDRIVE_API_KEY
+#     (or run directly: TF_ACC=1 go test -v -count=1 -run '^TestAccHardwareReadOnlyV2$' ./internal/provider/...)
+#   - Local session v1 drives: UNIFIDRIVE_URL + UNIFIDRIVE_USERNAME + UNIFIDRIVE_PASSWORD
 test-acc:
 	@if [ -n "$(TOFU)" ]; then \
 		TF_ACC=1 TF_ACC_TERRAFORM_PATH="$(TOFU)" TF_ACC_PROVIDER_HOST="registry.opentofu.org" \

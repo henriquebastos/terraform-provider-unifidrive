@@ -16,12 +16,14 @@ func TestSystemDataSourceAPIKeyAndSession(t *testing.T) {
 		name             string
 		cfgFn            func(*testnas.Server) string
 		wantAuthMode     string
+		wantV2Basis      string
 		wantDrivesStatus string
 		wantDrivesObs    string
 		wantDrivesBasis  string
 		wantSharedStatus string
 		wantSharedManage string
 		wantSharedBasis  string
+		wantNFSBasis     string
 		wantSMBStatus    string
 		wantSNStatus     string
 		wantACLStatus    string
@@ -30,12 +32,14 @@ func TestSystemDataSourceAPIKeyAndSession(t *testing.T) {
 			name:             "api_key",
 			cfgFn:            providerConfigAPIKey,
 			wantAuthMode:     "api_key",
+			wantV2Basis:      "hardware_verified",
 			wantDrivesStatus: "requires_session_auth",
 			wantDrivesObs:    "false",
 			wantDrivesBasis:  "hardware_verified",
 			wantSharedStatus: "requires_session_auth",
 			wantSharedManage: "false",
-			wantSharedBasis:  "hardware_verified",
+			wantSharedBasis:  "inferred",
+			wantNFSBasis:     "hardware_verified",
 			wantSMBStatus:    "requires_session_auth",
 			wantSNStatus:     "requires_session_auth",
 			wantACLStatus:    "requires_session_auth",
@@ -44,12 +48,14 @@ func TestSystemDataSourceAPIKeyAndSession(t *testing.T) {
 			name:             "session",
 			cfgFn:            providerConfig,
 			wantAuthMode:     "session",
+			wantV2Basis:      "simulated",
 			wantDrivesStatus: "observable",
 			wantDrivesObs:    "true",
 			wantDrivesBasis:  "simulated",
 			wantSharedStatus: "manageable",
 			wantSharedManage: "true",
 			wantSharedBasis:  "simulated",
+			wantNFSBasis:     "simulated",
 			wantSMBStatus:    "unverified",
 			wantSNStatus:     "unverified",
 			wantACLStatus:    "unverified",
@@ -102,10 +108,13 @@ func TestSystemDataSourceAPIKeyAndSession(t *testing.T) {
 						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.system_info.status", "observable"),
 						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.system_info.observable", "true"),
 						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.system_info.manageable", "false"),
-						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.system_info.verification_basis", "hardware_verified"),
+						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.system_info.verification_basis", tc.wantV2Basis),
 						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.storage_pools.status", "observable"),
+						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.storage_pools.verification_basis", tc.wantV2Basis),
 						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.identities.status", "observable"),
+						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.identities.verification_basis", tc.wantV2Basis),
 						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.blacklist.status", "observable"),
+						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.blacklist.verification_basis", tc.wantV2Basis),
 
 						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.drives.status", tc.wantDrivesStatus),
 						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.drives.observable", tc.wantDrivesObs),
@@ -118,6 +127,7 @@ func TestSystemDataSourceAPIKeyAndSession(t *testing.T) {
 
 						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.nfs.status", tc.wantSharedStatus),
 						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.nfs.manageable", tc.wantSharedManage),
+						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.nfs.verification_basis", tc.wantNFSBasis),
 						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.smb.status", tc.wantSMBStatus),
 						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.smb.verification_basis", "unverified"),
 						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.snapshots.status", tc.wantSNStatus),
