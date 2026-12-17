@@ -28,7 +28,7 @@ func (r *sharedDriveResource) ValidateConfig(ctx context.Context, req resource.V
 		}
 	}
 
-	if qp, known := decodeQuotaPolicy(ctx, cfg.QuotaPolicy, &resp.Diagnostics); known && qp != nil {
+	if qp, known := decodeOptionalObject[sharedDriveQuotaPolicyModel](ctx, cfg.QuotaPolicy, &resp.Diagnostics); known && qp != nil {
 		uKnown := !qp.Unlimited.IsUnknown()
 		lKnown := !qp.LimitGB.IsUnknown()
 		isUnlimited := uKnown && !qp.Unlimited.IsNull() && qp.Unlimited.ValueBool()
@@ -48,7 +48,7 @@ func (r *sharedDriveResource) ValidateConfig(ctx context.Context, req resource.V
 		}
 	}
 
-	if enc, known := decodeEncryption(ctx, cfg.Encryption, &resp.Diagnostics); known && enc != nil {
+	if enc, known := decodeOptionalObject[sharedDriveEncryptionModel](ctx, cfg.Encryption, &resp.Diagnostics); known && enc != nil {
 		if !enc.Enabled.IsUnknown() && !enc.Enabled.IsNull() && !enc.Enabled.ValueBool() {
 			if !enc.PoolPasswordWO.IsNull() && !enc.PoolPasswordWO.IsUnknown() {
 				resp.Diagnostics.AddAttributeError(
@@ -60,7 +60,7 @@ func (r *sharedDriveResource) ValidateConfig(ctx context.Context, req resource.V
 		}
 	}
 
-	if ia, known := decodeInitialAccess(ctx, cfg.InitialAccess, &resp.Diagnostics); known && ia != nil {
+	if ia, known := decodeOptionalObject[sharedDriveInitialAccessModel](ctx, cfg.InitialAccess, &resp.Diagnostics); known && ia != nil {
 		validateUniqueMemberSet(ctx, ia.Members, path.Root("initial_access").AtName("members"), &resp.Diagnostics)
 		validateUniqueGroupSet(ctx, ia.Groups, path.Root("initial_access").AtName("groups"), &resp.Diagnostics)
 	}

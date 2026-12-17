@@ -32,7 +32,7 @@ func TestAccDrivesDataSource(t *testing.T) {
 		t.Skip(reason)
 	}
 	resource.Test(t, resource.TestCase{
-		ProtoV6ProviderFactories: providerFactories(),
+		ProtoV6ProviderFactories: realEnvProviderFactories(),
 		Steps: []resource.TestStep{{
 			Config: `
 provider "unifidrive" {}

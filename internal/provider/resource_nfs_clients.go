@@ -227,9 +227,9 @@ func (r *nfsClientsResource) ModifyPlan(ctx context.Context, req resource.Modify
 	if !req.State.Raw.IsNull() {
 		var priorDigest string
 		if isUpdate {
-			priorDigest = requirePrivateDigest(ctx, req.Private, privateKeyNFSDigest, &resp.Diagnostics)
+			priorDigest = requirePrivateDigest(ctx, nonNilPrivateReader(req.Private), privateKeyNFSDigest, &resp.Diagnostics)
 		} else {
-			priorDigest, _ = getOptionalPrivateDigest(ctx, req.Private, privateKeyNFSDigest, &resp.Diagnostics)
+			priorDigest, _ = getOptionalPrivateDigest(ctx, nonNilPrivateReader(req.Private), privateKeyNFSDigest, &resp.Diagnostics)
 		}
 		if resp.Diagnostics.HasError() {
 			return
@@ -247,7 +247,7 @@ func (r *nfsClientsResource) ModifyPlan(ctx context.Context, req resource.Modify
 		if isUpdate {
 			// Persist the verified digest before any unknown-config early returns so
 			// Update always receives a valid TOCTOU precondition.
-			setPrivateString(ctx, resp.Private, privateKeyNFSDigest, liveDigest, &resp.Diagnostics)
+			setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeyNFSDigest, liveDigest, &resp.Diagnostics)
 			if resp.Diagnostics.HasError() {
 				return
 			}
@@ -372,11 +372,11 @@ func (r *nfsClientsResource) ModifyPlan(ctx context.Context, req resource.Modify
 }
 
 func (r *nfsClientsResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	r.apply(ctx, req.Plan, nil, resp.Private, false, &resp.State, &resp.Diagnostics)
+	r.apply(ctx, req.Plan, nil, nonNilPrivateWriter(resp.Private), false, &resp.State, &resp.Diagnostics)
 }
 
 func (r *nfsClientsResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	r.apply(ctx, req.Plan, req.Private, resp.Private, true, &resp.State, &resp.Diagnostics)
+	r.apply(ctx, req.Plan, nonNilPrivateReader(req.Private), nonNilPrivateWriter(resp.Private), true, &resp.State, &resp.Diagnostics)
 }
 
 func (r *nfsClientsResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -399,7 +399,7 @@ func (r *nfsClientsResource) Read(ctx context.Context, req resource.ReadRequest,
 		appendClientError(&resp.Diagnostics, diagContext{Action: "read NFS permissions", ResourceType: "unifidrive_nfs_clients", Secrets: r.secrets}, err)
 		return
 	}
-	setPrivateString(ctx, resp.Private, privateKeyNFSDigest, client.NFSDigest(n), &resp.Diagnostics)
+	setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeyNFSDigest, client.NFSDigest(n), &resp.Diagnostics)
 	m := stateFromNAS(n)
 	m.AllowClientRemoval = prior.AllowClientRemoval
 	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)

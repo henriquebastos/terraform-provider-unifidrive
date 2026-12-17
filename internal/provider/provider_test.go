@@ -17,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
 )
 
@@ -96,9 +97,12 @@ func providerTestNFS() testnas.NFSSettings {
 	}
 }
 
+func mapEnv(vals map[string]string) func(string) string {
+	return func(k string) string { return vals[k] }
+}
+
 func startNAS(t *testing.T, opts ...testnas.Option) *testnas.Server {
 	t.Helper()
-	clearProviderEnv(t)
 	allOpts := make([]testnas.Option, 0, len(opts)+2)
 	allOpts = append(allOpts,
 		testnas.WithDrives(providerTestDrives()),
@@ -124,7 +128,25 @@ func clearProviderEnv(t *testing.T) {
 	}
 }
 
+func providerFactoriesWithDeps(deps providerDeps) map[string]func() (tfprotov6.ProviderServer, error) {
+	return map[string]func() (tfprotov6.ProviderServer, error){
+		"unifidrive": providerserver.NewProtocol6WithError(newWithDeps("test", deps)()),
+	}
+}
+
+func providerFactoriesWithEnv(env map[string]string) map[string]func() (tfprotov6.ProviderServer, error) {
+	return providerFactoriesWithDeps(providerDeps{getenv: mapEnv(env)})
+}
+
+// providerFactories returns a provider factory isolated from host UNIFIDRIVE_*
+// environment variables so unit tests never rely on process-global env clearing.
 func providerFactories() map[string]func() (tfprotov6.ProviderServer, error) {
+	return providerFactoriesWithEnv(nil)
+}
+
+// realEnvProviderFactories returns a provider factory backed by real process
+// environment variables for tests that explicitly verify os.Getenv behavior.
+func realEnvProviderFactories() map[string]func() (tfprotov6.ProviderServer, error) {
 	return map[string]func() (tfprotov6.ProviderServer, error){
 		"unifidrive": providerserver.NewProtocol6WithError(New("test")()),
 	}
@@ -267,13 +289,14 @@ func TestDriveObservationPresenceNullVsFalseVsTrue(t *testing.T) {
 // The provider block may be empty: every setting comes from the environment.
 func TestProviderConfigFromEnvironment(t *testing.T) {
 	srv := startNAS(t)
+	clearProviderEnv(t)
 	t.Setenv(envURL, srv.URL())
 	t.Setenv(envUsername, testnas.DefaultUsername)
 	t.Setenv(envPassword, testnas.DefaultPassword)
 	t.Setenv(envCACertPEM, string(srv.CAPEM()))
 	t.Setenv(envTimeoutSeconds, "45")
 	resource.UnitTest(t, resource.TestCase{
-		ProtoV6ProviderFactories: providerFactories(),
+		ProtoV6ProviderFactories: realEnvProviderFactories(),
 		Steps: []resource.TestStep{{
 			Config: `
 provider "unifidrive" {}
@@ -455,12 +478,8 @@ provider "unifidrive" {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			clearProviderEnv(t)
-			for k, v := range tc.env {
-				t.Setenv(k, v)
-			}
 			resource.UnitTest(t, resource.TestCase{
-				ProtoV6ProviderFactories: providerFactories(),
+				ProtoV6ProviderFactories: providerFactoriesWithEnv(tc.env),
 				Steps: []resource.TestStep{{
 					Config:      tc.hcl + "\ndata \"unifidrive_drives\" \"all\" {}\n",
 					ExpectError: regexp.MustCompile(tc.want),
@@ -505,10 +524,11 @@ func TestProviderValidateConfigMixedEnvAndUnknowns(t *testing.T) {
 	)
 
 	t.Run("mixed_hcl_api_key_and_env_username", func(t *testing.T) {
-		clearProviderEnv(t)
-		t.Setenv(envUsername, "localadmin")
+		tp := &unifiDriveProvider{version: "test", deps: providerDeps{getenv: mapEnv(map[string]string{
+			envUsername: "localadmin",
+		})}}
 		var resp fwprovider.ValidateConfigResponse
-		p.ValidateConfig(ctx, fwprovider.ValidateConfigRequest{
+		tp.ValidateConfig(ctx, fwprovider.ValidateConfigRequest{
 			Config: mkConfig(map[string]tftypes.Value{
 				"api_key": tftypes.NewValue(tftypes.String, secretKeyMarker),
 			}),
@@ -527,10 +547,11 @@ func TestProviderValidateConfigMixedEnvAndUnknowns(t *testing.T) {
 	})
 
 	t.Run("mixed_hcl_ca_file_and_env_ca_pem", func(t *testing.T) {
-		clearProviderEnv(t)
-		t.Setenv(envCACertPEM, secretPEMMarker)
+		tp := &unifiDriveProvider{version: "test", deps: providerDeps{getenv: mapEnv(map[string]string{
+			envCACertPEM: secretPEMMarker,
+		})}}
 		var resp fwprovider.ValidateConfigResponse
-		p.ValidateConfig(ctx, fwprovider.ValidateConfigRequest{
+		tp.ValidateConfig(ctx, fwprovider.ValidateConfigRequest{
 			Config: mkConfig(map[string]tftypes.Value{
 				"ca_cert_file": tftypes.NewValue(tftypes.String, secretPathMarker),
 			}),
@@ -550,16 +571,17 @@ func TestProviderValidateConfigMixedEnvAndUnknowns(t *testing.T) {
 	})
 
 	t.Run("unknown_hcl_operands_deferred_without_env_substitution", func(t *testing.T) {
-		clearProviderEnv(t)
-		t.Setenv(envUsername, "envuser")
-		t.Setenv(envAPIKey, secretKeyMarker)
-		t.Setenv(envCACertFile, secretPathMarker)
-		t.Setenv(envCACertPEM, secretPEMMarker)
+		tp := &unifiDriveProvider{version: "test", deps: providerDeps{getenv: mapEnv(map[string]string{
+			envUsername:   "envuser",
+			envAPIKey:     secretKeyMarker,
+			envCACertFile: secretPathMarker,
+			envCACertPEM:  secretPEMMarker,
+		})}}
 
 		// When api_key and ca_cert_pem are unknown in HCL, ValidateConfig must NOT
 		// substitute UNIFIDRIVE_API_KEY / UNIFIDRIVE_CA_CERT_PEM for them.
 		var resp fwprovider.ValidateConfigResponse
-		p.ValidateConfig(ctx, fwprovider.ValidateConfigRequest{
+		tp.ValidateConfig(ctx, fwprovider.ValidateConfigRequest{
 			Config: mkConfig(map[string]tftypes.Value{
 				"username":     tftypes.NewValue(tftypes.String, "hcluser"),
 				"password":     tftypes.NewValue(tftypes.String, secretPassMarker),
@@ -577,18 +599,22 @@ func TestProviderValidateConfigMixedEnvAndUnknowns(t *testing.T) {
 // Unreadable UNIFIDRIVE_CA_CERT_FILE must never disclose the raw path from os.PathError.
 func TestProviderConfigureNoPathOrSecretDisclosure(t *testing.T) {
 	ctx := context.Background()
-	p := &unifiDriveProvider{version: "test"}
+	const secretPath = "/nonexistent/secret-env-dir-991/private-ca.pem"
+	const secretPass = "my-super-secret-pw-771"
+	p := &unifiDriveProvider{
+		version: "test",
+		deps: providerDeps{
+			getenv: mapEnv(map[string]string{
+				envURL:        "https://192.0.2.10",
+				envUsername:   "terraform",
+				envPassword:   secretPass,
+				envCACertFile: secretPath,
+			}),
+		},
+	}
 	var schemaResp fwprovider.SchemaResponse
 	p.Schema(ctx, fwprovider.SchemaRequest{}, &schemaResp)
 	objType := schemaResp.Schema.Type().TerraformType(ctx)
-
-	const secretPath = "/nonexistent/secret-env-dir-991/private-ca.pem"
-	const secretPass = "my-super-secret-pw-771"
-	clearProviderEnv(t)
-	t.Setenv(envURL, "https://192.0.2.10")
-	t.Setenv(envUsername, "terraform")
-	t.Setenv(envPassword, secretPass)
-	t.Setenv(envCACertFile, secretPath)
 
 	rawVal := tftypes.NewValue(objType, map[string]tftypes.Value{
 		"url":                  tftypes.NewValue(tftypes.String, nil),
@@ -619,7 +645,7 @@ func TestProviderConfigureNoPathOrSecretDisclosure(t *testing.T) {
 func TestProviderInsecureSkipVerifyWarning(t *testing.T) {
 	srv := startNAS(t)
 	ctx := context.Background()
-	p := &unifiDriveProvider{version: "test"}
+	p := &unifiDriveProvider{version: "test", deps: providerDeps{getenv: mapEnv(nil)}}
 
 	var schemaResp fwprovider.SchemaResponse
 	p.Schema(ctx, fwprovider.SchemaRequest{}, &schemaResp)
@@ -651,5 +677,80 @@ func TestProviderInsecureSkipVerifyWarning(t *testing.T) {
 	}
 	if !foundWarning {
 		t.Fatalf("expected TLS certificate verification disabled warning, got: %v", cfgResp.Diagnostics)
+	}
+}
+
+func TestProviderDepsInjectionReadFileAndNewClient(t *testing.T) {
+	srv := startNAS(t)
+	preAuthClient, err := client.New(client.Config{
+		URL:      srv.URL(),
+		Username: testnas.DefaultUsername,
+		Password: testnas.DefaultPassword,
+		CAPEM:    srv.CAPEM(),
+	})
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+
+	var readPath string
+	var newClientCalls int
+	factories := providerFactoriesWithDeps(providerDeps{
+		getenv: mapEnv(map[string]string{
+			envURL:        srv.URL(),
+			envUsername:   testnas.DefaultUsername,
+			envPassword:   testnas.DefaultPassword,
+			envCACertFile: "/virtual/injected-ca.pem",
+		}),
+		readFile: func(p string) ([]byte, error) {
+			readPath = p
+			return srv.CAPEM(), nil
+		},
+		newClient: func(cfg client.Config) (*client.Client, error) {
+			newClientCalls++
+			if string(cfg.CAPEM) != string(srv.CAPEM()) {
+				t.Errorf("expected injected CAPEM to flow into client.Config")
+			}
+			return preAuthClient, nil
+		},
+	})
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{{
+			Config: `
+provider "unifidrive" {}
+data "unifidrive_drives" "all" {}
+`,
+			Check: resource.TestCheckResourceAttr("data.unifidrive_drives.all", "drives.#", "4"),
+		}},
+	})
+	if readPath != "/virtual/injected-ca.pem" {
+		t.Fatalf("expected injected readFile path, got %q", readPath)
+	}
+	if newClientCalls == 0 {
+		t.Fatal("expected injected newClient to be invoked")
+	}
+}
+
+type stubPrivateState struct{}
+
+func (*stubPrivateState) GetKey(context.Context, string) ([]byte, diag.Diagnostics) {
+	panic("typed-nil privateStateReader must never be called")
+}
+
+func (*stubPrivateState) SetKey(context.Context, string, []byte) diag.Diagnostics {
+	panic("typed-nil privateStateWriter must never be called")
+}
+
+func TestNonNilPrivateStateHelpersHandleTypedNil(t *testing.T) {
+	var typedNil *stubPrivateState
+	var diags diag.Diagnostics
+	setPrivateString(context.Background(), nonNilPrivateWriter(typedNil), "k", "v", &diags)
+	if diags.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", diags)
+	}
+	got, present := getOptionalPrivateDigest(context.Background(), nonNilPrivateReader(typedNil), "k", &diags)
+	if diags.HasError() || present || got != "" {
+		t.Fatalf("unexpected result for typed-nil reader: got=%q present=%v diags=%v", got, present, diags)
 	}
 }

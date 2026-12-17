@@ -266,7 +266,7 @@ func (r *sharedDriveAccessPolicyResource) Create(ctx context.Context, req resour
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	setPrivateString(ctx, resp.Private, privateKeyAccessPolicyDigest, client.AccessPolicyDigest(driveID, analysis.DirectUsers, analysis.DirectGroups), &resp.Diagnostics)
+	setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeyAccessPolicyDigest, client.AccessPolicyDigest(driveID, analysis.DirectUsers, analysis.DirectGroups), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -312,7 +312,7 @@ func (r *sharedDriveAccessPolicyResource) Read(ctx context.Context, req resource
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	setPrivateString(ctx, resp.Private, privateKeyAccessPolicyDigest, client.AccessPolicyDigest(driveID, analysis.DirectUsers, analysis.DirectGroups), &resp.Diagnostics)
+	setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeyAccessPolicyDigest, client.AccessPolicyDigest(driveID, analysis.DirectUsers, analysis.DirectGroups), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -337,7 +337,7 @@ func (r *sharedDriveAccessPolicyResource) Update(ctx context.Context, req resour
 		return
 	}
 
-	expectedDigest := requirePrivateDigest(ctx, req.Private, privateKeyAccessPolicyDigest, &resp.Diagnostics)
+	expectedDigest := requirePrivateDigest(ctx, nonNilPrivateReader(req.Private), privateKeyAccessPolicyDigest, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -389,7 +389,7 @@ func (r *sharedDriveAccessPolicyResource) Update(ctx context.Context, req resour
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	setPrivateString(ctx, resp.Private, privateKeyAccessPolicyDigest, client.AccessPolicyDigest(driveID, analysis.DirectUsers, analysis.DirectGroups), &resp.Diagnostics)
+	setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeyAccessPolicyDigest, client.AccessPolicyDigest(driveID, analysis.DirectUsers, analysis.DirectGroups), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &updated)...)
 	if resp.Diagnostics.HasError() {
 		return

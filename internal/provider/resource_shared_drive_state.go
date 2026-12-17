@@ -58,7 +58,7 @@ func (r *sharedDriveResource) Read(ctx context.Context, req resource.ReadRequest
 		return
 	}
 
-	setPrivateString(ctx, resp.Private, privateKeyDriveDigest, client.DriveDigest(d), &resp.Diagnostics)
+	setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeyDriveDigest, client.DriveDigest(d), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
 

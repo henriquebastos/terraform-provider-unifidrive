@@ -7,7 +7,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
 )
@@ -94,66 +93,6 @@ type sharedDriveResourceModel struct {
 	InitialAccess          types.Object `tfsdk:"initial_access"`
 }
 
-func decodeQuotaPolicy(ctx context.Context, obj types.Object, diags *diag.Diagnostics) (*sharedDriveQuotaPolicyModel, bool) {
-	if obj.IsNull() {
-		return nil, true
-	}
-	if obj.IsUnknown() {
-		return nil, false
-	}
-	var m sharedDriveQuotaPolicyModel
-	diags.Append(obj.As(ctx, &m, basetypes.ObjectAsOptions{})...)
-	if diags.HasError() {
-		return nil, false
-	}
-	return &m, true
-}
-
-func decodeRecycleBin(ctx context.Context, obj types.Object, diags *diag.Diagnostics) (*sharedDriveRecycleBinModel, bool) {
-	if obj.IsNull() {
-		return nil, true
-	}
-	if obj.IsUnknown() {
-		return nil, false
-	}
-	var m sharedDriveRecycleBinModel
-	diags.Append(obj.As(ctx, &m, basetypes.ObjectAsOptions{})...)
-	if diags.HasError() {
-		return nil, false
-	}
-	return &m, true
-}
-
-func decodeEncryption(ctx context.Context, obj types.Object, diags *diag.Diagnostics) (*sharedDriveEncryptionModel, bool) {
-	if obj.IsNull() {
-		return nil, true
-	}
-	if obj.IsUnknown() {
-		return nil, false
-	}
-	var m sharedDriveEncryptionModel
-	diags.Append(obj.As(ctx, &m, basetypes.ObjectAsOptions{})...)
-	if diags.HasError() {
-		return nil, false
-	}
-	return &m, true
-}
-
-func decodeInitialAccess(ctx context.Context, obj types.Object, diags *diag.Diagnostics) (*sharedDriveInitialAccessModel, bool) {
-	if obj.IsNull() {
-		return nil, true
-	}
-	if obj.IsUnknown() {
-		return nil, false
-	}
-	var m sharedDriveInitialAccessModel
-	diags.Append(obj.As(ctx, &m, basetypes.ObjectAsOptions{})...)
-	if diags.HasError() {
-		return nil, false
-	}
-	return &m, true
-}
-
 func hasManagedV464Blocks(m sharedDriveResourceModel) bool {
 	return !m.QuotaPolicy.IsNull() || !m.RecycleBin.IsNull() || !m.Encryption.IsNull() || !m.InitialAccess.IsNull()
 }
@@ -214,7 +153,7 @@ func refreshQuotaPolicyObject(ctx context.Context, priorObj types.Object, d clie
 	if priorObj.IsNull() || priorObj.IsUnknown() {
 		return types.ObjectNull(sharedDriveQuotaPolicyAttrTypes)
 	}
-	prior, ok := decodeQuotaPolicy(ctx, priorObj, diags)
+	prior, ok := decodeOptionalObject[sharedDriveQuotaPolicyModel](ctx, priorObj, diags)
 	if !ok || prior == nil {
 		return types.ObjectNull(sharedDriveQuotaPolicyAttrTypes)
 	}

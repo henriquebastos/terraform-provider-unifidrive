@@ -322,9 +322,9 @@ func (r *sharedDriveSnapshotPolicyResource) ModifyPlan(ctx context.Context, req 
 	liveDigest := client.SnapshotPolicyDigest(driveID, live.Policy)
 	var priorDigest string
 	if isUpdate {
-		priorDigest = requirePrivateDigest(ctx, req.Private, privateKeySnapshotPolicyDigest, &resp.Diagnostics)
+		priorDigest = requirePrivateDigest(ctx, nonNilPrivateReader(req.Private), privateKeySnapshotPolicyDigest, &resp.Diagnostics)
 	} else {
-		priorDigest, _ = getOptionalPrivateDigest(ctx, req.Private, privateKeySnapshotPolicyDigest, &resp.Diagnostics)
+		priorDigest, _ = getOptionalPrivateDigest(ctx, nonNilPrivateReader(req.Private), privateKeySnapshotPolicyDigest, &resp.Diagnostics)
 	}
 	if resp.Diagnostics.HasError() {
 		return
@@ -346,7 +346,7 @@ func (r *sharedDriveSnapshotPolicyResource) ModifyPlan(ctx context.Context, req 
 	}
 
 	if isUpdate {
-		setPrivateString(ctx, resp.Private, privateKeySnapshotPolicyDigest, liveDigest, &resp.Diagnostics)
+		setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeySnapshotPolicyDigest, liveDigest, &resp.Diagnostics)
 	}
 }
 
@@ -395,7 +395,7 @@ func (r *sharedDriveSnapshotPolicyResource) Create(ctx context.Context, req reso
 	}
 
 	state := snapshotPolicyModelFromState(after, plan)
-	setPrivateString(ctx, resp.Private, privateKeySnapshotPolicyDigest, client.SnapshotPolicyDigest(driveID, after.Policy), &resp.Diagnostics)
+	setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeySnapshotPolicyDigest, client.SnapshotPolicyDigest(driveID, after.Policy), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -441,7 +441,7 @@ func (r *sharedDriveSnapshotPolicyResource) Read(ctx context.Context, req resour
 	}
 
 	state := snapshotPolicyModelFromState(live, prior)
-	setPrivateString(ctx, resp.Private, privateKeySnapshotPolicyDigest, client.SnapshotPolicyDigest(driveID, live.Policy), &resp.Diagnostics)
+	setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeySnapshotPolicyDigest, client.SnapshotPolicyDigest(driveID, live.Policy), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -466,7 +466,7 @@ func (r *sharedDriveSnapshotPolicyResource) Update(ctx context.Context, req reso
 		return
 	}
 
-	expectedDigest := requirePrivateDigest(ctx, req.Private, privateKeySnapshotPolicyDigest, &resp.Diagnostics)
+	expectedDigest := requirePrivateDigest(ctx, nonNilPrivateReader(req.Private), privateKeySnapshotPolicyDigest, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -488,7 +488,7 @@ func (r *sharedDriveSnapshotPolicyResource) Update(ctx context.Context, req reso
 	}
 
 	updated := snapshotPolicyModelFromState(after, plan)
-	setPrivateString(ctx, resp.Private, privateKeySnapshotPolicyDigest, client.SnapshotPolicyDigest(driveID, after.Policy), &resp.Diagnostics)
+	setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeySnapshotPolicyDigest, client.SnapshotPolicyDigest(driveID, after.Policy), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &updated)...)
 }
 

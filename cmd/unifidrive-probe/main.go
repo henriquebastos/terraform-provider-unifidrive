@@ -104,7 +104,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		}
 	})
 
-	cfg, err := buildClientConfig(getenv, timeoutFlag, timeoutSet)
+	cfg, err := buildClientConfig(getenv, os.ReadFile, timeoutFlag, timeoutSet)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "configuration error: %v\n", err)
 		return 1
@@ -147,7 +147,12 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	return 0
 }
 
-func buildClientConfig(getenv func(string) string, timeoutOverride time.Duration, timeoutSet bool) (client.Config, error) {
+func buildClientConfig(
+	getenv func(string) string,
+	readFile func(string) ([]byte, error),
+	timeoutOverride time.Duration,
+	timeoutSet bool,
+) (client.Config, error) {
 	cfg := client.Config{
 		URL:      strings.TrimSpace(getenv(envURL)),
 		Username: strings.TrimSpace(getenv(envUsername)),
@@ -161,7 +166,10 @@ func buildClientConfig(getenv func(string) string, timeoutOverride time.Duration
 		return client.Config{}, fmt.Errorf("%s and %s are mutually exclusive", envCACertFile, envCACertPEM)
 	}
 	if caFile != "" {
-		data, err := os.ReadFile(filepath.Clean(caFile)) //nolint:gosec // user-configured CA certificate path
+		if readFile == nil {
+			return client.Config{}, errors.New("CA certificate file reader is not configured")
+		}
+		data, err := readFile(filepath.Clean(caFile))
 		if err != nil {
 			return client.Config{}, fmt.Errorf("failed to read CA certificate file configured in %s", envCACertFile)
 		}

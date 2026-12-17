@@ -14,6 +14,14 @@ import (
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
 )
 
+// prober is the narrow, read-only client surface required by RunProbe.
+type prober interface {
+	AuthMode() client.AuthMode
+	ProbeGET(context.Context, string) (client.ProbeResult, error)
+}
+
+var _ prober = (*client.Client)(nil)
+
 // EndpointSpec describes one strictly read-only GET endpoint to probe.
 type EndpointSpec struct {
 	Name     string `json:"name"`
@@ -93,7 +101,7 @@ type RunOptions struct {
 // the remaining probes. Local fixture or summary write failures are tracked
 // separately and returned as an error after all endpoints finish so callers
 // exit non-zero on artifact loss.
-func RunProbe(ctx context.Context, c *client.Client, opts RunOptions) (SummaryReport, error) {
+func RunProbe(ctx context.Context, c prober, opts RunOptions) (SummaryReport, error) {
 	if c == nil {
 		return SummaryReport{}, errors.New("unifidrive-probe: nil client")
 	}
@@ -162,7 +170,7 @@ func RunProbe(ctx context.Context, c *client.Client, opts RunOptions) (SummaryRe
 	return report, nil
 }
 
-func probeOne(ctx context.Context, c *client.Client, ep EndpointSpec, outDir, fixturesDir string, redactOpts client.RedactOptions) (EndpointReport, error) {
+func probeOne(ctx context.Context, c prober, ep EndpointSpec, outDir, fixturesDir string, redactOpts client.RedactOptions) (EndpointReport, error) {
 	entry := EndpointReport{
 		Name:          ep.Name,
 		Category:      ep.Category,

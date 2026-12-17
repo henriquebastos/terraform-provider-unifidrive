@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"encoding/json"
-	"reflect"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -17,12 +16,28 @@ type privateStateWriter interface {
 	SetKey(ctx context.Context, key string, value []byte) diag.Diagnostics
 }
 
-func isNilInterface(v any) bool {
-	if v == nil {
-		return true
+// nonNilPrivateReader checks a concrete pointer for nil before converting it to
+// privateStateReader so typed-nil pointers never produce a non-nil interface.
+func nonNilPrivateReader[P interface {
+	~*T
+	privateStateReader
+}, T any](p P) privateStateReader {
+	if p == nil {
+		return nil
 	}
-	rv := reflect.ValueOf(v)
-	return rv.Kind() == reflect.Pointer && rv.IsNil()
+	return p
+}
+
+// nonNilPrivateWriter checks a concrete pointer for nil before converting it to
+// privateStateWriter so typed-nil pointers never produce a non-nil interface.
+func nonNilPrivateWriter[P interface {
+	~*T
+	privateStateWriter
+}, T any](p P) privateStateWriter {
+	if p == nil {
+		return nil
+	}
+	return p
 }
 
 func isValidDigest(s string) bool {
@@ -44,7 +59,7 @@ func isValidDigest(s string) bool {
 }
 
 func setPrivateString(ctx context.Context, pw privateStateWriter, key, value string, diags *diag.Diagnostics) {
-	if isNilInterface(pw) {
+	if pw == nil {
 		return
 	}
 	if value == "" {
@@ -63,7 +78,7 @@ func setPrivateString(ctx context.Context, pw privateStateWriter, key, value str
 // key is absent, it returns ("", false). If present but malformed or empty, it
 // appends an error diagnostic and returns ("", true).
 func getOptionalPrivateDigest(ctx context.Context, pr privateStateReader, key string, diags *diag.Diagnostics) (string, bool) {
-	if isNilInterface(pr) {
+	if pr == nil {
 		return "", false
 	}
 	raw, d := pr.GetKey(ctx, key)

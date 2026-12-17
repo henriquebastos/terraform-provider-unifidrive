@@ -160,7 +160,7 @@ func (r *sharedDriveAccessGrantResource) ModifyPlan(ctx context.Context, req res
 		}
 		exists, liveRole := lookupGrantInDrive(live, pType, pID)
 		liveDigest := client.AccessGrantDigest(driveID, pType, pID, exists, liveRole)
-		priorDigest := requirePrivateDigest(ctx, req.Private, privateKeyAccessGrantDigest, &resp.Diagnostics)
+		priorDigest := requirePrivateDigest(ctx, nonNilPrivateReader(req.Private), privateKeyAccessGrantDigest, &resp.Diagnostics)
 		if resp.Diagnostics.HasError() {
 			return
 		}
@@ -179,7 +179,7 @@ func (r *sharedDriveAccessGrantResource) ModifyPlan(ctx context.Context, req res
 			})
 			return
 		}
-		setPrivateString(ctx, resp.Private, privateKeyAccessGrantDigest, liveDigest, &resp.Diagnostics)
+		setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeyAccessGrantDigest, liveDigest, &resp.Diagnostics)
 		return
 	}
 
@@ -258,9 +258,9 @@ func (r *sharedDriveAccessGrantResource) ModifyPlan(ctx context.Context, req res
 
 	var priorDigest string
 	if isUpdate {
-		priorDigest = requirePrivateDigest(ctx, req.Private, privateKeyAccessGrantDigest, &resp.Diagnostics)
+		priorDigest = requirePrivateDigest(ctx, nonNilPrivateReader(req.Private), privateKeyAccessGrantDigest, &resp.Diagnostics)
 	} else {
-		priorDigest, _ = getOptionalPrivateDigest(ctx, req.Private, privateKeyAccessGrantDigest, &resp.Diagnostics)
+		priorDigest, _ = getOptionalPrivateDigest(ctx, nonNilPrivateReader(req.Private), privateKeyAccessGrantDigest, &resp.Diagnostics)
 	}
 	if resp.Diagnostics.HasError() {
 		return
@@ -282,7 +282,7 @@ func (r *sharedDriveAccessGrantResource) ModifyPlan(ctx context.Context, req res
 	}
 
 	if isUpdate {
-		setPrivateString(ctx, resp.Private, privateKeyAccessGrantDigest, liveDigest, &resp.Diagnostics)
+		setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeyAccessGrantDigest, liveDigest, &resp.Diagnostics)
 	}
 }
 
@@ -330,7 +330,7 @@ func (r *sharedDriveAccessGrantResource) Create(ctx context.Context, req resourc
 	}
 
 	plan.ID = types.StringValue(formatAccessGrantID(driveID, pType, pID))
-	setPrivateString(ctx, resp.Private, privateKeyAccessGrantDigest, client.AccessGrantDigest(driveID, pType, pID, true, role), &resp.Diagnostics)
+	setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeyAccessGrantDigest, client.AccessGrantDigest(driveID, pType, pID, true, role), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -371,7 +371,7 @@ func (r *sharedDriveAccessGrantResource) Read(ctx context.Context, req resource.
 
 	state.ID = types.StringValue(formatAccessGrantID(driveID, pType, pID))
 	state.Role = types.StringValue(liveRole)
-	setPrivateString(ctx, resp.Private, privateKeyAccessGrantDigest, client.AccessGrantDigest(driveID, pType, pID, true, liveRole), &resp.Diagnostics)
+	setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeyAccessGrantDigest, client.AccessGrantDigest(driveID, pType, pID, true, liveRole), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -395,7 +395,7 @@ func (r *sharedDriveAccessGrantResource) Update(ctx context.Context, req resourc
 		return
 	}
 
-	expectedDigest := requirePrivateDigest(ctx, req.Private, privateKeyAccessGrantDigest, &resp.Diagnostics)
+	expectedDigest := requirePrivateDigest(ctx, nonNilPrivateReader(req.Private), privateKeyAccessGrantDigest, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -416,7 +416,7 @@ func (r *sharedDriveAccessGrantResource) Update(ctx context.Context, req resourc
 	}
 
 	plan.ID = types.StringValue(formatAccessGrantID(driveID, pType, pID))
-	setPrivateString(ctx, resp.Private, privateKeyAccessGrantDigest, client.AccessGrantDigest(driveID, pType, pID, true, role), &resp.Diagnostics)
+	setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeyAccessGrantDigest, client.AccessGrantDigest(driveID, pType, pID, true, role), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -455,7 +455,7 @@ func (r *sharedDriveAccessGrantResource) Delete(ctx context.Context, req resourc
 		return
 	}
 
-	expectedDigest := requirePrivateDigest(ctx, req.Private, privateKeyAccessGrantDigest, &resp.Diagnostics)
+	expectedDigest := requirePrivateDigest(ctx, nonNilPrivateReader(req.Private), privateKeyAccessGrantDigest, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}

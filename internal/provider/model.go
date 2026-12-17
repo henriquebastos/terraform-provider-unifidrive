@@ -1,12 +1,30 @@
 package provider
 
 import (
+	"context"
 	"sort"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
 )
+
+func decodeOptionalObject[T any](ctx context.Context, obj types.Object, diags *diag.Diagnostics) (*T, bool) {
+	if obj.IsNull() {
+		return nil, true
+	}
+	if obj.IsUnknown() {
+		return nil, false
+	}
+	var m T
+	diags.Append(obj.As(ctx, &m, basetypes.ObjectAsOptions{})...)
+	if diags.HasError() {
+		return nil, false
+	}
+	return &m, true
+}
 
 func observeQuota(raw int64) (quotaBytes types.Int64, quotaUnlimited types.Bool, quotaKnown types.Bool) {
 	switch {

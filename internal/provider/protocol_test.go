@@ -18,7 +18,7 @@ import (
 func configuredProtoServer(t *testing.T, srv *testnas.Server) tfprotov6.ProviderServer {
 	t.Helper()
 	ctx := context.Background()
-	ps, err := providerserver.NewProtocol6WithError(New("test")())()
+	ps, err := providerserver.NewProtocol6WithError(newWithDeps("test", providerDeps{getenv: mapEnv(nil)})())()
 	if err != nil {
 		t.Fatalf("new protocol6 server: %v", err)
 	}

@@ -165,7 +165,7 @@ func TestAccHardwareReadOnlyV2(t *testing.T) {
 	}
 
 	resource.Test(t, resource.TestCase{
-		ProtoV6ProviderFactories: providerFactories(),
+		ProtoV6ProviderFactories: realEnvProviderFactories(),
 		Steps: []resource.TestStep{{
 			Config: `
 provider "unifidrive" {}
@@ -329,10 +329,9 @@ data "unifidrive_shared_drive_access" "tfacc" {
 	// in this test so rapid plan/apply/refresh/destroy invocations do not trip
 	// UniFi OS's /api/auth/login rate limiter (HTTP 429).
 	factories := map[string]func() (tfprotov6.ProviderServer, error){
-		"unifidrive": providerserver.NewProtocol6WithError(&unifiDriveProvider{
-			version:      "test",
-			sharedClient: c,
-		}),
+		"unifidrive": providerserver.NewProtocol6WithError(newWithDeps("test", providerDeps{
+			newClient: func(client.Config) (*client.Client, error) { return c, nil },
+		})()),
 	}
 
 	resource.Test(t, resource.TestCase{

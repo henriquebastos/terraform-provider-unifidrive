@@ -22,11 +22,11 @@ func (r *sharedDriveResource) Create(ctx context.Context, req resource.CreateReq
 		return
 	}
 
-	planQP, _ := decodeQuotaPolicy(ctx, plan.QuotaPolicy, &resp.Diagnostics)
-	planRB, _ := decodeRecycleBin(ctx, plan.RecycleBin, &resp.Diagnostics)
-	planEnc, _ := decodeEncryption(ctx, plan.Encryption, &resp.Diagnostics)
-	cfgEnc, _ := decodeEncryption(ctx, cfg.Encryption, &resp.Diagnostics)
-	planIA, _ := decodeInitialAccess(ctx, plan.InitialAccess, &resp.Diagnostics)
+	planQP, _ := decodeOptionalObject[sharedDriveQuotaPolicyModel](ctx, plan.QuotaPolicy, &resp.Diagnostics)
+	planRB, _ := decodeOptionalObject[sharedDriveRecycleBinModel](ctx, plan.RecycleBin, &resp.Diagnostics)
+	planEnc, _ := decodeOptionalObject[sharedDriveEncryptionModel](ctx, plan.Encryption, &resp.Diagnostics)
+	cfgEnc, _ := decodeOptionalObject[sharedDriveEncryptionModel](ctx, cfg.Encryption, &resp.Diagnostics)
+	planIA, _ := decodeOptionalObject[sharedDriveInitialAccessModel](ctx, plan.InitialAccess, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -89,7 +89,7 @@ func (r *sharedDriveResource) Create(ctx context.Context, req resource.CreateReq
 		return
 	}
 
-	setPrivateString(ctx, resp.Private, privateKeyDriveDigest, client.DriveDigest(d), &resp.Diagnostics)
+	setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeyDriveDigest, client.DriveDigest(d), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
 
@@ -115,10 +115,10 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 		return
 	}
 
-	stateEnc, _ := decodeEncryption(ctx, state.Encryption, &resp.Diagnostics)
-	planEnc, _ := decodeEncryption(ctx, plan.Encryption, &resp.Diagnostics)
-	planQP, _ := decodeQuotaPolicy(ctx, plan.QuotaPolicy, &resp.Diagnostics)
-	planRB, _ := decodeRecycleBin(ctx, plan.RecycleBin, &resp.Diagnostics)
+	stateEnc, _ := decodeOptionalObject[sharedDriveEncryptionModel](ctx, state.Encryption, &resp.Diagnostics)
+	planEnc, _ := decodeOptionalObject[sharedDriveEncryptionModel](ctx, plan.Encryption, &resp.Diagnostics)
+	planQP, _ := decodeOptionalObject[sharedDriveQuotaPolicyModel](ctx, plan.QuotaPolicy, &resp.Diagnostics)
+	planRB, _ := decodeOptionalObject[sharedDriveRecycleBinModel](ctx, plan.RecycleBin, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -131,7 +131,7 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 	}
 
 	// Fail closed: every Update MUST carry a valid sha256 precondition digest.
-	expectedDigest := requirePrivateDigest(ctx, req.Private, privateKeyDriveDigest, &resp.Diagnostics)
+	expectedDigest := requirePrivateDigest(ctx, nonNilPrivateReader(req.Private), privateKeyDriveDigest, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -234,7 +234,7 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 		return
 	}
 
-	setPrivateString(ctx, resp.Private, privateKeyDriveDigest, client.DriveDigest(updated), &resp.Diagnostics)
+	setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeyDriveDigest, client.DriveDigest(updated), &resp.Diagnostics)
 	m := modelFromDrive(updated)
 	m.AllowRename = plan.AllowRename
 	m.QuotaPolicy = refreshQuotaPolicyObject(ctx, plan.QuotaPolicy, updated, &resp.Diagnostics)

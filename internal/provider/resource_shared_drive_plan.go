@@ -45,8 +45,8 @@ func (r *sharedDriveResource) planCreate(ctx context.Context, req resource.Modif
 		return
 	}
 
-	planEnc, planEncKnown := decodeEncryption(ctx, plan.Encryption, &resp.Diagnostics)
-	cfgEnc, cfgEncKnown := decodeEncryption(ctx, cfg.Encryption, &resp.Diagnostics)
+	planEnc, planEncKnown := decodeOptionalObject[sharedDriveEncryptionModel](ctx, plan.Encryption, &resp.Diagnostics)
+	cfgEnc, cfgEncKnown := decodeOptionalObject[sharedDriveEncryptionModel](ctx, cfg.Encryption, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -141,7 +141,7 @@ func (r *sharedDriveResource) planCreate(ctx context.Context, req resource.Modif
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("storage_pool_id"), pool)...)
 
 	var summaryParts []string
-	if qp, qpKnown := decodeQuotaPolicy(ctx, plan.QuotaPolicy, &resp.Diagnostics); qpKnown {
+	if qp, qpKnown := decodeOptionalObject[sharedDriveQuotaPolicyModel](ctx, plan.QuotaPolicy, &resp.Diagnostics); qpKnown {
 		if q, ok := desiredQuotaGB(qp); ok {
 			if q == -1 {
 				summaryParts = append(summaryParts, "unlimited quota")
@@ -157,7 +157,7 @@ func (r *sharedDriveResource) planCreate(ctx context.Context, req resource.Modif
 	} else if planEncKnown {
 		summaryParts = append(summaryParts, "unencrypted")
 	}
-	if rb, rbKnown := decodeRecycleBin(ctx, plan.RecycleBin, &resp.Diagnostics); rbKnown && rb != nil && !rb.Enabled.IsUnknown() && rb.Enabled.ValueBool() {
+	if rb, rbKnown := decodeOptionalObject[sharedDriveRecycleBinModel](ctx, plan.RecycleBin, &resp.Diagnostics); rbKnown && rb != nil && !rb.Enabled.IsUnknown() && rb.Enabled.ValueBool() {
 		summaryParts = append(summaryParts, "SMB recycle bin enabled")
 	}
 	if !plan.InitialAccess.IsNull() && !plan.InitialAccess.IsUnknown() {
@@ -206,8 +206,8 @@ func (r *sharedDriveResource) planUpdate(ctx context.Context, req resource.Modif
 		return
 	}
 
-	beforeEnc, beforeEncKnown := decodeEncryption(ctx, before.Encryption, &resp.Diagnostics)
-	afterEnc, afterEncKnown := decodeEncryption(ctx, after.Encryption, &resp.Diagnostics)
+	beforeEnc, beforeEncKnown := decodeOptionalObject[sharedDriveEncryptionModel](ctx, before.Encryption, &resp.Diagnostics)
+	afterEnc, afterEncKnown := decodeOptionalObject[sharedDriveEncryptionModel](ctx, after.Encryption, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -255,7 +255,7 @@ func (r *sharedDriveResource) planUpdate(ctx context.Context, req resource.Modif
 		}
 	}
 
-	afterQP, afterQPKnown := decodeQuotaPolicy(ctx, after.QuotaPolicy, &resp.Diagnostics)
+	afterQP, afterQPKnown := decodeOptionalObject[sharedDriveQuotaPolicyModel](ctx, after.QuotaPolicy, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -300,9 +300,9 @@ func (r *sharedDriveResource) planUpdate(ctx context.Context, req resource.Modif
 	// ModifyPlan can never overwrite an absent digest with mutated NAS state.
 	var priorDigest string
 	if isUpdate {
-		priorDigest = requirePrivateDigest(ctx, req.Private, privateKeyDriveDigest, &resp.Diagnostics)
+		priorDigest = requirePrivateDigest(ctx, nonNilPrivateReader(req.Private), privateKeyDriveDigest, &resp.Diagnostics)
 	} else {
-		priorDigest, _ = getOptionalPrivateDigest(ctx, req.Private, privateKeyDriveDigest, &resp.Diagnostics)
+		priorDigest, _ = getOptionalPrivateDigest(ctx, nonNilPrivateReader(req.Private), privateKeyDriveDigest, &resp.Diagnostics)
 	}
 	if resp.Diagnostics.HasError() {
 		return
@@ -325,7 +325,7 @@ func (r *sharedDriveResource) planUpdate(ctx context.Context, req resource.Modif
 	}
 
 	if isUpdate {
-		setPrivateString(ctx, resp.Private, privateKeyDriveDigest, liveDigest, &resp.Diagnostics)
+		setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeyDriveDigest, liveDigest, &resp.Diagnostics)
 		if resp.Diagnostics.HasError() {
 			return
 		}

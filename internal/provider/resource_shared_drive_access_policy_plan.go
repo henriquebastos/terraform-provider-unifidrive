@@ -104,9 +104,9 @@ func (r *sharedDriveAccessPolicyResource) ModifyPlan(ctx context.Context, req re
 
 	var priorDigest string
 	if isUpdate {
-		priorDigest = requirePrivateDigest(ctx, req.Private, privateKeyAccessPolicyDigest, &resp.Diagnostics)
+		priorDigest = requirePrivateDigest(ctx, nonNilPrivateReader(req.Private), privateKeyAccessPolicyDigest, &resp.Diagnostics)
 	} else {
-		priorDigest, _ = getOptionalPrivateDigest(ctx, req.Private, privateKeyAccessPolicyDigest, &resp.Diagnostics)
+		priorDigest, _ = getOptionalPrivateDigest(ctx, nonNilPrivateReader(req.Private), privateKeyAccessPolicyDigest, &resp.Diagnostics)
 	}
 	if resp.Diagnostics.HasError() {
 		return
@@ -128,7 +128,7 @@ func (r *sharedDriveAccessPolicyResource) ModifyPlan(ctx context.Context, req re
 	}
 
 	if isUpdate {
-		setPrivateString(ctx, resp.Private, privateKeyAccessPolicyDigest, liveDigest, &resp.Diagnostics)
+		setPrivateString(ctx, nonNilPrivateWriter(resp.Private), privateKeyAccessPolicyDigest, liveDigest, &resp.Diagnostics)
 	}
 }
 

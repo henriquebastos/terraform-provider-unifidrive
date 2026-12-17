@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
 )
 
@@ -553,5 +555,87 @@ func TestRunProbeRejectsSymlinksAndSurfacesArtifactWriteErrors(t *testing.T) {
 	// Remaining endpoints (like v2_storage) must STILL have been probed and written.
 	if _, err := os.Stat(filepath.Join(fixturesDir, "v2_storage.json")); err != nil {
 		t.Fatalf("expected remaining endpoint fixture v2_storage.json to be written: %v", err)
+	}
+}
+
+type fakeProber struct {
+	mode client.AuthMode
+	fn   func(ctx context.Context, path string) (client.ProbeResult, error)
+}
+
+func (f fakeProber) AuthMode() client.AuthMode { return f.mode }
+func (f fakeProber) ProbeGET(ctx context.Context, p string) (client.ProbeResult, error) {
+	return f.fn(ctx, p)
+}
+
+func TestRunProbeAcceptsNarrowProberInterface(t *testing.T) {
+	outDir := filepath.Join(t.TempDir(), "probe-fake")
+	fp := fakeProber{
+		mode: client.AuthModeAPIKey,
+		fn: func(_ context.Context, p string) (client.ProbeResult, error) {
+			return client.ProbeResult{
+				Path:        p,
+				Status:      http.StatusOK,
+				ContentType: "application/json",
+				RawSize:     14,
+				IsJSON:      true,
+				Body:        json.RawMessage(`{"ok":true}`),
+			}, nil
+		},
+	}
+
+	report, err := RunProbe(context.Background(), fp, RunOptions{
+		OutDir: outDir,
+		Endpoints: []EndpointSpec{
+			{Name: "custom_check", Category: "system", Path: "/proxy/drive/api/v2/systems/device-info"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunProbe: %v", err)
+	}
+	if report.AuthMode != string(client.AuthModeAPIKey) || report.Succeeded != 1 || report.Total != 1 {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+}
+
+func TestBuildClientConfigInjectedReadFile(t *testing.T) {
+	var seenPath string
+	cfg, err := buildClientConfig(
+		mapEnv(map[string]string{
+			envURL:        "https://nas.example.local",
+			envAPIKey:     testnas.DefaultAPIKey,
+			envCACertFile: "/virtual/ca/../ca.pem",
+		}),
+		func(p string) ([]byte, error) {
+			seenPath = p
+			return []byte("FAKE-PEM"), nil
+		},
+		0,
+		false,
+	)
+	if err != nil {
+		t.Fatalf("buildClientConfig: %v", err)
+	}
+	if seenPath != "/virtual/ca.pem" {
+		t.Fatalf("readFile path = %q, want %q", seenPath, "/virtual/ca.pem")
+	}
+	if string(cfg.CAPEM) != "FAKE-PEM" {
+		t.Fatalf("CAPEM = %q, want FAKE-PEM", string(cfg.CAPEM))
+	}
+
+	_, err = buildClientConfig(
+		mapEnv(map[string]string{
+			envURL:        "https://nas.example.local",
+			envAPIKey:     testnas.DefaultAPIKey,
+			envCACertFile: "/virtual/missing.pem",
+		}),
+		func(string) ([]byte, error) {
+			return nil, errors.New("boom")
+		},
+		0,
+		false,
+	)
+	if err == nil || !strings.Contains(err.Error(), envCACertFile) || strings.Contains(err.Error(), "/virtual/missing.pem") {
+		t.Fatalf("expected sanitized readFile error referencing %s without path, got: %v", envCACertFile, err)
 	}
 }

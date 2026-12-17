@@ -49,14 +49,48 @@ var (
 	_ provider.ProviderWithValidateConfig = (*unifiDriveProvider)(nil)
 )
 
+type providerDeps struct {
+	getenv    func(string) string
+	readFile  func(string) ([]byte, error)
+	newClient func(client.Config) (*client.Client, error)
+}
+
+func defaultProviderDeps() providerDeps {
+	return providerDeps{
+		getenv:    os.Getenv,
+		readFile:  os.ReadFile,
+		newClient: client.New,
+	}
+}
+
 type unifiDriveProvider struct {
-	version      string
-	sharedClient *client.Client
+	version string
+	deps    providerDeps
 }
 
 // New returns the constructor expected by providerserver.
 func New(version string) func() provider.Provider {
-	return func() provider.Provider { return &unifiDriveProvider{version: version} }
+	return newWithDeps(version, defaultProviderDeps())
+}
+
+func newWithDeps(version string, deps providerDeps) func() provider.Provider {
+	return func() provider.Provider {
+		return &unifiDriveProvider{version: version, deps: deps}
+	}
+}
+
+func (p *unifiDriveProvider) resolvedDeps() providerDeps {
+	d := p.deps
+	if d.getenv == nil {
+		d.getenv = os.Getenv
+	}
+	if d.readFile == nil {
+		d.readFile = os.ReadFile
+	}
+	if d.newClient == nil {
+		d.newClient = client.New
+	}
+	return d
 }
 
 type providerModel struct {
@@ -148,20 +182,20 @@ func (p *unifiDriveProvider) Schema(_ context.Context, _ provider.SchemaRequest,
 
 // resolveStringAttr returns the resolved value for an optional string attribute
 // with environment fallback. Unknown HCL values are never substituted with env.
-func resolveStringAttr(v types.String, env string) string {
+func resolveStringAttr(v types.String, env string, getenv func(string) string) string {
 	if v.IsUnknown() {
 		return ""
 	}
 	if !v.IsNull() && v.ValueString() != "" {
 		return v.ValueString()
 	}
-	return os.Getenv(env)
+	return getenv(env)
 }
 
-func validateProviderConflicts(m providerModel, diags *diag.Diagnostics) {
-	username := resolveStringAttr(m.Username, envUsername)
-	password := resolveStringAttr(m.Password, envPassword)
-	apiKey := resolveStringAttr(m.APIKey, envAPIKey)
+func validateProviderConflicts(m providerModel, getenv func(string) string, diags *diag.Diagnostics) {
+	username := resolveStringAttr(m.Username, envUsername, getenv)
+	password := resolveStringAttr(m.Password, envPassword, getenv)
+	apiKey := resolveStringAttr(m.APIKey, envAPIKey, getenv)
 	if (username != "" || password != "") && apiKey != "" {
 		diags.AddError(
 			"Conflicting authentication configuration",
@@ -169,8 +203,8 @@ func validateProviderConflicts(m providerModel, diags *diag.Diagnostics) {
 		)
 	}
 
-	caFile := resolveStringAttr(m.CACertFile, envCACertFile)
-	caPEM := resolveStringAttr(m.CACertPEM, envCACertPEM)
+	caFile := resolveStringAttr(m.CACertFile, envCACertFile, getenv)
+	caPEM := resolveStringAttr(m.CACertPEM, envCACertPEM, getenv)
 	if caFile != "" && caPEM != "" {
 		diags.AddError(
 			"Conflicting CA certificate configuration",
@@ -185,7 +219,7 @@ func (p *unifiDriveProvider) ValidateConfig(ctx context.Context, req provider.Va
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	validateProviderConflicts(m, &resp.Diagnostics)
+	validateProviderConflicts(m, p.resolvedDeps().getenv, &resp.Diagnostics)
 }
 
 func (p *unifiDriveProvider) Configure(ctx context.Context, req provider.ConfigureRequest, r *provider.ConfigureResponse) {
@@ -218,9 +252,11 @@ func (p *unifiDriveProvider) Configure(ctx context.Context, req provider.Configu
 		return
 	}
 
+	deps := p.resolvedDeps()
+
 	insecure := m.InsecureSkipVerify.ValueBool()
 	if m.InsecureSkipVerify.IsNull() {
-		if v := os.Getenv(envInsecureSkipVerify); v != "" {
+		if v := deps.getenv(envInsecureSkipVerify); v != "" {
 			b, err := strconv.ParseBool(v)
 			if err != nil {
 				r.Diagnostics.AddError("Invalid environment variable",
@@ -241,7 +277,7 @@ func (p *unifiDriveProvider) Configure(ctx context.Context, req provider.Configu
 	timeoutSecs := defaultTimeoutSeconds
 	if !m.TimeoutSeconds.IsNull() {
 		timeoutSecs = m.TimeoutSeconds.ValueInt64()
-	} else if v := os.Getenv(envTimeoutSeconds); v != "" {
+	} else if v := deps.getenv(envTimeoutSeconds); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || n < minTimeoutSeconds || n > maxTimeoutSeconds {
 			r.Diagnostics.AddError("Invalid environment variable",
@@ -251,17 +287,17 @@ func (p *unifiDriveProvider) Configure(ctx context.Context, req provider.Configu
 		timeoutSecs = n
 	}
 
-	validateProviderConflicts(m, &r.Diagnostics)
+	validateProviderConflicts(m, deps.getenv, &r.Diagnostics)
 	if r.Diagnostics.HasError() {
 		return
 	}
 
-	baseURL := resolveStringAttr(m.URL, envURL)
-	username := resolveStringAttr(m.Username, envUsername)
-	password := resolveStringAttr(m.Password, envPassword)
-	apiKey := resolveStringAttr(m.APIKey, envAPIKey)
-	caFile := resolveStringAttr(m.CACertFile, envCACertFile)
-	caPEM := resolveStringAttr(m.CACertPEM, envCACertPEM)
+	baseURL := resolveStringAttr(m.URL, envURL, deps.getenv)
+	username := resolveStringAttr(m.Username, envUsername, deps.getenv)
+	password := resolveStringAttr(m.Password, envPassword, deps.getenv)
+	apiKey := resolveStringAttr(m.APIKey, envAPIKey, deps.getenv)
+	caFile := resolveStringAttr(m.CACertFile, envCACertFile, deps.getenv)
+	caPEM := resolveStringAttr(m.CACertPEM, envCACertPEM, deps.getenv)
 
 	secrets := collectSecrets(password, apiKey, caPEM)
 
@@ -275,7 +311,7 @@ func (p *unifiDriveProvider) Configure(ctx context.Context, req provider.Configu
 	}
 	switch {
 	case caFile != "":
-		pemBytes, err := os.ReadFile(caFile) //nolint:gosec // path chosen by the user
+		pemBytes, err := deps.readFile(caFile)
 		if err != nil {
 			r.Diagnostics.AddError("Unreadable CA certificate", safeCAFileReadError(err))
 			return
@@ -285,14 +321,10 @@ func (p *unifiDriveProvider) Configure(ctx context.Context, req provider.Configu
 		cfg.CAPEM = []byte(caPEM)
 	}
 
-	c := p.sharedClient
-	if c == nil {
-		var err error
-		c, err = client.New(cfg)
-		if err != nil {
-			r.Diagnostics.AddError("Incomplete UniFi Drive configuration", redactDiagText(err.Error(), secrets...))
-			return
-		}
+	c, err := deps.newClient(cfg)
+	if err != nil {
+		r.Diagnostics.AddError("Incomplete UniFi Drive configuration", redactDiagText(err.Error(), secrets...))
+		return
 	}
 	pc := &providerClient{client: c, secrets: secrets}
 	r.DataSourceData = pc
