@@ -16,6 +16,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
 )
 
 const privateKeyAccessGrantDigest = "access_grant_digest"
@@ -158,7 +159,7 @@ func (r *sharedDriveAccessGrantResource) ModifyPlan(ctx context.Context, req res
 			}, err)
 			return
 		}
-		exists, liveRole := lookupGrantInDrive(live, pType, pID)
+		exists, liveRole := drivecore.FindGrantRole(live, pType, pID)
 		liveDigest := client.AccessGrantDigest(driveID, pType, pID, exists, liveRole)
 		priorDigest := requirePrivateDigest(ctx, nonNilPrivateReader(req.Private), privateKeyAccessGrantDigest, &resp.Diagnostics)
 		if resp.Diagnostics.HasError() {
@@ -243,7 +244,7 @@ func (r *sharedDriveAccessGrantResource) ModifyPlan(ctx context.Context, req res
 	}
 
 	isUpdate := !req.Plan.Raw.Equal(req.State.Raw)
-	exists, liveRole := lookupGrantInDrive(live, pType, pID)
+	exists, liveRole := drivecore.FindGrantRole(live, pType, pID)
 	liveDigest := client.AccessGrantDigest(driveID, pType, pID, exists, liveRole)
 
 	var priorDigest string
@@ -297,7 +298,7 @@ func (r *sharedDriveAccessGrantResource) Create(ctx context.Context, req resourc
 		return
 	}
 
-	exists, liveRole := lookupGrantInDrive(live, pType, pID)
+	exists, liveRole := drivecore.FindGrantRole(live, pType, pID)
 	baselineDigest := client.AccessGrantDigest(driveID, pType, pID, exists, liveRole)
 	if _, err := r.c.UpsertDriveAccessGrant(ctx, driveID, pType, pID, role, baselineDigest); err != nil {
 		appendClientError(&resp.Diagnostics, diagContext{
@@ -341,7 +342,7 @@ func (r *sharedDriveAccessGrantResource) Read(ctx context.Context, req resource.
 		return
 	}
 
-	exists, liveRole := lookupGrantInDrive(live, pType, pID)
+	exists, liveRole := drivecore.FindGrantRole(live, pType, pID)
 	if !exists {
 		// Parent drive still exists, and ONLY this grant was revoked externally:
 		// remove the grant from state so the next plan proposes re-creating it.
@@ -478,7 +479,7 @@ func (r *sharedDriveAccessGrantResource) ImportState(ctx context.Context, req re
 }
 
 func checkCreateAccessGrantBaseline(live client.Drive, principalType, principalID, desiredRole string) error {
-	exists, liveRole := lookupGrantInDrive(live, principalType, principalID)
+	exists, liveRole := drivecore.FindGrantRole(live, principalType, principalID)
 	if !exists || liveRole == desiredRole {
 		return nil
 	}
@@ -491,21 +492,4 @@ func checkCreateAccessGrantBaseline(live client.Drive, principalType, principalI
 
 func formatAccessGrantID(driveID, principalType, principalID string) string {
 	return driveID + ":" + principalType + ":" + principalID
-}
-
-func lookupGrantInDrive(d client.Drive, principalType, principalID string) (bool, string) {
-	if principalType == client.PrincipalTypeUser {
-		for _, m := range d.Members {
-			if m.ID == principalID {
-				return true, m.Role
-			}
-		}
-		return false, ""
-	}
-	for _, g := range d.Groups {
-		if g.ID == principalID {
-			return true, g.Role
-		}
-	}
-	return false, ""
 }

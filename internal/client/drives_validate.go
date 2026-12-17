@@ -3,7 +3,6 @@ package client
 import (
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
@@ -134,63 +133,17 @@ func translateDriveCoreViolation(err error, path string) error {
 }
 
 func canonicalizeDriveMembers(in []DriveMember, path string) ([]DriveMember, error) {
-	out := make([]DriveMember, 0, len(in))
-	seen := make(map[string]bool, len(in))
-	for _, m := range in {
-		if strings.TrimSpace(m.ID) == "" || strings.TrimSpace(m.ID) != m.ID {
-			return nil, &Error{
-				Kind:    KindUnsupported,
-				Code:    "invalid_member",
-				Path:    path,
-				Message: "member id must be non-empty without leading or trailing whitespace",
-			}
-		}
-		id := m.ID
-		if seen[id] {
-			return nil, &Error{
-				Kind:    KindConflict,
-				Code:    "duplicate_member",
-				Path:    path,
-				Message: fmt.Sprintf("duplicate member id %q", sanitizeDiagIdent(id)),
-			}
-		}
-		if err := ValidateDriveRole(m.Role); err != nil {
-			return nil, err
-		}
-		seen[id] = true
-		out = append(out, DriveMember{ID: id, Role: m.Role})
+	out, err := drivecore.CanonicalizeDriveMembers(in)
+	if err != nil {
+		return nil, translateDriveCoreViolation(err, path)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
 }
 
 func canonicalizeDriveGroups(in []DriveGroup, path string) ([]DriveGroup, error) {
-	out := make([]DriveGroup, 0, len(in))
-	seen := make(map[string]bool, len(in))
-	for _, g := range in {
-		if strings.TrimSpace(g.ID) == "" || strings.TrimSpace(g.ID) != g.ID {
-			return nil, &Error{
-				Kind:    KindUnsupported,
-				Code:    "invalid_group",
-				Path:    path,
-				Message: "group id must be non-empty without leading or trailing whitespace",
-			}
-		}
-		id := g.ID
-		if seen[id] {
-			return nil, &Error{
-				Kind:    KindConflict,
-				Code:    "duplicate_group",
-				Path:    path,
-				Message: fmt.Sprintf("duplicate group id %q", sanitizeDiagIdent(id)),
-			}
-		}
-		if err := ValidateDriveRole(g.Role); err != nil {
-			return nil, err
-		}
-		seen[id] = true
-		out = append(out, DriveGroup{ID: id, Role: g.Role})
+	out, err := drivecore.CanonicalizeDriveGroups(in)
+	if err != nil {
+		return nil, translateDriveCoreViolation(err, path)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
 }

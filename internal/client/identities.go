@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
 )
 
 const (
@@ -75,25 +77,11 @@ func (u *IdentityUser) UnmarshalJSON(data []byte) error {
 // absent, fallback is restricted strictly to verified privileged system roles
 // (SystemRole == true).
 func (u IdentityUser) IsDriveAdmin() bool {
-	if perms, hasDrivePerm := u.Permissions["drive.management"]; hasDrivePerm {
-		for _, p := range perms {
-			switch strings.ToLower(strings.TrimSpace(p)) {
-			case "admin", "super_admin", "owner":
-				return true
-			}
-		}
-		return false
+	roles := make([]drivecore.AccessUserRole, len(u.Roles))
+	for i, r := range u.Roles {
+		roles[i] = drivecore.AccessUserRole{Name: r.Name, SystemRole: r.SystemRole}
 	}
-	for _, r := range u.Roles {
-		if !r.SystemRole {
-			continue
-		}
-		switch strings.ToLower(strings.TrimSpace(r.Name)) {
-		case "owner", "super admin", "super_admin", "drive admin", "drive_admin":
-			return true
-		}
-	}
-	return false
+	return drivecore.IsDriveAdmin(u.Permissions, roles)
 }
 
 // IdentityGroup mirrors one group returned by GET /proxy/users/api/v2/user_groups.

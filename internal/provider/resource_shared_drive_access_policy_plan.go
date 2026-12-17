@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -11,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
 )
 
 func (r *sharedDriveAccessPolicyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
@@ -139,38 +139,17 @@ func checkCreateAccessPolicyBaseline(live client.SharedDriveAccessAnalysis, desi
 }
 
 func checkExclusivityProof(a client.SharedDriveAccessAnalysis, proposedGroups []client.DriveGroup, diags *diag.Diagnostics) {
-	unverifiableSet := make(map[string]bool, len(a.UnverifiableChannels))
-	for _, ch := range a.UnverifiableChannels {
-		unverifiableSet[ch] = true
+	gaps := drivecore.EvaluateExclusivityProof(a, proposedGroups)
+	if len(gaps) == 0 {
+		return
 	}
-	for _, ch := range a.UnverifiableProposedGroups(proposedGroups) {
-		unverifiableSet[ch] = true
+	reasons := make([]string, len(gaps))
+	for i, g := range gaps {
+		reasons[i] = g.Summary
 	}
-	unverifiable := make([]string, 0, len(unverifiableSet))
-	for ch := range unverifiableSet {
-		unverifiable = append(unverifiable, ch)
-	}
-	sort.Strings(unverifiable)
-
-	var reasons []string
-	if !a.ExclusivityVerifiable || len(unverifiable) > 0 {
-		reasons = append(reasons, fmt.Sprintf("access exclusivity is not fully verifiable (unverifiable channels: %s)", strings.Join(unverifiable, ", ")))
-	}
-	if len(a.NFSExports) > 0 {
-		clients := make([]string, 0, len(a.NFSExports))
-		for _, e := range a.NFSExports {
-			clients = append(clients, fmt.Sprintf("%s (%s)", e.Client, e.Permission))
-		}
-		reasons = append(reasons, fmt.Sprintf("active NFS exports exist outside RBAC: %s", strings.Join(clients, ", ")))
-	}
-	if len(a.PublicLinks) > 0 {
-		reasons = append(reasons, fmt.Sprintf("%d active public file-sharing link(s) are attributed to this shared drive", len(a.PublicLinks)))
-	}
-	if len(reasons) > 0 {
-		diags.AddAttributeError(
-			path.Root("require_exclusivity_proof"),
-			"Exclusivity proof failed",
-			fmt.Sprintf("Shared drive %q (%s) failed require_exclusivity_proof: %s.", a.DriveName, a.DriveID, strings.Join(reasons, "; ")),
-		)
-	}
+	diags.AddAttributeError(
+		path.Root("require_exclusivity_proof"),
+		"Exclusivity proof failed",
+		fmt.Sprintf("Shared drive %q (%s) failed require_exclusivity_proof: %s.", a.DriveName, a.DriveID, strings.Join(reasons, "; ")),
+	)
 }

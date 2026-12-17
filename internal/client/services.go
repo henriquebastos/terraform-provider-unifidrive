@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
 )
 
 const (
@@ -38,21 +40,8 @@ type NFSServiceSettings struct {
 	Enabled bool `json:"enabled"`
 }
 
-// FileSharingLink mirrors one public share link returned by
-// GET /proxy/drive/api/v1/file-sharing/links.
-type FileSharingLink struct {
-	ID            string `json:"id"`
-	Type          string `json:"type,omitempty"`
-	Path          string `json:"path,omitempty"`
-	DriveID       string `json:"driveId,omitempty"`
-	SharedDriveID string `json:"sharedDriveId,omitempty"`
-	DriveName     string `json:"driveName,omitempty"`
-	ExpiresAt     string `json:"expiresAt,omitempty"`
-	AccessLimit   *int   `json:"accessLimit,omitempty"`
-	UploadEnabled bool   `json:"uploadEnabled,omitempty"`
-	HasPassword   bool   `json:"hasPassword,omitempty"`
-	Status        string `json:"status,omitempty"`
-}
+// FileSharingLink is re-exported from internal/drivecore as an alias.
+type FileSharingLink = drivecore.FileSharingLink
 
 // FileSharingSettings aggregates GET /v1/file-sharing/info,
 // GET /v1/file-sharing/settings, and GET /v1/file-sharing/links.

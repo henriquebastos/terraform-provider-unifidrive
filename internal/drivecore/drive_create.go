@@ -2,7 +2,6 @@ package drivecore
 
 import (
 	"fmt"
-	"sort"
 	"strings"
 )
 
@@ -162,11 +161,11 @@ func ValidateCreateOptions(opts CreateSharedDriveOptions) (security string, memb
 	if err := ValidateQuotaGB(opts.QuotaGB); err != nil {
 		return "", nil, nil, err
 	}
-	members, err = canonicalizeCreateMembers(opts.Members)
+	members, err = CanonicalizeDriveMembers(opts.Members)
 	if err != nil {
 		return "", nil, nil, err
 	}
-	groups, err = canonicalizeCreateGroups(opts.Groups)
+	groups, err = CanonicalizeDriveGroups(opts.Groups)
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -190,75 +189,6 @@ func ValidateCreateOptions(opts CreateSharedDriveOptions) (security string, memb
 		}
 	}
 	return security, members, groups, nil
-}
-
-func isValidCreateRole(role string) bool {
-	switch role {
-	case "admin", "owner", "editor", "viewer":
-		return true
-	default:
-		return false
-	}
-}
-
-func canonicalizeCreateMembers(in []DriveMember) ([]DriveMember, error) {
-	out := make([]DriveMember, 0, len(in))
-	seen := make(map[string]bool, len(in))
-	for _, m := range in {
-		if strings.TrimSpace(m.ID) == "" || strings.TrimSpace(m.ID) != m.ID {
-			return nil, &Violation{
-				Reason:  ReasonInvalidMember,
-				Message: "member id must be non-empty without leading or trailing whitespace",
-			}
-		}
-		if seen[m.ID] {
-			return nil, &Violation{
-				Reason:  ReasonDuplicateMember,
-				ID:      m.ID,
-				Message: fmt.Sprintf("duplicate member id %q", safeIdent(m.ID)),
-			}
-		}
-		if !isValidCreateRole(m.Role) {
-			return nil, &Violation{
-				Reason:  ReasonInvalidRole,
-				Message: fmt.Sprintf("invalid drive role %q (expected admin, owner, editor, or viewer)", m.Role),
-			}
-		}
-		seen[m.ID] = true
-		out = append(out, DriveMember{ID: m.ID, Role: m.Role})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out, nil
-}
-
-func canonicalizeCreateGroups(in []DriveGroup) ([]DriveGroup, error) {
-	out := make([]DriveGroup, 0, len(in))
-	seen := make(map[string]bool, len(in))
-	for _, g := range in {
-		if strings.TrimSpace(g.ID) == "" || strings.TrimSpace(g.ID) != g.ID {
-			return nil, &Violation{
-				Reason:  ReasonInvalidGroup,
-				Message: "group id must be non-empty without leading or trailing whitespace",
-			}
-		}
-		if seen[g.ID] {
-			return nil, &Violation{
-				Reason:  ReasonDuplicateGroup,
-				ID:      g.ID,
-				Message: fmt.Sprintf("duplicate group id %q", safeIdent(g.ID)),
-			}
-		}
-		if !isValidCreateRole(g.Role) {
-			return nil, &Violation{
-				Reason:  ReasonInvalidRole,
-				Message: fmt.Sprintf("invalid drive role %q (expected admin, owner, editor, or viewer)", g.Role),
-			}
-		}
-		seen[g.ID] = true
-		out = append(out, DriveGroup{ID: g.ID, Role: g.Role})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out, nil
 }
 
 // MatchCreatedDrive locates the unique newly created shared drive in after
@@ -334,15 +264,8 @@ func VerifyCreatedDriveConvergence(created Drive, wantSecurity string, wantQuota
 			Message: fmt.Sprintf("shared drive %q created (id %s) with sambaRecycleEnabled not matching requested %t", created.Name, created.ID, wantRecycle),
 		}
 	}
-	gotMembers := make([]DriveMember, len(created.Members))
-	copy(gotMembers, created.Members)
-	sort.Slice(gotMembers, func(i, j int) bool { return gotMembers[i].ID < gotMembers[j].ID })
-
-	gotGroups := make([]DriveGroup, len(created.Groups))
-	copy(gotGroups, created.Groups)
-	sort.Slice(gotGroups, func(i, j int) bool { return gotGroups[i].ID < gotGroups[j].ID })
-
-	if !membersSliceEqual(gotMembers, wantMembers) || !groupsSliceEqual(gotGroups, wantGroups) {
+	gotAccess := CanonicalAccessState(created)
+	if !DriveMembersEqual(gotAccess.Members, wantMembers) || !DriveGroupsEqual(gotAccess.Groups, wantGroups) {
 		return &Violation{
 			Reason:  ReasonCreateNotConverged,
 			ID:      created.ID,
@@ -350,28 +273,4 @@ func VerifyCreatedDriveConvergence(created Drive, wantSecurity string, wantQuota
 		}
 	}
 	return nil
-}
-
-func membersSliceEqual(a, b []DriveMember) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func groupsSliceEqual(a, b []DriveGroup) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
