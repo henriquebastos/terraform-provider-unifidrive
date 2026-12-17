@@ -11,8 +11,9 @@ import (
 
 const (
 	// Hardware-verified UniFi Drive 4.6.4 snapshot limits for shared drives.
-	MinMaxSnapshotsShared = 1
-	MaxSnapshotsShared    = 256
+	MinMaxSnapshotsShared      = 1
+	MaxSnapshotsShared         = 256
+	MaxSnapshotIntervalMinutes = 720
 
 	systemsSnapshotPath = "/systems/snapshot"
 )
@@ -117,12 +118,12 @@ func ValidateSnapshotPolicy(policy SnapshotPolicy) error {
 }
 
 func validateSnapshotSchedule(s SnapshotSchedule) error {
-	if s.Interval < 0 {
+	if s.Interval < 0 || s.Interval > MaxSnapshotIntervalMinutes {
 		return &Error{
 			Kind:    KindUnsupported,
 			Code:    "invalid_snapshot_schedule",
 			Path:    "/snapshot-settings/shared",
-			Message: fmt.Sprintf("schedule.interval must be >= 0, got %d", s.Interval),
+			Message: fmt.Sprintf("schedule.interval must be between 0 and %d, got %d", MaxSnapshotIntervalMinutes, s.Interval),
 		}
 	}
 	if s.FirstRunTime != "" {

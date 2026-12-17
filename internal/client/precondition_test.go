@@ -146,7 +146,7 @@ func TestSnapshotPolicyDigest(t *testing.T) {
 			Weekdays:     "*",
 			FirstRunTime: "02:00",
 			LastRunTime:  "02:00",
-			Interval:     1440,
+			Interval:     0,
 		},
 	}
 	d1 := SnapshotPolicyDigest("d-1", p1)

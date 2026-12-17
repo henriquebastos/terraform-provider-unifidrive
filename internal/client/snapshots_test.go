@@ -39,7 +39,7 @@ func TestPutSharedDriveSnapshotPolicyPruneGuardAndNoDelete(t *testing.T) {
 				Weekdays:     "*",
 				FirstRunTime: "02:00",
 				LastRunTime:  "02:00",
-				Interval:     1440,
+				Interval:     0,
 			},
 			Records: []testnas.SnapshotRecord{
 				{ID: "s1", CreatedAt: "2026-01-01T02:00:00Z", Locked: false},
@@ -73,6 +73,8 @@ func TestPutSharedDriveSnapshotPolicyPruneGuardAndNoDelete(t *testing.T) {
 		{Enabled: true, MaxSnapshots: 16, Schedule: SnapshotSchedule{Enable: true, Monthdays: "0", FirstRunTime: "02:00"}},
 		{Enabled: true, MaxSnapshots: 16, Schedule: SnapshotSchedule{Enable: true, FirstRunTime: "02:00"}},
 		{Enabled: true, MaxSnapshots: 16, Schedule: SnapshotSchedule{Enable: true, Weekdays: "*", FirstRunTime: "10:00", LastRunTime: "08:00"}},
+		{Enabled: true, MaxSnapshots: 16, Schedule: SnapshotSchedule{Enable: false, Weekdays: "*", FirstRunTime: "00:00", LastRunTime: "23:59", Interval: 721}},
+		{Enabled: true, MaxSnapshots: 16, Schedule: SnapshotSchedule{Enable: false, Weekdays: "*", FirstRunTime: "00:00", LastRunTime: "23:59", Interval: 1440}},
 	}
 	for i, bad := range invalidPolicies {
 		if _, err := c.PutSharedDriveSnapshotPolicy(ctx, "d-media", bad, SnapshotApplyOptions{}); !IsKind(err, KindUnsupported) {

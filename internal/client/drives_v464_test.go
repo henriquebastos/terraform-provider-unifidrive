@@ -296,12 +296,13 @@ func TestDeleteDisposableSharedDrivePrefixGuard(t *testing.T) {
 		t.Fatalf("expected 0 batch operations after exact name mismatch, got %d", len(srv.BatchOperations()))
 	}
 
-	// Exact match succeeds cleanly.
+	// Exact match deactivates then deletes cleanly (Drive 4.6.4 requires deactivation before delete).
 	if err := c.DeleteDisposableSharedDrive(ctx, disposable.ID, "tfacc_", "tfacc_disposable_1"); err != nil {
 		t.Fatalf("DeleteDisposableSharedDrive: %v", err)
 	}
-	if len(srv.BatchOperations()) != 1 || srv.BatchOperations()[0]["action"] != "delete" {
-		t.Fatalf("unexpected batch operations: %+v", srv.BatchOperations())
+	ops := srv.BatchOperations()
+	if len(ops) != 2 || ops[0]["action"] != "deactivate" || ops[1]["action"] != "delete" {
+		t.Fatalf("unexpected batch operations: %+v", ops)
 	}
 	if _, err := c.DriveByID(ctx, disposable.ID); !errors.Is(err, ErrDriveNotFound) {
 		t.Fatalf("expected disposable drive to be deleted, got %v", err)

@@ -572,7 +572,7 @@ func (s *Server) handlePutSnapshotSettingsLocked(w http.ResponseWriter, r *http.
 		writeEnvelope(w, http.StatusBadRequest, nil, map[string]string{"code": "ErrJSON", "msg": "invalid snapshot setting payload"})
 		return
 	}
-	if req.Name != driveName || !req.Enabled || req.MaxSnapshots < 1 || req.MaxSnapshots > 256 {
+	if req.Name != driveName || !req.Enabled || req.MaxSnapshots < 1 || req.MaxSnapshots > 256 || req.Schedule.Interval < 0 || req.Schedule.Interval > 720 {
 		s.recordViolationLocked("PUT /snapshot-settings/shared/%s invalid body: %+v", driveName, req)
 		writeEnvelope(w, http.StatusBadRequest, nil, map[string]string{"code": "ErrValidation", "msg": "invalid snapshot settings"})
 		return
@@ -709,6 +709,13 @@ func (s *Server) handleSharedBatchOperationLocked(w http.ResponseWriter, r *http
 		kept := make([]Drive, 0, len(s.drives))
 		for _, d := range s.drives {
 			if d.Type == "shared" && targets[d.Name] {
+				if !strings.EqualFold(d.Status, "deactivated") {
+					writeEnvelope(w, http.StatusInternalServerError, nil, map[string]string{
+						"code": "ErrInternal",
+						"msg":  "deleted shared drive db record err: shared drive is not deactivated",
+					})
+					return
+				}
 				matched++
 				continue
 			}
@@ -722,7 +729,7 @@ func (s *Server) handleSharedBatchOperationLocked(w http.ResponseWriter, r *http
 	case "activate", "deactivate":
 		status := "active"
 		if req.Action == "deactivate" {
-			status = "inactive"
+			status = "deactivated"
 		}
 		targets := make(map[string]bool, len(req.Names))
 		for _, n := range req.Names {

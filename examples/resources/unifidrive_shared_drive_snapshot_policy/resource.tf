@@ -8,7 +8,7 @@ resource "unifidrive_shared_drive_snapshot_policy" "models" {
   weekdays         = "*"
   first_run_time   = "02:00"
   last_run_time    = "04:00"
-  interval_minutes = 1440
+  interval_minutes = 0
 }
 
 # Pause scheduling safely without deleting any existing snapshots.

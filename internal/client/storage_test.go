@@ -187,3 +187,22 @@ func TestGetStorageFailClosedValidation(t *testing.T) {
 		t.Fatalf("storage diagnostic leaked email: %v", err)
 	}
 }
+
+func TestGetStorageFractionalDiskThroughputKBPS(t *testing.T) {
+	srv := testnas.New(t)
+	srv.InjectRawBody("/proxy/drive/api/v2/storage", http.StatusOK, `{
+		"pools": [{"id": "pool-1", "status": "fullyOperational", "dataStatus": "healthy", "capacity": 1000, "usage": 100}],
+		"disks": [{"slotId": "1", "state": "optimal", "size": 1000, "readKBPS": 12.75, "writeKBPS": 0.25}]
+	}`)
+	c, err := New(Config{URL: srv.URL(), APIKey: testnas.DefaultAPIKey, CAPEM: srv.CAPEM()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, err := c.GetStorage(context.Background())
+	if err != nil {
+		t.Fatalf("GetStorage with fractional readKBPS/writeKBPS failed: %v", err)
+	}
+	if len(inv.Disks) != 1 || inv.Disks[0].ReadKBPS != 12.75 || inv.Disks[0].WriteKBPS != 0.25 {
+		t.Fatalf("unexpected disk throughput: %+v", inv.Disks)
+	}
+}

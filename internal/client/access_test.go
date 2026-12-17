@@ -304,7 +304,7 @@ func TestConcurrentDriveAccessAndSnapshotAppliesDoNotSelfSabotage(t *testing.T) 
 				Weekdays:     "*",
 				FirstRunTime: "02:00",
 				LastRunTime:  "02:00",
-				Interval:     1440,
+				Interval:     0,
 			},
 		}, SnapshotApplyOptions{ExpectedDigest: snapDigest})
 	}()

@@ -539,7 +539,7 @@ resource "unifidrive_shared_drive_snapshot_policy" "models" {
   weekdays         = "*"
   first_run_time   = "02:00"
   last_run_time    = "04:00"
-  interval_minutes = 1440
+  interval_minutes = 0
 }
 `, automationUserID, consumersGroupID))
 
@@ -598,7 +598,7 @@ resource "unifidrive_shared_drive_snapshot_policy" "models" {
   weekdays         = "*"
   first_run_time   = "02:00"
   last_run_time    = "04:00"
-  interval_minutes = 1440
+  interval_minutes = 0
 }
 `, automationUserID))
 	h.mustRun("apply", "-auto-approve")
@@ -648,7 +648,7 @@ resource "unifidrive_shared_drive_snapshot_policy" "models" {
   weekdays         = "*"
   first_run_time   = "02:00"
   last_run_time    = "04:00"
-  interval_minutes = 1440
+  interval_minutes = 0
 }
 `, automationUserID, ownerUserID, consumersGroupID))
 	h.mustRun("import", "unifidrive_shared_drive_access_policy.models", modelsID)
@@ -697,7 +697,7 @@ resource "unifidrive_shared_drive_snapshot_policy" "models" {
   weekdays         = "*"
   first_run_time   = "02:00"
   last_run_time    = "04:00"
-  interval_minutes = 1440
+  interval_minutes = 0
 }
 `, ownerUserID, automationUserID, consumersGroupID))
 	if out, code := h.run("plan", "-detailed-exitcode"); code != 0 {

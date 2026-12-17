@@ -94,8 +94,8 @@ type StorageDisk struct {
 	SMARTReadErrorCount      int64    `json:"smartReadErrorCount"`
 	SMARTTestSupported       bool     `json:"smartTestSupported"`
 	ReadErrorRate            int64    `json:"readErrorRate"`
-	ReadKBPS                 int64    `json:"readKBPS"`
-	WriteKBPS                int64    `json:"writeKBPS"`
+	ReadKBPS                 float64  `json:"readKBPS"`
+	WriteKBPS                float64  `json:"writeKBPS"`
 	IsGlobalHotSpare         bool     `json:"isGlobalHotSpare"`
 	IsLocalHotSpare          bool     `json:"isLocalHotSpare"`
 	IncompatibleReasons      []string `json:"incompatibleReasons"`

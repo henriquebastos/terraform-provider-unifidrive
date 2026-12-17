@@ -49,7 +49,10 @@ var (
 	_ provider.ProviderWithValidateConfig = (*unifiDriveProvider)(nil)
 )
 
-type unifiDriveProvider struct{ version string }
+type unifiDriveProvider struct {
+	version      string
+	sharedClient *client.Client
+}
 
 // New returns the constructor expected by providerserver.
 func New(version string) func() provider.Provider {
@@ -282,10 +285,14 @@ func (p *unifiDriveProvider) Configure(ctx context.Context, req provider.Configu
 		cfg.CAPEM = []byte(caPEM)
 	}
 
-	c, err := client.New(cfg)
-	if err != nil {
-		r.Diagnostics.AddError("Incomplete UniFi Drive configuration", redactDiagText(err.Error(), secrets...))
-		return
+	c := p.sharedClient
+	if c == nil {
+		var err error
+		c, err = client.New(cfg)
+		if err != nil {
+			r.Diagnostics.AddError("Incomplete UniFi Drive configuration", redactDiagText(err.Error(), secrets...))
+			return
+		}
 	}
 	pc := &providerClient{client: c, secrets: secrets}
 	r.DataSourceData = pc

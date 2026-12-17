@@ -96,7 +96,7 @@ func (r *sharedDriveSnapshotPolicyResource) Schema(_ context.Context, _ resource
 		descMonthdays    = "Monthday schedule expression (`\"\"`, `\"*\"`, or comma-separated day numbers `1..31`). Defaults to `\"\"`."
 		descFirstRun     = "Daily schedule window start time in `HH:MM` (24-hour). Defaults to `\"00:00\"`."
 		descLastRun      = "Daily schedule window end time in `HH:MM` (24-hour). Defaults to `\"23:59\"`."
-		descInterval     = "Interval between scheduled snapshots in minutes (for example `1440` for daily, `60` for hourly). Defaults to `1440`."
+		descInterval     = "Interval between repeated scheduled snapshots in minutes (`0`..`720` on Drive 4.6.4; `0` runs once per scheduled day at `first_run_time`, `60` runs hourly, `720` runs every 12 hours). Defaults to `0`."
 		descAllowPrune   = "Allow lowering `max_snapshots` below `existing_snapshot_count` (which causes Drive to immediately delete the oldest unlocked snapshots). Defaults to `false`."
 		descExisting     = "Observed count of existing snapshots on this shared drive."
 		descLocked       = "Observed count of locked snapshots on this shared drive."
@@ -162,10 +162,10 @@ func (r *sharedDriveSnapshotPolicyResource) Schema(_ context.Context, _ resource
 			"interval_minutes": schema.Int64Attribute{
 				Optional:            true,
 				Computed:            true,
-				Default:             int64default.StaticInt64(1440),
+				Default:             int64default.StaticInt64(0),
 				Description:         descInterval,
 				MarkdownDescription: descInterval,
-				Validators:          []validator.Int64{int64validator.AtLeast(0)},
+				Validators:          []validator.Int64{int64validator.Between(0, client.MaxSnapshotIntervalMinutes)},
 			},
 			"allow_prune_existing_snapshots": schema.BoolAttribute{
 				Optional:            true,
@@ -554,7 +554,7 @@ func snapshotPolicyFromModelWithDefaults(m sharedDriveSnapshotPolicyModel) clien
 	if !m.LastRunTime.IsNull() && !m.LastRunTime.IsUnknown() {
 		lastRun = m.LastRunTime.ValueString()
 	}
-	interval := 1440
+	interval := 0
 	if !m.IntervalMinutes.IsNull() && !m.IntervalMinutes.IsUnknown() {
 		interval = int(m.IntervalMinutes.ValueInt64())
 	}

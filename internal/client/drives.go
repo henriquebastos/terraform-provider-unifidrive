@@ -2094,6 +2094,23 @@ func (c *Client) DeleteDisposableSharedDrive(ctx context.Context, id, expectedNa
 			}
 		}
 
+		if !strings.EqualFold(current.Status, "deactivated") {
+			seenGen := c.currentSessionGen()
+			deactivatePayload := map[string]any{
+				"action": "deactivate",
+				"names":  []string{current.Name},
+			}
+			if err := c.callV1(ctx, http.MethodPost, batchOperationPath, deactivatePayload, nil); err != nil {
+				if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(err) {
+					if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
+						return loginErr
+					}
+					continue
+				}
+				return err
+			}
+		}
+
 		seenGen := c.currentSessionGen()
 		payload := map[string]any{
 			"action": "delete",

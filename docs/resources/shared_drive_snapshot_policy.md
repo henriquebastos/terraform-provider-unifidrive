@@ -35,7 +35,7 @@ resource "unifidrive_shared_drive_snapshot_policy" "models" {
   weekdays         = "*"
   first_run_time   = "02:00"
   last_run_time    = "04:00"
-  interval_minutes = 1440
+  interval_minutes = 0
 }
 
 # Pause scheduling safely without deleting any existing snapshots.
@@ -59,7 +59,7 @@ resource "unifidrive_shared_drive_snapshot_policy" "paused" {
 
 - `allow_prune_existing_snapshots` (Boolean) Allow lowering `max_snapshots` below `existing_snapshot_count` (which causes Drive to immediately delete the oldest unlocked snapshots). Defaults to `false`.
 - `first_run_time` (String) Daily schedule window start time in `HH:MM` (24-hour). Defaults to `"00:00"`.
-- `interval_minutes` (Number) Interval between scheduled snapshots in minutes (for example `1440` for daily, `60` for hourly). Defaults to `1440`.
+- `interval_minutes` (Number) Interval between repeated scheduled snapshots in minutes (`0`..`720` on Drive 4.6.4; `0` runs once per scheduled day at `first_run_time`, `60` runs hourly, `720` runs every 12 hours). Defaults to `0`.
 - `last_run_time` (String) Daily schedule window end time in `HH:MM` (24-hour). Defaults to `"23:59"`.
 - `monthdays` (String) Monthday schedule expression (`""`, `"*"`, or comma-separated day numbers `1..31`). Defaults to `""`.
 - `weekdays` (String) Weekday schedule expression (`"*"`, `""`, or comma-separated day numbers `0..6`). Defaults to `"*"`.

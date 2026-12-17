@@ -356,7 +356,7 @@ func TestSharedDriveSnapshotPolicyLifecyclePruneGuardAndNonDestructiveDetach(t *
 				Monthdays:    "",
 				FirstRunTime: "00:00",
 				LastRunTime:  "23:59",
-				Interval:     1440,
+				Interval:     0,
 			},
 			Records: []testnas.SnapshotRecord{
 				{ID: "s1", CreatedAt: "2026-12-13T00:00:00Z"},
