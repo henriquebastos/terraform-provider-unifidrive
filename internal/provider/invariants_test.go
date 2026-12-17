@@ -27,7 +27,7 @@ func protoResourceType(t *testing.T, ps tfprotov6.ProviderServer, typeName strin
 func assertNullNewState(t *testing.T, typ tftypes.Type, newState *tfprotov6.DynamicValue) {
 	t.Helper()
 	if newState == nil {
-		return
+		t.Fatal("expected non-nil encoded null NewState after detach-only Delete, got nil")
 	}
 	decoded, err := newState.Unmarshal(typ)
 	if err != nil {
