@@ -17,6 +17,7 @@ import (
 // byte-for-byte identical hashes so existing Terraform/OpenTofu private state
 // digests remain valid without spurious precondition failures.
 func TestCharacterizationDigestVectors(t *testing.T) {
+	t.Parallel()
 	driveFull := Drive{
 		ID:                  "drive-001",
 		Name:                "Media",
@@ -206,6 +207,7 @@ func TestCharacterizationDigestVectors(t *testing.T) {
 // returns true, while truncated, oversized, 500, 501, and wrong-path responses
 // return false.
 func TestCharacterizationIsMissingRouteError(t *testing.T) {
+	t.Parallel()
 	allowed := []string{"/storage", apiV2Prefix + "/storage"}
 
 	directCases := []struct {
@@ -404,6 +406,7 @@ func TestCharacterizationIsMissingRouteError(t *testing.T) {
 // fields when Schedule.Enable is false) and SnapshotPolicyDigest (which always
 // hashes the full schedule).
 func TestCharacterizationSnapshotConvergenceVsDigest(t *testing.T) {
+	t.Parallel()
 	desiredDisabled := SnapshotPolicy{
 		Enabled:      true,
 		MaxSnapshots: 16,
@@ -458,6 +461,7 @@ func TestCharacterizationSnapshotConvergenceVsDigest(t *testing.T) {
 // Note string returned by ProbeCapabilities under both AuthModeAPIKey and
 // AuthModeSession.
 func TestCharacterizationProbeCapabilities(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	defer srv.Close()
 

@@ -14,6 +14,7 @@ import (
 )
 
 func TestListSharedDrivesAndLookupGoldenFixtures(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	srv.InjectRawBody("/proxy/drive/api/v1/drives", http.StatusOK, loadSessionFixture(t, filepath.Join("fixtures", "v1_drives.json")))
 	srv.InjectRawBody("/proxy/drive/api/v1/shared", http.StatusOK, loadSessionFixture(t, filepath.Join("extra", "v1_shared.json")))
@@ -70,6 +71,7 @@ func TestListSharedDrivesAndLookupGoldenFixtures(t *testing.T) {
 }
 
 func TestCreateSharedDriveWithOptionsAtomicPrivateAndValidation(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t, testnas.WithDrives([]testnas.Drive{}))
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -129,6 +131,7 @@ func TestCreateSharedDriveWithOptionsAtomicPrivateAndValidation(t *testing.T) {
 }
 
 func TestCreateSharedDriveEncryptedPoolAuthTokenScopedAndRedacted(t *testing.T) {
+	t.Parallel()
 	const wrongPass = "wrong-super-secret-pool-pass-999"
 	srv := testnas.New(t, testnas.WithDrives([]testnas.Drive{}))
 	c := newTestClient(t, srv, testnas.DefaultPassword)
@@ -181,6 +184,7 @@ func TestCreateSharedDriveEncryptedPoolAuthTokenScopedAndRedacted(t *testing.T) 
 }
 
 func TestUpdateSharedDriveQuotaBelowUsageGuardAndMinimalPatch(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -262,6 +266,7 @@ func TestUpdateSharedDriveQuotaBelowUsageGuardAndMinimalPatch(t *testing.T) {
 }
 
 func TestDeleteDisposableSharedDrivePrefixGuard(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -310,6 +315,7 @@ func TestDeleteDisposableSharedDrivePrefixGuard(t *testing.T) {
 }
 
 func TestPartialCollectionAndNegativeUsageFailClosed(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -350,6 +356,7 @@ func TestPartialCollectionAndNegativeUsageFailClosed(t *testing.T) {
 }
 
 func TestEncryptionErrorsNeverLeakCredentialsAcrossStatuses(t *testing.T) {
+	t.Parallel()
 	const (
 		secretPass  = "pool-pw-echo-98765" //nolint:gosec // G101: synthetic redaction test fixture
 		shortBearer = "tok999"
@@ -398,6 +405,7 @@ func TestEncryptionErrorsNeverLeakCredentialsAcrossStatuses(t *testing.T) {
 }
 
 func TestSharedInventoryStrictValidationAndConflictRejection(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Blocker 4: missing/null members/groups, duplicate principals, and invalid roles fail closed.
@@ -463,6 +471,7 @@ func TestSharedInventoryStrictValidationAndConflictRejection(t *testing.T) {
 }
 
 func TestUpdateSharedDriveUnknownUsageBlockedAndExplicitZeroAllowed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Missing usage on both /drives and /shared -> UsageKnown == false -> finite quota rejected unless AllowBelowUsage.
@@ -507,6 +516,7 @@ func TestUpdateSharedDriveUnknownUsageBlockedAndExplicitZeroAllowed(t *testing.T
 }
 
 func TestCreateAndUpdateConvergenceChecksEncryptionAndGrants(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Blocker 8a: encrypted create readback reports security="none" -> KindContractDrift with CreatedID preserved.
@@ -583,6 +593,7 @@ func TestCreateAndUpdateConvergenceChecksEncryptionAndGrants(t *testing.T) {
 }
 
 func TestResidualGuardsSharedTypeAndCreateConvergence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// 1. ListSharedDrives rejects non-"shared" type in /shared.

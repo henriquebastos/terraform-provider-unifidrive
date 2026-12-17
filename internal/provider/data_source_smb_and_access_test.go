@@ -12,6 +12,7 @@ import (
 )
 
 func TestSMBSettingsDataSourceSessionAndAPIKeyRejection(t *testing.T) {
+	t.Parallel()
 	srv := startNAS(t)
 	srv.MutateServices(func(svc *testnas.ServicesState) {
 		svc.NFSEnabled = true
@@ -50,6 +51,7 @@ func TestSMBSettingsDataSourceSessionAndAPIKeyRejection(t *testing.T) {
 }
 
 func TestSharedDriveAccessDataSourceAndEnrichedDrives(t *testing.T) {
+	t.Parallel()
 	const (
 		ownerID    = "44444444-4444-4444-8444-444444444444"
 		aliceID    = "66666666-6666-4666-8666-666666666666"

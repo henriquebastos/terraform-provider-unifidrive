@@ -15,6 +15,7 @@ import (
 )
 
 func TestValidateDriveRole(t *testing.T) {
+	t.Parallel()
 	for _, role := range []string{RoleAdmin, RoleOwner, RoleEditor, RoleViewer} {
 		if err := ValidateDriveRole(role); err != nil {
 			t.Fatalf("expected valid role %q, got %v", role, err)
@@ -28,6 +29,7 @@ func TestValidateDriveRole(t *testing.T) {
 }
 
 func TestReconcileDriveAccessPolicyAndPreconditions(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -100,6 +102,7 @@ func TestReconcileDriveAccessPolicyAndPreconditions(t *testing.T) {
 }
 
 func TestSurgicalAccessGrantUpsertRevokeAndVanishedDrive(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -157,6 +160,7 @@ func TestSurgicalAccessGrantUpsertRevokeAndVanishedDrive(t *testing.T) {
 }
 
 func TestGetSharedDriveAccessAnalysisAndExclusivityVerifiability(t *testing.T) {
+	t.Parallel()
 	const (
 		ownerID    = "44444444-4444-4444-8444-444444444444"
 		aliceID    = "66666666-6666-4666-8666-666666666666"
@@ -254,6 +258,7 @@ func TestGetSharedDriveAccessAnalysisAndExclusivityVerifiability(t *testing.T) {
 }
 
 func TestConcurrentDriveAccessAndSnapshotAppliesDoNotSelfSabotage(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -326,6 +331,7 @@ func TestConcurrentDriveAccessAndSnapshotAppliesDoNotSelfSabotage(t *testing.T) 
 }
 
 func TestAccessControlBlockers3_10_11_12(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Blocker 3: partial mutation followed by auth retry + concurrent external grant aborts with KindPreconditionFailed

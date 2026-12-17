@@ -37,6 +37,7 @@ func patchCountIs(srv *testnas.Server, want int) resource.TestCheckFunc {
 }
 
 func TestNFSImportThenEmptyPlanWithoutWrite(t *testing.T) {
+	t.Parallel()
 	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
@@ -63,6 +64,7 @@ func TestNFSImportThenEmptyPlanWithoutWrite(t *testing.T) {
 }
 
 func TestNFSPlanRejectsForgottenClient(t *testing.T) {
+	t.Parallel()
 	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
@@ -82,6 +84,7 @@ resource "unifidrive_nfs_clients" "all" {
 }
 
 func TestNFSAllowClientRemoval(t *testing.T) {
+	t.Parallel()
 	srv := startNAS(t)
 	hclRemoveOne := providerConfig(srv) + `
 resource "unifidrive_nfs_clients" "all" {
@@ -132,6 +135,7 @@ resource "unifidrive_nfs_clients" "all" {
 
 // Blocker #12: Exercises a real Update (import -> update permissions & async -> empty plan).
 func TestNFSImportThenRealUpdate(t *testing.T) {
+	t.Parallel()
 	srv := startNAS(t)
 	hclUpdated := providerConfig(srv) + `
 resource "unifidrive_nfs_clients" "all" {
@@ -171,6 +175,7 @@ resource "unifidrive_nfs_clients" "all" {
 }
 
 func TestNFSUpdateCopiesIsolationAndDeleteWithoutWrite(t *testing.T) {
+	t.Parallel()
 	srv := startNAS(t)
 	hcl := providerConfig(srv) + `
 resource "unifidrive_nfs_clients" "all" {
@@ -224,6 +229,7 @@ resource "unifidrive_nfs_clients" "all" {
 }
 
 func TestNFSPersonalDriveAndBadPermissionRejected(t *testing.T) {
+	t.Parallel()
 	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
@@ -260,6 +266,7 @@ resource "unifidrive_nfs_clients" "all" {
 }
 
 func TestNFSInvalidClientRejected(t *testing.T) {
+	t.Parallel()
 	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
@@ -279,6 +286,7 @@ resource "unifidrive_nfs_clients" "all" {
 }
 
 func TestNFSImportInvalidID(t *testing.T) {
+	t.Parallel()
 	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
@@ -296,6 +304,7 @@ func TestNFSImportInvalidID(t *testing.T) {
 // in the same apply is unknown at plan time; the provider must plan cleanly
 // and write once at apply with the real drive ID.
 func TestNFSShareKeyUnknownAtPlan(t *testing.T) {
+	t.Parallel()
 	srv := startNAS(t)
 	hcl := providerConfig(srv) + `
 resource "unifidrive_shared_drive" "new" {
@@ -343,6 +352,7 @@ resource "unifidrive_nfs_clients" "all" {
 // ModifyPlan catches a forgotten NAS client at plan time before any drive is
 // created or any NFS PATCH is sent.
 func TestNFSUnknownKeyForgottenClientRejectedAtPlan(t *testing.T) {
+	t.Parallel()
 	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
@@ -370,6 +380,7 @@ resource "unifidrive_nfs_clients" "all" {
 
 // Blocker #3: declaredClients rejects unknown async instead of silently converting to false.
 func TestDeclaredClientsRejectsUnknownAsync(t *testing.T) {
+	t.Parallel()
 	_, diags := declaredClients(context.Background(), nfsClientsResourceModel{
 		Clients: []declaredClientModel{{
 			Client: types.StringValue("192.0.2.10"),
@@ -384,6 +395,7 @@ func TestDeclaredClientsRejectsUnknownAsync(t *testing.T) {
 
 // ModifyPlan emits explicit warnings when an existing NFS client loses a share export.
 func TestNFSRemovedExportWarning(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv := startNAS(t)
 	ps := configuredProtoServer(t, srv)

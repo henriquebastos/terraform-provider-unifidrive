@@ -10,6 +10,7 @@ import (
 )
 
 func TestIdentitiesGoldenFixturesAndBothAuthModes(t *testing.T) {
+	t.Parallel()
 	usersFixture := loadGoldenFixture(t, "v2_unifi_users.json")
 	groupsFixture := loadGoldenFixture(t, "v2_unifi_user_groups.json")
 
@@ -56,6 +57,7 @@ func TestIdentitiesGoldenFixturesAndBothAuthModes(t *testing.T) {
 }
 
 func TestIdentityLookupsAdminDetectionAndGroupParsing(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	srv.InjectRawBody("/proxy/users/api/v2/users", http.StatusOK, `{
 		"code": 1,
@@ -254,6 +256,7 @@ func TestIdentityLookupsAdminDetectionAndGroupParsing(t *testing.T) {
 }
 
 func TestIdentitiesFailClosedEnvelopeValidation(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		path     string

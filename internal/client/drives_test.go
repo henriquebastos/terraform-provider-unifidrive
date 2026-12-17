@@ -17,6 +17,7 @@ import (
 )
 
 func TestRenameSharedDrive(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -37,6 +38,7 @@ func TestRenameSharedDrive(t *testing.T) {
 }
 
 func TestRenameSharedDriveRejected(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -75,6 +77,7 @@ func TestRenameSharedDriveRejected(t *testing.T) {
 }
 
 func TestCreateSharedDrive(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	d, err := c.CreateSharedDrive(context.Background(), "projects", "")
@@ -105,6 +108,7 @@ func TestCreateSharedDrive(t *testing.T) {
 }
 
 func TestCreateFirstSharedDriveOnEmptyNAS(t *testing.T) {
+	t.Parallel()
 	// NAS with 0 existing drives (no template drive to copy from), resolved
 	// directly from GET /proxy/drive/api/v2/storage.
 	srv := testnas.New(t, testnas.WithDrives([]testnas.Drive{}))
@@ -129,6 +133,7 @@ func TestCreateFirstSharedDriveOnEmptyNAS(t *testing.T) {
 }
 
 func TestCreateSharedDriveLegacyFallbackWithoutV2Storage(t *testing.T) {
+	t.Parallel()
 	// Legacy mock without /proxy/drive/api/v2/storage (returns 404) falls back
 	// to discovering the pool and template fields from existing shared drives.
 	srv := testnas.New(t)
@@ -150,6 +155,7 @@ func TestCreateSharedDriveLegacyFallbackWithoutV2Storage(t *testing.T) {
 }
 
 func TestPlanCreateSharedDriveWithPools(t *testing.T) {
+	t.Parallel()
 	pools := []StoragePool{
 		{ID: "p-op-1", Status: "fullyOperational", DataStatus: "fullyOperational"},
 		{ID: "p-deg", Status: "degraded", DataStatus: "degraded"},
@@ -214,6 +220,7 @@ func TestPlanCreateSharedDriveWithPools(t *testing.T) {
 }
 
 func TestCreateSharedDriveRejectsDegradedPoolAuthoritativeEmptyAndNonFallbackErrors(t *testing.T) {
+	t.Parallel()
 	// 1. Degraded explicit pool -> rejected with zero POST /shared calls.
 	t.Run("degraded_explicit_pool_zero_writes", func(t *testing.T) {
 		srv := testnas.New(t, testnas.WithStorageOverview(testnas.StorageOverview{
@@ -323,6 +330,7 @@ func TestCreateSharedDriveRejectsDegradedPoolAuthoritativeEmptyAndNonFallbackErr
 }
 
 func TestGetBlacklistGoldenFixtureAndBothAuthModes(t *testing.T) {
+	t.Parallel()
 	fixture := loadGoldenFixture(t, "v1_blacklist.json")
 	srv := testnas.New(t)
 	srv.InjectRawBody("/proxy/drive/api/v1/blacklist", http.StatusOK, fixture)
@@ -373,6 +381,7 @@ func TestGetBlacklistGoldenFixtureAndBothAuthModes(t *testing.T) {
 }
 
 func TestCreateSharedDriveRejected(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -392,6 +401,7 @@ func TestCreateSharedDriveRejected(t *testing.T) {
 }
 
 func TestPlanCreateSharedDriveSeveralPools(t *testing.T) {
+	t.Parallel()
 	ds := []Drive{
 		{ID: "a", Name: "A", Type: "shared", StoragePoolID: "p1"},
 		{ID: "b", Name: "B", Type: "shared", StoragePoolID: "p2"},
@@ -406,6 +416,7 @@ func TestPlanCreateSharedDriveSeveralPools(t *testing.T) {
 
 // A 400 without an {err} envelope keeps its body in the error.
 func TestCreateSharedDrive400KeepsBody(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	_, err := c.CreateSharedDrive(context.Background(), "reject_400", "")
@@ -415,6 +426,7 @@ func TestCreateSharedDrive400KeepsBody(t *testing.T) {
 }
 
 func TestSanitizeErrorBodyIsTruncatedAndAllowListed(t *testing.T) {
+	t.Parallel()
 	longProse := strings.Repeat("invalid request field; ", 30)
 	_, got := SanitizeErrorBody([]byte(`{"message":"` + longProse + `"}`))
 	if len(got) != maxSanitizedErrorLen {
@@ -436,6 +448,7 @@ func TestSanitizeErrorBodyIsTruncatedAndAllowListed(t *testing.T) {
 }
 
 func TestDriveByName(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -449,6 +462,7 @@ func TestDriveByName(t *testing.T) {
 }
 
 func TestValidNames(t *testing.T) {
+	t.Parallel()
 	for _, n := range []string{"projects", "Media", "media", "backups", "scratch", "a.b", strings.Repeat("a", 63)} {
 		if err := ValidateSharedDriveName(n); err != nil {
 			t.Fatalf("%q rejected: %v", n, err)
@@ -457,6 +471,7 @@ func TestValidNames(t *testing.T) {
 }
 
 func TestLookupDriveByIDNotFoundVsIdentityMismatch(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -491,6 +506,7 @@ func TestLookupDriveByIDNotFoundVsIdentityMismatch(t *testing.T) {
 }
 
 func TestRenameSharedDriveWithOptionsPreconditionAndConvergence(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -534,6 +550,7 @@ func TestRenameSharedDriveWithOptionsPreconditionAndConvergence(t *testing.T) {
 }
 
 func TestCreateSharedDriveAmbiguousWriteReconciles(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name        string
 		setup       func(*testnas.Server)
@@ -610,6 +627,7 @@ func TestCreateSharedDriveAmbiguousWriteReconciles(t *testing.T) {
 }
 
 func TestListDrivesInventoryValidationAndRoute404(t *testing.T) {
+	t.Parallel()
 	// Route-level HTTP 404 on /drives must NOT match ErrDriveNotFound.
 	srv404 := testnas.New(t)
 	srv404.InjectStatus("/proxy/drive/api/v1/drives", http.StatusNotFound)
@@ -640,6 +658,7 @@ func TestListDrivesInventoryValidationAndRoute404(t *testing.T) {
 }
 
 func TestRenameCurrentNameSafety(t *testing.T) {
+	t.Parallel()
 	// Unsafe current name containing "/" or ".." is rejected with KindContractDrift.
 	for _, badName := range []string{"../etc", "a/b", `a\b`, "."} {
 		srv := testnas.New(t, testnas.WithDrives([]testnas.Drive{
@@ -671,6 +690,7 @@ func TestRenameCurrentNameSafety(t *testing.T) {
 }
 
 func TestCreateAmbiguousReconciliationFailurePreservesAmbiguousWrite(t *testing.T) {
+	t.Parallel()
 	// End-to-end: preflight GET /drives succeeds, POST /shared returns 502,
 	// and reconciliation GET /drives returns 503 -> must return KindAmbiguousWrite.
 	var listCalls atomic.Int32
@@ -727,6 +747,7 @@ func TestCreateAmbiguousReconciliationFailurePreservesAmbiguousWrite(t *testing.
 }
 
 func TestRenameGuardedAuthRetryRechecksDigest(t *testing.T) {
+	t.Parallel()
 	// If PATCH returns 401 (expired session) and the drive mutated on the NAS
 	// before re-attempting, RenameSharedDriveWithOptions must abort with
 	// KindPreconditionFailed instead of replaying a stale PATCH.
@@ -782,6 +803,7 @@ func TestRenameGuardedAuthRetryRechecksDigest(t *testing.T) {
 }
 
 func TestConcurrentDriveOperationsRaceSafe(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -816,6 +838,7 @@ func TestConcurrentDriveOperationsRaceSafe(t *testing.T) {
 }
 
 func TestCreateAndRenameRecheckBlacklistAcrossAuthRetry(t *testing.T) {
+	t.Parallel()
 	t.Run("create_blacklist_mutated_between_auth_retry", func(t *testing.T) {
 		var (
 			mu         sync.Mutex
@@ -938,6 +961,7 @@ func TestCreateAndRenameRecheckBlacklistAcrossAuthRetry(t *testing.T) {
 }
 
 func TestCreateSharedDriveStrictStorageFallbackPredicate(t *testing.T) {
+	t.Parallel()
 	t.Run("storage_405_allows_legacy_fallback", func(t *testing.T) {
 		srv := testnas.New(t)
 		srv.InjectStatus("/proxy/drive/api/v2/storage", http.StatusMethodNotAllowed)

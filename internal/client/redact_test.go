@@ -7,6 +7,7 @@ import (
 )
 
 func TestSanitizeErrorBody(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		raw      string
@@ -97,6 +98,7 @@ func TestSanitizeErrorBody(t *testing.T) {
 }
 
 func TestRedactJSON(t *testing.T) {
+	t.Parallel()
 	opaqueWithSlash := "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+AbCdEf/GhIjKlMnOp=="
 	opaqueAlongsidePath := "secretToken0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	input := `{
@@ -242,6 +244,7 @@ func TestRedactJSON(t *testing.T) {
 }
 
 func TestRedactJSONAppliedStorageProfileDisplayNamePII(t *testing.T) {
+	t.Parallel()
 	input := `{
 		"data": [
 			{

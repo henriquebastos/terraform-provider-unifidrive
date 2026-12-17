@@ -24,6 +24,7 @@ var testCurrent = NFSSettings{Connections: []NFSConnection{
 }}
 
 func TestPlanRejectsUndeclaredClient(t *testing.T) {
+	t.Parallel()
 	_, err := PlanNFS(testCurrent, testDrives, []DeclaredClient{
 		{Client: "192.0.2.20", SharedDrives: map[string]string{"d-backups": "rw"}},
 	})
@@ -34,6 +35,7 @@ func TestPlanRejectsUndeclaredClient(t *testing.T) {
 }
 
 func TestPlanRejectsUnknownDriveAndBadPermission(t *testing.T) {
+	t.Parallel()
 	_, err := PlanNFS(testCurrent, testDrives, []DeclaredClient{
 		{Client: "192.0.2.20", SharedDrives: map[string]string{"d-missing": "rw"}},
 		{Client: "192.0.2.10", SharedDrives: map[string]string{"d-media": "write"}},
@@ -44,6 +46,7 @@ func TestPlanRejectsUnknownDriveAndBadPermission(t *testing.T) {
 }
 
 func TestPlanRejectsDuplicateAndEmptyClient(t *testing.T) {
+	t.Parallel()
 	_, err := PlanNFS(testCurrent, testDrives, []DeclaredClient{
 		{Client: "192.0.2.20", SharedDrives: map[string]string{"d-backups": "rw"}},
 		{Client: " 192.0.2.20 ", SharedDrives: map[string]string{"d-backups": "ro"}},
@@ -56,6 +59,7 @@ func TestPlanRejectsDuplicateAndEmptyClient(t *testing.T) {
 }
 
 func TestPlanCopiesIsolationWithoutEverCreatingIt(t *testing.T) {
+	t.Parallel()
 	plan, err := PlanNFS(testCurrent, testDrives, []DeclaredClient{
 		{Client: "192.0.2.20", SharedDrives: map[string]string{"d-backups": "rw", "d-isolated": "ro"}},
 		{Client: "192.0.2.10", SharedDrives: map[string]string{"d-media": "rw"}},
@@ -73,6 +77,7 @@ func TestPlanCopiesIsolationWithoutEverCreatingIt(t *testing.T) {
 }
 
 func TestIsolationLockBlocksForgedList(t *testing.T) {
+	t.Parallel()
 	forged := NFSSettings{Connections: []NFSConnection{
 		{Client: "192.0.2.20", SharedDrives: []NFSSharedDrive{{ID: "d-backups", Permission: "rw", NoRootSquash: true}}},
 	}}
@@ -83,6 +88,7 @@ func TestIsolationLockBlocksForgedList(t *testing.T) {
 }
 
 func TestApplyNFSRejectsForgottenClientWithoutSending(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	_, err := c.ApplyNFS(context.Background(), []DeclaredClient{
@@ -97,6 +103,7 @@ func TestApplyNFSRejectsForgottenClientWithoutSending(t *testing.T) {
 }
 
 func TestPatchAllowListOnly(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	payload, err := c.ApplyNFS(context.Background(), []DeclaredClient{
@@ -119,6 +126,7 @@ func TestPatchAllowListOnly(t *testing.T) {
 }
 
 func TestNFSReadWithoutNoRootSquashCopiesIsolation(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	payload, err := c.ApplyNFS(context.Background(), []DeclaredClient{
@@ -138,6 +146,7 @@ func TestNFSReadWithoutNoRootSquashCopiesIsolation(t *testing.T) {
 }
 
 func TestPersonalOrStatelessDriveRejected(t *testing.T) {
+	t.Parallel()
 	ds := []Drive{{ID: "d-personal", Type: "personal"}, {ID: "d-x", Type: "shared"}}
 	_, err := PlanNFS(NFSSettings{}, ds, []DeclaredClient{
 		{Client: "198.51.100.1", SharedDrives: map[string]string{"d-personal": "rw", "d-x": "ro"}},
@@ -148,6 +157,7 @@ func TestPersonalOrStatelessDriveRejected(t *testing.T) {
 }
 
 func TestReadDrivesRealFormat(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ds, err := c.ListDrives(context.Background())
@@ -160,6 +170,7 @@ func TestReadDrivesRealFormat(t *testing.T) {
 }
 
 func TestFailedReadNoPatch(t *testing.T) {
+	t.Parallel()
 	failed := []string{"", "{}", `{"code":"X","message":"boom"}`, `{"err":null,"type":"single"}`, `{"err":null,"type":"single","data":null}`, `{"err":null,"type":"single","data":{}}`}
 	for _, body := range failed {
 		for _, target := range []string{"nfs", "drives"} {
@@ -189,6 +200,7 @@ func TestFailedReadNoPatch(t *testing.T) {
 }
 
 func TestTrulyEmptyNFSListAccepted(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	srv.InjectRawBody("/proxy/drive/api/v1/services/nfs/advanced-settings", http.StatusOK, `{"err":null,"type":"single","data":{"connections":[]}}`)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
@@ -199,6 +211,7 @@ func TestTrulyEmptyNFSListAccepted(t *testing.T) {
 }
 
 func TestPlanNFSWithOptionsAllowRemoveClientsAndRemovedExports(t *testing.T) {
+	t.Parallel()
 	current := NFSSettings{Connections: []NFSConnection{
 		{
 			Client: "192.0.2.20",
@@ -247,6 +260,7 @@ func TestPlanNFSWithOptionsAllowRemoveClientsAndRemovedExports(t *testing.T) {
 }
 
 func TestCheckForgottenClients(t *testing.T) {
+	t.Parallel()
 	if err := CheckForgottenClients(testCurrent, []string{" 192.0.2.20 ", "192.0.2.10"}); err != nil {
 		t.Fatalf("expected all clients covered, got %v", err)
 	}
@@ -261,6 +275,7 @@ func TestCheckForgottenClients(t *testing.T) {
 }
 
 func TestApplyNFSWithOptionsPreconditionAndAllowRemove(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -308,6 +323,7 @@ func TestApplyNFSWithOptionsPreconditionAndAllowRemove(t *testing.T) {
 }
 
 func TestConcurrentApplyNFSRaceSafe(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -339,6 +355,7 @@ func TestConcurrentApplyNFSRaceSafe(t *testing.T) {
 }
 
 func TestReadNFSInventoryValidation(t *testing.T) {
+	t.Parallel()
 	invalidBodies := []struct {
 		name string
 		body string

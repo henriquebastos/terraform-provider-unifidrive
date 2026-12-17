@@ -56,6 +56,7 @@ func loginSession(t *testing.T, c *http.Client, baseURL, user, pass string) (int
 }
 
 func TestTLSCertificateVerification(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	if len(srv.CAPEM()) == 0 {
 		t.Fatal("expected non-empty CAPEM")
@@ -90,6 +91,7 @@ func TestTLSCertificateVerification(t *testing.T) {
 }
 
 func TestSessionLoginAndCSRFRotation(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTLSClient(t, srv.CAPEM())
 
@@ -161,6 +163,7 @@ func TestSessionLoginAndCSRFRotation(t *testing.T) {
 }
 
 func TestAPIKeyVsSessionAuth(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTLSClient(t, srv.CAPEM())
 
@@ -257,6 +260,7 @@ func TestAPIKeyVsSessionAuth(t *testing.T) {
 }
 
 func TestStrictValidationAllowListsAndIsolation(t *testing.T) {
+	t.Parallel()
 	// Disable strict t.Errorf so we can intentionally send bad payloads and assert Violations().
 	srv := testnas.New(t, testnas.WithStrictValidation(false))
 	c := newTLSClient(t, srv.CAPEM())
@@ -303,6 +307,7 @@ func TestStrictValidationAllowListsAndIsolation(t *testing.T) {
 }
 
 func TestFaultInjectionHooks(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTLSClient(t, srv.CAPEM())
 	status, _ := loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
@@ -451,6 +456,7 @@ func TestFaultInjectionHooks(t *testing.T) {
 }
 
 func TestConcurrentAccessRaceSafe(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTLSClient(t, srv.CAPEM())
 	status, _ := loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
@@ -478,6 +484,7 @@ func TestConcurrentAccessRaceSafe(t *testing.T) {
 }
 
 func TestOptionsAndStateInspectionHelpers(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t,
 		testnas.WithCredentials("admin", "secret123"),
 		testnas.WithAPIKey("custom-key"),
@@ -583,6 +590,7 @@ func TestOptionsAndStateInspectionHelpers(t *testing.T) {
 }
 
 func TestCreateRenameRecreateUniqueDriveIDs(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTLSClient(t, srv.CAPEM())
 	status, csrf := loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
@@ -656,6 +664,7 @@ func TestCreateRenameRecreateUniqueDriveIDs(t *testing.T) {
 }
 
 func TestRenameSinglePathDecodeSpacesAndLiteralPercent20(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t, testnas.WithDrives([]testnas.Drive{
 		{ID: "d-space", Name: "My Docs", Type: "shared", Status: "active", NFSIsolated: testnas.BoolPtr(false)},
 		{ID: "d-pct20", Name: "My%20Docs", Type: "shared", Status: "active", NFSIsolated: testnas.BoolPtr(false)},
@@ -710,6 +719,7 @@ func TestRenameSinglePathDecodeSpacesAndLiteralPercent20(t *testing.T) {
 }
 
 func TestLoginFaultCountsAttemptAndMethodSpecificFaults(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTLSClient(t, srv.CAPEM())
 
@@ -765,6 +775,7 @@ func TestLoginFaultCountsAttemptAndMethodSpecificFaults(t *testing.T) {
 }
 
 func TestFailLoginWithMFAAndSeededDriveIDCounter(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t, testnas.WithDrives([]testnas.Drive{
 		{ID: "d-new-1", Name: "Existing", Type: "shared", Status: "active", NFSIsolated: testnas.BoolPtr(false), StoragePoolID: "pool-1"},
 	}))
@@ -871,6 +882,7 @@ func TestFailLoginWithMFAAndSeededDriveIDCounter(t *testing.T) {
 }
 
 func TestPostConstructionConfigDeepCloneIsolation(t *testing.T) {
+	t.Parallel()
 	usbMap := map[string]any{"port": "usb1"}
 	expMap := map[string]any{"unit": "exp1"}
 	cacheElem := map[string]any{"slot": "nvme0"}
@@ -929,6 +941,7 @@ func TestPostConstructionConfigDeepCloneIsolation(t *testing.T) {
 }
 
 func TestUsersV2EnvelopeMatchesGoldenFixture(t *testing.T) {
+	t.Parallel()
 	goldenPath := filepath.Join("..", "..", "testdata", "fixtures", "unas-pro-6.0.20-drive-4.6.4", "api-key", "fixtures", "v2_unifi_users.json")
 	goldenRaw, err := os.ReadFile(goldenPath)
 	if err != nil {
@@ -975,6 +988,7 @@ func TestUsersV2EnvelopeMatchesGoldenFixture(t *testing.T) {
 }
 
 func TestDrive464RoutesSnapshotPruneAndDeleteWipe(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	srv.MutateDrive("d-media", func(d *testnas.Drive) {
 		d.Snapshot = &testnas.DriveSnapshotConfig{
@@ -1113,6 +1127,7 @@ func TestDrive464RoutesSnapshotPruneAndDeleteWipe(t *testing.T) {
 }
 
 func TestDrive464WireShapesMatchSessionGoldenFixtures(t *testing.T) {
+	t.Parallel()
 	readJSONMap := func(rel string) map[string]any {
 		t.Helper()
 		p := filepath.Join("..", "..", "testdata", "fixtures", "unas-pro-6.0.20-drive-4.6.4", "session", rel)

@@ -32,6 +32,7 @@ func newTestClient(t *testing.T, srv *testnas.Server, password string) *Client {
 }
 
 func TestReadWithSession(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -57,6 +58,7 @@ func TestReadWithSession(t *testing.T) {
 }
 
 func TestWrongPasswordDoesNotLeak(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, "wrong-password")
 	_, err := c.ListDrives(context.Background())
@@ -70,6 +72,7 @@ func TestWrongPasswordDoesNotLeak(t *testing.T) {
 }
 
 func TestExpiredSessionLogsInAgainOnce(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -86,6 +89,7 @@ func TestExpiredSessionLogsInAgainOnce(t *testing.T) {
 }
 
 func TestExplicitLogin(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	if err := c.Login(context.Background()); err != nil {
@@ -100,6 +104,7 @@ func TestExplicitLogin(t *testing.T) {
 }
 
 func TestWriteFollowsRenewedCSRFToken(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -134,6 +139,7 @@ func TestWriteFollowsRenewedCSRFToken(t *testing.T) {
 }
 
 func TestParallelCallsSingleSession(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -159,6 +165,7 @@ func TestParallelCallsSingleSession(t *testing.T) {
 }
 
 func TestHTTPSRequired(t *testing.T) {
+	t.Parallel()
 	_, err := New(Config{URL: "http://192.0.2.10", Username: "u", Password: "p"})
 	if err == nil || !strings.Contains(err.Error(), "https") {
 		t.Fatalf("expected a rejection, got %v", err)
@@ -166,6 +173,7 @@ func TestHTTPSRequired(t *testing.T) {
 }
 
 func TestNewMissingSettings(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		cfg  Config
 		want string
@@ -182,6 +190,7 @@ func TestNewMissingSettings(t *testing.T) {
 }
 
 func TestWrongPasswordSingleAttemptEvenInParallel(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, "wrong-password")
 	var wg sync.WaitGroup
@@ -202,6 +211,7 @@ func TestWrongPasswordSingleAttemptEvenInParallel(t *testing.T) {
 }
 
 func TestNewAuthModesAndTimeoutBounds(t *testing.T) {
+	t.Parallel()
 	// Mutually exclusive auth modes rejected.
 	if _, err := New(Config{URL: "https://192.0.2.10", Username: "u", Password: "p", APIKey: "k"}); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
 		t.Fatalf("expected mutually exclusive rejection, got %v", err)
@@ -246,6 +256,7 @@ func TestNewAuthModesAndTimeoutBounds(t *testing.T) {
 }
 
 func TestAPIKeyModeV1RejectedAndV2Supported(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	srv.InjectRawBody("/proxy/drive/api/v2/session-only", http.StatusForbidden,
 		`{"type":"single","data":null,"err":{"code":"FORBIDDEN","msg":"invalid auth user ID"}}`)
@@ -287,6 +298,7 @@ func TestAPIKeyModeV1RejectedAndV2Supported(t *testing.T) {
 }
 
 func TestProbeGETSessionAndAPIKey(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	ctx := context.Background()
 
@@ -333,6 +345,7 @@ func TestProbeGETSessionAndAPIKey(t *testing.T) {
 }
 
 func TestResponseBodyLimitEnforced(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -360,6 +373,7 @@ func TestResponseBodyLimitEnforced(t *testing.T) {
 }
 
 func TestProbeGETNonJSONAnd404(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	srv.InjectRawBody("/proxy/drive/api/v2/missing", http.StatusNotFound, "<html>not found</html>")
 
@@ -378,6 +392,7 @@ func TestProbeGETNonJSONAnd404(t *testing.T) {
 }
 
 func TestBaseURLStrictOriginValidation(t *testing.T) {
+	t.Parallel()
 	bad := []struct {
 		raw  string
 		want string
@@ -407,6 +422,7 @@ func TestBaseURLStrictOriginValidation(t *testing.T) {
 }
 
 func TestLoginResponseValidation(t *testing.T) {
+	t.Parallel()
 	// Login 200 without Set-Cookie must fail with KindContractDrift and NOT set loggedIn.
 	noCookieSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-CSRF-Token", "csrf-1")
@@ -445,6 +461,7 @@ func TestLoginResponseValidation(t *testing.T) {
 }
 
 func TestCaptureCSRFIgnoresStaleSessionGen(t *testing.T) {
+	t.Parallel()
 	c, err := New(Config{URL: "https://192.0.2.10", Username: "u", Password: "p"})
 	if err != nil {
 		t.Fatal(err)
@@ -471,6 +488,7 @@ func TestCaptureCSRFIgnoresStaleSessionGen(t *testing.T) {
 }
 
 func TestSharedHTTPClassificationAnd2xxNonNullErrors(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	// 2xx write response with non-null "error" field must fail even when out == nil.
 	srv.InjectRawBody("/proxy/drive/api/v2/err200", http.StatusOK, `{"error":{"code":"FAILED","msg":"boom"}}`)
@@ -522,6 +540,7 @@ func TestSharedHTTPClassificationAnd2xxNonNullErrors(t *testing.T) {
 }
 
 func TestTransportDoesNotBlindlyReplayMutations(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -548,6 +567,7 @@ func TestTransportDoesNotBlindlyReplayMutations(t *testing.T) {
 }
 
 func TestLogin499MFALatchesAndPreventsLockout(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	srv.FailLoginWithMFA()
 	c := newTestClient(t, srv, testnas.DefaultPassword)
@@ -587,6 +607,7 @@ func TestLogin499MFALatchesAndPreventsLockout(t *testing.T) {
 }
 
 func TestLogin429RateLimitLatches(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	srv.FailLoginWithRateLimit()
 	c := newTestClient(t, srv, testnas.DefaultPassword)

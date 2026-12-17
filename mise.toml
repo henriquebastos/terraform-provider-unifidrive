@@ -1,0 +1,31 @@
+[tools]
+go = "1.26"
+golangci-lint = "2.16.0"
+
+[tasks.check]
+description = "Run formatting, vet, lint, build, unit tests, and upgrade tests"
+run = "make check"
+
+[tasks.test]
+description = "Run unit tests with race detector"
+run = "make test"
+
+[tasks.upgrade]
+description = "Run CLI state upgrade compatibility tests"
+run = "make test-upgrade"
+
+[tasks.fuzz]
+description = "Run all 6 fuzz smoke targets (5s each)"
+run = "make fuzz-smoke"
+
+[tasks.fmt-check]
+description = "Verify all Go files are formatted with gofmt -s"
+run = "make fmt-check"
+
+[tasks.vet]
+description = "Run go vet across all packages"
+run = "make vet"
+
+[tasks.vuln]
+description = "Run pinned govulncheck vulnerability scan"
+run = "make vuln"

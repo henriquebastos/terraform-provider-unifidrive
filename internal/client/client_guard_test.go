@@ -53,6 +53,7 @@ func setTestSessionCookie(w http.ResponseWriter, val string) {
 }
 
 func TestGuardPreExec401RefreshesSessionAndRerunsReadCheckWrite(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -128,6 +129,7 @@ func TestGuardPreExec401RefreshesSessionAndRerunsReadCheckWrite(t *testing.T) {
 }
 
 func TestGuardBlacklistRefreshReusesCapturedSessionGen(t *testing.T) {
+	t.Parallel()
 	var (
 		mu         sync.Mutex
 		driveName  = "Existing"
@@ -149,7 +151,7 @@ func TestGuardBlacklistRefreshReusesCapturedSessionGen(t *testing.T) {
 			mu.Lock()
 			name := driveName
 			mu.Unlock()
-			_, _ = w.Write([]byte(fmt.Sprintf(`{"drives":[{"id":"d-1","name":%q,"type":"shared","status":"active","storagePoolId":"pool-1","quota":-1}]}`, name)))
+			_, _ = fmt.Fprintf(w, `{"drives":[{"id":"d-1","name":%q,"type":"shared","status":"active","storagePoolId":"pool-1","quota":-1}]}`, name)
 		case r.Method == http.MethodGet && r.URL.Path == apiV1Prefix+"/blacklist":
 			n := blacklists.Add(1)
 			if n == 1 {
@@ -203,6 +205,7 @@ func TestGuardBlacklistRefreshReusesCapturedSessionGen(t *testing.T) {
 }
 
 func TestGuardPreExecExactErrCSRFRefreshesAndRetries(t *testing.T) {
+	t.Parallel()
 	t.Run("session_exact_and_case_insensitive_ErrCSRF", func(t *testing.T) {
 		for _, code := range []string{"ErrCSRF", "errcsrf"} {
 			t.Run(code, func(t *testing.T) {
@@ -357,6 +360,7 @@ func TestGuardPreExecExactErrCSRFRefreshesAndRetries(t *testing.T) {
 }
 
 func TestGuardNonCSRF403DoesNotRetry(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		code string
@@ -404,6 +408,7 @@ func TestGuardNonCSRF403DoesNotRetry(t *testing.T) {
 }
 
 func TestGuardEncryptionPoolCSRFOnlyRule(t *testing.T) {
+	t.Parallel()
 	t.Run("unit_wrong_password_401_and_non_csrf_403_never_refresh", func(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
@@ -653,6 +658,7 @@ func TestGuardEncryptionPoolCSRFOnlyRule(t *testing.T) {
 }
 
 func TestGuardLoopExhaustionReturnsError(t *testing.T) {
+	t.Parallel()
 	t.Run("succeeds_on_attempt_3_and_attempt_4", func(t *testing.T) {
 		for _, succeedOn := range []int{3, 4} {
 			t.Run(fmt.Sprintf("attempt_%d", succeedOn), func(t *testing.T) {
@@ -806,6 +812,7 @@ func TestGuardLoopExhaustionReturnsError(t *testing.T) {
 }
 
 func TestGuardConcurrentSharedRefresh(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -883,6 +890,7 @@ func TestGuardConcurrentSharedRefresh(t *testing.T) {
 }
 
 func TestGuardConcurrentLockSafety(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
@@ -1007,6 +1015,7 @@ func TestGuardConcurrentLockSafety(t *testing.T) {
 }
 
 func TestGuardReconcileAccessPolicyIntermediateDigestOnMidFlightRetry(t *testing.T) {
+	t.Parallel()
 	type scenario struct {
 		name                   string
 		failUpsertOnce         bool
@@ -1167,7 +1176,7 @@ func TestGuardReconcileAccessPolicyIntermediateDigestOnMidFlightRetry(t *testing
 							mu.Unlock()
 						}
 						w.WriteHeader(http.StatusForbidden)
-						_, _ = w.Write([]byte(fmt.Sprintf(`{"err":{"code":"ErrCSRF","message":"group csrf %d"}}`, n)))
+						_, _ = fmt.Fprintf(w, `{"err":{"code":"ErrCSRF","message":"group csrf %d"}}`, n)
 						return
 					}
 					mu.Lock()
@@ -1256,6 +1265,7 @@ func TestGuardReconcileAccessPolicyIntermediateDigestOnMidFlightRetry(t *testing
 }
 
 func TestGuardCreateSharedDriveAmbiguousWriteAfterCancelOrTimeout(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		useTimeout bool

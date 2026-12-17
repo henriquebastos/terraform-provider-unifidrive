@@ -304,6 +304,7 @@ func checkStdlibOnlyImports(files []string, stdlib map[string]string) ([]string,
 // Post, PostForm) across all non-test production Go files, resolving selectors
 // via go/types and rejecting dot-imports.
 func TestHTTPBoundaries(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	files := walkProdGoFiles(t, root)
 	if len(files) == 0 {
@@ -330,6 +331,7 @@ func TestHTTPBoundaries(t *testing.T) {
 // TestSimulatorIndependence ensures internal/testnas production files depend
 // strictly on the Go standard library (`go list std`) with zero dot-imports.
 func TestSimulatorIndependence(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	dir := filepath.Join(root, "internal", "testnas")
 	files := walkProdGoFiles(t, dir)
@@ -349,6 +351,7 @@ func TestSimulatorIndependence(t *testing.T) {
 // TestNoReflectInProvider ensures non-test internal/provider production files
 // never import reflect.
 func TestNoReflectInProvider(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	dir := filepath.Join(root, "internal", "provider")
 	files := walkProdGoFiles(t, dir)
@@ -374,6 +377,7 @@ func TestNoReflectInProvider(t *testing.T) {
 }
 
 func TestHTTPBoundariesAliasCollisionAndShadowing(t *testing.T) {
+	t.Parallel()
 	stdlib := loadStdlibPackages(t)
 
 	t.Run("v2_alias_not_overwritten_by_math_rand_v2", func(t *testing.T) {
@@ -437,6 +441,7 @@ func bad(u string) {
 }
 
 func TestSimulatorIndependenceRejectsDotlessNonStdlib(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	src := `package sim
 
@@ -456,6 +461,7 @@ import _ "zz"
 }
 
 func TestWalkProdGoFilesIncludesNestedToolsDirAndSkipsSubmodules(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	mustWrite := func(rel, content string) {
 		t.Helper()
@@ -692,6 +698,7 @@ func checkPackageDAG(
 //	Test:
 //	  {client, provider, probe} tests may additionally import internal/testnas.
 func TestPackageDAG(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	modPath := readModulePath(t, root)
 	stdlib := loadStdlibPackages(t)
@@ -732,7 +739,7 @@ func TestPackageDAG(t *testing.T) {
 	}
 }
 
-func checkAllowlistedImports(files []string, allowed map[string]bool) ([]string, error) {
+func checkAllowlistedImports(files []string, allowed map[string]bool, label string) ([]string, error) {
 	fset := token.NewFileSet()
 	var violations []string
 	for _, filePath := range files {
@@ -743,7 +750,7 @@ func checkAllowlistedImports(files []string, allowed map[string]bool) ([]string,
 		violations = append(violations, dotViolations...)
 		for _, impPath := range paths {
 			if !allowed[impPath] {
-				violations = append(violations, fmt.Sprintf("%s: import %q is outside the closed drivecore stdlib allowlist", filePath, impPath))
+				violations = append(violations, fmt.Sprintf("%s: import %q is outside the %s allowlist", filePath, impPath, label))
 			}
 		}
 	}
@@ -765,10 +772,30 @@ var driveCoreStdlibAllowlist = map[string]bool{
 	"unicode":       true,
 }
 
+var pureFileStdlibAllowlist = map[string]bool{
+	"bytes":         true,
+	"cmp":           true,
+	"crypto/sha256": true,
+	"encoding/hex":  true,
+	"encoding/json": true,
+	"errors":        true,
+	"fmt":           true,
+	"math":          true,
+	"net/netip":     true,
+	"regexp":        true,
+	"slices":        true,
+	"sort":          true,
+	"strconv":       true,
+	"strings":       true,
+	"unicode":       true,
+	"unicode/utf8":  true,
+}
+
 // TestDriveCoreImports enforces the strict closed stdlib allowlist on
 // non-test internal/drivecore/*.go (zero net/http, os, sync, time, reflect,
 // tfsdk, or sibling internal packages).
 func TestDriveCoreImports(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	dir := filepath.Join(root, "internal", "drivecore")
 	files := walkProdGoFiles(t, dir)
@@ -776,7 +803,36 @@ func TestDriveCoreImports(t *testing.T) {
 		t.Fatalf("expected production Go files in %s", dir)
 	}
 
-	violations, err := checkAllowlistedImports(files, driveCoreStdlibAllowlist)
+	violations, err := checkAllowlistedImports(files, driveCoreStdlibAllowlist, "closed drivecore stdlib")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range violations {
+		t.Error(v)
+	}
+}
+
+// TestPureFiles verifies that designated pure files (internal/client/redact.go
+// and internal/drivecore/*.go) import strictly pure stdlib packages with zero
+// I/O, networking, synchronization, clock, reflection, Terraform SDK, or
+// sibling internal dependencies.
+func TestPureFiles(t *testing.T) {
+	t.Parallel()
+	root := repoRoot(t)
+	redactFile := filepath.Join(root, "internal", "client", "redact.go")
+	if _, err := os.Stat(redactFile); err != nil {
+		t.Fatalf("expected pure file %s: %v", redactFile, err)
+	}
+	driveCoreFiles := walkProdGoFiles(t, filepath.Join(root, "internal", "drivecore"))
+	if len(driveCoreFiles) == 0 {
+		t.Fatal("expected production Go files in internal/drivecore")
+	}
+
+	files := make([]string, 0, 1+len(driveCoreFiles))
+	files = append(files, redactFile)
+	files = append(files, driveCoreFiles...)
+
+	violations, err := checkAllowlistedImports(files, pureFileStdlibAllowlist, "pure-file stdlib")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -965,6 +1021,7 @@ func checkProviderBoundaries(files []string, clientPkgPath string, knownNames ma
 // type aliases, elided composite literals, new(), and zero-value vars) in
 // non-test internal/provider/*.go.
 func TestProviderBoundaries(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	modPath := readModulePath(t, root)
 	dir := filepath.Join(root, "internal", "provider")
@@ -1091,6 +1148,7 @@ func checkNoTerraformVocabulary(files []string, knownNames map[string]string) ([
 // "unifidrive_", including evaluated constant concatenations) in non-test
 // internal/drivecore and internal/client production files.
 func TestNoTerraformVocabulary(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	var files []string
 	files = append(files, walkProdGoFiles(t, filepath.Join(root, "internal", "drivecore"))...)
@@ -1117,6 +1175,7 @@ func TestNoTerraformVocabulary(t *testing.T) {
 }
 
 func TestParseGoModModulePath(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		content string
@@ -1179,6 +1238,7 @@ func TestParseGoModModulePath(t *testing.T) {
 }
 
 func TestPackageDAGPositiveAndNegative(t *testing.T) {
+	t.Parallel()
 	stdlib := loadStdlibPackages(t)
 	const mod = "example.com/mod"
 	prodAllowed := map[string]map[string]bool{
@@ -1262,6 +1322,7 @@ func TestPackageDAGPositiveAndNegative(t *testing.T) {
 }
 
 func TestDriveCoreImportsPositiveAndNegative(t *testing.T) {
+	t.Parallel()
 	t.Run("allowlisted_imports_pass", func(t *testing.T) {
 		dir := t.TempDir()
 		f := filepath.Join(dir, "good.go")
@@ -1285,7 +1346,7 @@ var _ = []any{sha256.New, hex.EncodeToString, json.Marshal, errors.New, fmt.Spri
 		if err := os.WriteFile(f, []byte(src), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		violations, err := checkAllowlistedImports([]string{f}, driveCoreStdlibAllowlist)
+		violations, err := checkAllowlistedImports([]string{f}, driveCoreStdlibAllowlist, "closed drivecore stdlib")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1312,7 +1373,7 @@ var _ = TrimSpace
 		if err := os.WriteFile(f, []byte(src), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		violations, err := checkAllowlistedImports([]string{f}, driveCoreStdlibAllowlist)
+		violations, err := checkAllowlistedImports([]string{f}, driveCoreStdlibAllowlist, "closed drivecore stdlib")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1322,7 +1383,70 @@ var _ = TrimSpace
 	})
 }
 
+func TestPureFilesPositiveAndNegative(t *testing.T) {
+	t.Parallel()
+	t.Run("pure_stdlib_imports_pass", func(t *testing.T) {
+		dir := t.TempDir()
+		f := filepath.Join(dir, "redact.go")
+		src := `package client
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/netip"
+	"regexp"
+	"strings"
+	"unicode"
+)
+
+var _ = []any{bytes.TrimSpace, json.Marshal, netip.ParseAddr, regexp.MustCompile, strings.TrimSpace, unicode.IsSpace}
+`
+		if err := os.WriteFile(f, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		violations, err := checkAllowlistedImports([]string{f}, pureFileStdlibAllowlist, "pure-file stdlib")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(violations) != 0 {
+			t.Fatalf("expected 0 violations, got %v", violations)
+		}
+	})
+
+	t.Run("impure_stdlib_and_internal_imports_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		f := filepath.Join(dir, "redact_bad.go")
+		src := `package client
+
+import (
+	. "strings"
+	_ "net/http"
+	_ "os"
+	_ "reflect"
+	_ "sync"
+	_ "time"
+	_ "github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	_ "github.com/henriquebastos/terraform-provider-unifidrive/internal/provider"
+	_ "github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
+)
+
+var _ = TrimSpace
+`
+		if err := os.WriteFile(f, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		violations, err := checkAllowlistedImports([]string{f}, pureFileStdlibAllowlist, "pure-file stdlib")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(violations) != 9 {
+			t.Fatalf("expected 9 violations (1 dot-import + 8 banned imports), got %d: %v", len(violations), violations)
+		}
+	})
+}
+
 func TestProviderBoundariesPositiveAndNegative(t *testing.T) {
+	t.Parallel()
 	const clientPath = "example.com/mod/internal/client"
 	known := make(map[string]string)
 	for k, v := range loadStdlibPackages(t) {
@@ -1419,6 +1543,7 @@ func bad() {
 }
 
 func TestNoTerraformVocabularyPositiveAndNegative(t *testing.T) {
+	t.Parallel()
 	stdlib := loadStdlibPackages(t)
 
 	t.Run("import_path_with_terraform_allowed_clean_constants_pass", func(t *testing.T) {

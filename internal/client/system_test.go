@@ -37,6 +37,7 @@ func loadSessionFixture(t *testing.T, rel string) string {
 }
 
 func TestGetDriveSystemInfoGoldenFixtureAndAuthModes(t *testing.T) {
+	t.Parallel()
 	fixture := loadSessionFixture(t, filepath.Join("extra", "v1_systems_info.json"))
 	srv := testnas.New(t)
 	srv.InjectRawBody("/proxy/drive/api/v1/systems/info", http.StatusOK, fixture)
@@ -89,6 +90,7 @@ func TestGetDriveSystemInfoGoldenFixtureAndAuthModes(t *testing.T) {
 }
 
 func TestGetDeviceInfoGoldenFixtureAndAuthModes(t *testing.T) {
+	t.Parallel()
 	fixture := loadGoldenFixture(t, "v2_device_info.json")
 	srv := testnas.New(t)
 	srv.InjectRawBody("/proxy/drive/api/v2/systems/device-info", http.StatusOK, fixture)
@@ -137,6 +139,7 @@ func TestGetDeviceInfoGoldenFixtureAndAuthModes(t *testing.T) {
 }
 
 func TestGetDeviceInfoContractDrift(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	srv.InjectRawBody("/proxy/drive/api/v2/systems/device-info", http.StatusOK, `{"name":"UNAS Pro"}`)
 
@@ -150,6 +153,7 @@ func TestGetDeviceInfoContractDrift(t *testing.T) {
 }
 
 func TestGetOSSystemBothAuthModesAndRawJSON(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	// Include a top-level "type" key to verify callRaw does not misinterpret it
 	// as a Drive {type, err, data} envelope.
@@ -202,6 +206,7 @@ func TestGetOSSystemBothAuthModesAndRawJSON(t *testing.T) {
 }
 
 func TestProbeCapabilitiesSingleFlightCachingAndHonestMatrix(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	apiClient, err := New(Config{URL: srv.URL(), APIKey: testnas.DefaultAPIKey, CAPEM: srv.CAPEM()})
 	if err != nil {
@@ -297,6 +302,7 @@ func TestProbeCapabilitiesSingleFlightCachingAndHonestMatrix(t *testing.T) {
 }
 
 func TestProbeCapabilitiesDoesNotCacheErrors(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	srv.InjectStatus("/proxy/drive/api/v2/systems/device-info", http.StatusServiceUnavailable)
 
@@ -319,6 +325,7 @@ func TestProbeCapabilitiesDoesNotCacheErrors(t *testing.T) {
 }
 
 func TestProbeCapabilitiesSingleFlightContextDecouplingAndTimeoutSharing(t *testing.T) {
+	t.Parallel()
 	fixture := loadGoldenFixture(t, "v2_device_info.json")
 
 	// 1. Leader cancel (both normal cancel and custom cancel cause) does NOT abort

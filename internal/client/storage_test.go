@@ -11,6 +11,7 @@ import (
 )
 
 func TestGetStorageGoldenFixtureAndHelpers(t *testing.T) {
+	t.Parallel()
 	fixture := loadGoldenFixture(t, "v2_storage.json")
 	srv := testnas.New(t)
 	srv.InjectRawBody("/proxy/drive/api/v2/storage", http.StatusOK, fixture)
@@ -88,6 +89,7 @@ func TestGetStorageGoldenFixtureAndHelpers(t *testing.T) {
 }
 
 func TestStoragePoolHelperEdgeCases(t *testing.T) {
+	t.Parallel()
 	// Usage exceeding capacity or negative counts clamp AvailableBytes to 0 without overflow.
 	over := StoragePool{Capacity: 100, Usage: 150}
 	if over.AvailableBytes() != 0 {
@@ -140,6 +142,7 @@ func TestStoragePoolHelperEdgeCases(t *testing.T) {
 }
 
 func TestGetStorageFailClosedValidation(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		body string
@@ -189,6 +192,7 @@ func TestGetStorageFailClosedValidation(t *testing.T) {
 }
 
 func TestGetStorageFractionalDiskThroughputKBPS(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	srv.InjectRawBody("/proxy/drive/api/v2/storage", http.StatusOK, `{
 		"pools": [{"id": "pool-1", "status": "fullyOperational", "dataStatus": "healthy", "capacity": 1000, "usage": 100}],
@@ -208,6 +212,7 @@ func TestGetStorageFractionalDiskThroughputKBPS(t *testing.T) {
 }
 
 func TestGetStorageRAIDRedactsIPMACAndPreservesOpaquePoolID(t *testing.T) {
+	t.Parallel()
 	t.Run("redacts_ip_and_mac_in_raid_validation_error", func(t *testing.T) {
 		srv := testnas.New(t)
 		const ipID = "192.0.2.42"

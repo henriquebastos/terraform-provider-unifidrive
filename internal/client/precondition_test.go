@@ -6,6 +6,7 @@ import (
 )
 
 func TestDriveDigestDeterminismAndSensitivity(t *testing.T) {
+	t.Parallel()
 	base := Drive{
 		ID:                  "d-1",
 		Name:                "Media",
@@ -101,6 +102,7 @@ func TestDriveDigestDeterminismAndSensitivity(t *testing.T) {
 }
 
 func TestAccessPolicyAndGrantDigests(t *testing.T) {
+	t.Parallel()
 	a := AccessPolicyDigest("d-1",
 		[]DriveMember{{ID: "u-2", Role: RoleViewer}, {ID: "u-1", Role: RoleEditor}},
 		[]DriveGroup{{ID: "g-2", Role: RoleViewer}, {ID: "g-1", Role: RoleAdmin}},
@@ -138,6 +140,7 @@ func TestAccessPolicyAndGrantDigests(t *testing.T) {
 }
 
 func TestSnapshotPolicyDigest(t *testing.T) {
+	t.Parallel()
 	p1 := SnapshotPolicy{
 		Enabled:      true,
 		MaxSnapshots: 16,
@@ -166,6 +169,7 @@ func TestSnapshotPolicyDigest(t *testing.T) {
 }
 
 func TestNFSDigestOrderIndependenceAndTotalOrdering(t *testing.T) {
+	t.Parallel()
 	a := NFSSettings{Connections: []NFSConnection{
 		{
 			Client: "192.0.2.20",

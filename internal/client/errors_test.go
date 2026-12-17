@@ -8,6 +8,7 @@ import (
 )
 
 func TestErrorKindsAndMatching(t *testing.T) {
+	t.Parallel()
 	allKinds := []ErrorKind{
 		KindNotFound,
 		KindIdentityMismatch,
@@ -109,6 +110,7 @@ func TestErrorKindsAndMatching(t *testing.T) {
 }
 
 func TestEndpointPredicates(t *testing.T) {
+	t.Parallel()
 	wantPaths := map[EndpointID]string{
 		EndpointStorage:          "/proxy/drive/api/v2/storage",
 		EndpointShared:           "/proxy/drive/api/v1/shared",

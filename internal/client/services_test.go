@@ -10,6 +10,7 @@ import (
 )
 
 func TestGetServicesSummaryGoldenFixturesAndFailClosed(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	srv.InjectRawBody("/proxy/drive/api/v1/services/smb/settings", http.StatusOK, loadSessionFixture(t, filepath.Join("extra", "v1_services_smb_settings.json")))
 	srv.InjectRawBody("/proxy/drive/api/v1/services/smb/advanced-settings", http.StatusOK, loadSessionFixture(t, filepath.Join("fixtures", "v1_services_smb_advanced_settings.json")))

@@ -18,6 +18,7 @@ import (
 )
 
 func TestIdentitiesDataSourcesAPIKeyAndSession(t *testing.T) {
+	t.Parallel()
 	modes := []struct {
 		name  string
 		cfgFn func(*testnas.Server) string
@@ -117,6 +118,7 @@ data "unifidrive_group" "by_name" {
 }
 
 func TestIdentitiesLookupValidationAndErrors(t *testing.T) {
+	t.Parallel()
 	srv := startNAS(t,
 		testnas.WithUsers([]testnas.IdentityUser{
 			{UniqueID: "u-1", Username: "dup", FullName: "Dup One"},
@@ -209,6 +211,7 @@ data "unifidrive_group" "x" {
 }
 
 func TestIdentitiesContractDriftPartialPage(t *testing.T) {
+	t.Parallel()
 	srv := startNAS(t)
 	srv.InjectRawBody("/proxy/users/api/v2/users", http.StatusOK, `{
 		"code": 1,
@@ -233,6 +236,7 @@ func TestIdentitiesContractDriftPartialPage(t *testing.T) {
 // must suppress untrusted server text containing personal names, usernames,
 // emails, or configured credentials.
 func TestIdentitiesServerErrorsSuppressPIIAndAvoidMisclassification(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv := startNAS(t)
 	ps := configuredProtoServer(t, srv)

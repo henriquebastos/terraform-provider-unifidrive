@@ -23,6 +23,30 @@ docs: generate
 fmt:
 	gofmt -s -w -e .
 
+fmt-check:
+	@unformatted="$$(gofmt -s -l .)"; \
+	if [ -n "$$unformatted" ]; then \
+		echo "Files not formatted with gofmt -s:" >&2; \
+		echo "$$unformatted" >&2; \
+		exit 1; \
+	fi
+
+vet:
+	go vet ./...
+
+vuln:
+	go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+fuzz-smoke:
+	go test -run='^$$' -fuzz='^FuzzRedactJSON$$' -fuzztime=5s ./internal/client
+	go test -run='^$$' -fuzz='^FuzzRedactErrorBody$$' -fuzztime=5s ./internal/client
+	go test -run='^$$' -fuzz='^FuzzDigestAccessPolicy$$' -fuzztime=5s ./internal/drivecore
+	go test -run='^$$' -fuzz='^FuzzDigestNFS$$' -fuzztime=5s ./internal/drivecore
+	go test -run='^$$' -fuzz='^FuzzValidateSharedDriveName$$' -fuzztime=5s ./internal/drivecore
+	go test -run='^$$' -fuzz='^FuzzValidateSnapshotPolicy$$' -fuzztime=5s ./internal/drivecore
+
+check: fmt-check vet lint build test test-upgrade
+
 test:
 	go test -race -count=1 -cover -timeout=300s ./...
 
@@ -91,4 +115,4 @@ probe:
 	fi
 	go run -ldflags "$(LDFLAGS)" ./cmd/unifidrive-probe $(PROBE_ARGS)
 
-.PHONY: default build install lint generate docs fmt test test-tofu test-tf test-upgrade test-acc test-acc-disposable testacc probe
+.PHONY: default build install lint generate docs fmt fmt-check vet vuln fuzz-smoke check test test-tofu test-tf test-upgrade test-acc test-acc-disposable testacc probe

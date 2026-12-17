@@ -92,7 +92,7 @@ func (c *Client) CreateSharedDriveWithOptions(ctx context.Context, opts CreateSh
 			SambaRecycleEnabled: opts.SambaRecycleEnabled,
 		}
 		postErr := c.callV1WithHeaders(ctx, http.MethodPost, "/shared", headers, body, nil)
-		headers = nil
+		clear(headers)
 		if postErr != nil {
 			ambiguous := isAmbiguousWriteError(postErr)
 			safePostErr := postErr

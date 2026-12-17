@@ -236,6 +236,7 @@ func liveNFSDigest(t *testing.T, srv *testnas.Server) string {
 // 1. Missing, empty, null, or malformed PlannedPrivate digests fail closed before any NAS mutation.
 // 2. Valid PlannedPrivate digest + external NAS mutation aborts inside Update itself (bypassing ModifyPlan) with zero NAS writes.
 func TestProtocolDirectUpdateDigestAndTOCTOU(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	badPrivates := []struct {
@@ -410,6 +411,7 @@ func TestProtocolDirectUpdateDigestAndTOCTOU(t *testing.T) {
 // unknown client name, unknown async, unknown allow_client_removal) never
 // bypass Update digest establishment/verification and never crash with Value Conversion Error.
 func TestProtocolNFSUnknownInputsPreserveDigestAndAvoidConversionError(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv := startNAS(t)
 	ps := configuredProtoServer(t, srv)
@@ -561,6 +563,7 @@ func TestProtocolNFSUnknownInputsPreserveDigestAndAvoidConversionError(t *testin
 // Blocker #6: If the NAS echoes the configured password verbatim in an error
 // response, diagnostics must scrub it completely.
 func TestProtocolConfiguredSecretScrubbedFromNASErrors(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	srv := startNAS(t)
 	ps := configuredProtoServer(t, srv)

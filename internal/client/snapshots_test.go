@@ -11,6 +11,7 @@ import (
 )
 
 func TestGetSharedDriveSnapshotStateGoldenFixtures(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	srv.InjectRawBody("/proxy/drive/api/v1/drives", http.StatusOK, loadSessionFixture(t, filepath.Join("fixtures", "v1_drives.json")))
 	srv.InjectRawBody("/proxy/drive/api/v1/systems/snapshot", http.StatusOK, loadSessionFixture(t, filepath.Join("fixtures", "v1_systems_snapshot.json")))
@@ -27,6 +28,7 @@ func TestGetSharedDriveSnapshotStateGoldenFixtures(t *testing.T) {
 }
 
 func TestPutSharedDriveSnapshotPolicyPruneGuardAndNoDelete(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	srv.MutateDrive("d-media", func(d *testnas.Drive) {
 		d.Snapshot = &testnas.DriveSnapshotConfig{
@@ -143,6 +145,7 @@ func TestPutSharedDriveSnapshotPolicyPruneGuardAndNoDelete(t *testing.T) {
 }
 
 func TestSnapshotBlockers2And9NameMismatchAndMissingSchedule(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Blocker 2: mismatched sharedDrive.name between /drives and /systems/snapshot fails closed before PUT/list.
@@ -193,6 +196,7 @@ func TestSnapshotBlockers2And9NameMismatchAndMissingSchedule(t *testing.T) {
 }
 
 func TestPutSnapshotPolicyRejectsPostPutDuplicateDriveName(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var putSent bool
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -23,6 +23,7 @@ import (
 // critical ErrorKind branches, safety blocks, MFA 499, identity PII
 // suppression, and blacklist rejection.
 func TestCharacterizationDiagnosticFormatting(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name        string
 		dctx        diagContext
@@ -340,6 +341,7 @@ func TestCharacterizationDiagnosticFormatting(t *testing.T) {
 // equivalence predicate, which deliberately compares the full schedule even
 // when Schedule.Enable is false (unlike client.snapshotPolicyConverged).
 func TestCharacterizationSnapshotAdoptionSemantics(t *testing.T) {
+	t.Parallel()
 	base := client.SnapshotPolicy{
 		Enabled:      true,
 		MaxSnapshots: 16,
@@ -375,6 +377,7 @@ func TestCharacterizationSnapshotAdoptionSemantics(t *testing.T) {
 // verifying that moving Terraform resource/data-source prose out of
 // internal/client into internal/provider preserves every string byte-for-byte.
 func TestCharacterizationSystemCapabilityReasons(t *testing.T) {
+	t.Parallel()
 	srv := startNAS(t)
 
 	wantCommon := map[string]string{
@@ -460,6 +463,7 @@ func TestCharacterizationSystemCapabilityReasons(t *testing.T) {
 // of the provider, every resource, and every data source at baseline 5aead31 so
 // zero accidental schema drift can ever sneak into future refactorings.
 func TestCharacterizationSchemaSnapshot(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	p := New("test")()
 

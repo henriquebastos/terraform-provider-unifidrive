@@ -20,6 +20,7 @@ func mapEnv(vals map[string]string) func(string) string {
 }
 
 func TestRunProbeSessionReadOnlyAndRedaction(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 
 	// Inject realistic candidate endpoints with sensitive data, 500 error, and non-JSON HTML 404.
@@ -191,6 +192,7 @@ func TestRunProbeSessionReadOnlyAndRedaction(t *testing.T) {
 }
 
 func TestRunProbeAPIKeyMode(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t, testnas.WithAPIKeyV1Drives500(true))
 	outDir := filepath.Join(t.TempDir(), "out-apikey")
 
@@ -248,6 +250,7 @@ func TestRunProbeAPIKeyMode(t *testing.T) {
 }
 
 func TestRunProbeCLIConfigAndAuthFailure(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 
 	// --version succeeds without env vars.
@@ -323,6 +326,7 @@ func TestRunProbeCLIConfigAndAuthFailure(t *testing.T) {
 }
 
 func TestRunProbeSilentCLIErrorsAndExplicitTimeoutValidation(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	outDir := t.TempDir()
 
@@ -410,6 +414,7 @@ func TestRunProbeSilentCLIErrorsAndExplicitTimeoutValidation(t *testing.T) {
 }
 
 func TestRunProbeSupportedClassificationSummaryRedactionAndPermissions(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	// 200 HTML must NOT be classified as Supported.
 	srv.InjectRawBody("/proxy/drive/api/v1/services", http.StatusOK, `<html><body>login portal</body></html>`)
@@ -501,6 +506,7 @@ func TestRunProbeSupportedClassificationSummaryRedactionAndPermissions(t *testin
 }
 
 func TestRunProbeRejectsSymlinksAndSurfacesArtifactWriteErrors(t *testing.T) {
+	t.Parallel()
 	srv := testnas.New(t)
 	base := t.TempDir()
 
@@ -569,6 +575,7 @@ func (f fakeProber) ProbeGET(ctx context.Context, p string) (client.ProbeResult,
 }
 
 func TestRunProbeAcceptsNarrowProberInterface(t *testing.T) {
+	t.Parallel()
 	outDir := filepath.Join(t.TempDir(), "probe-fake")
 	fp := fakeProber{
 		mode: client.AuthModeAPIKey,
@@ -599,6 +606,7 @@ func TestRunProbeAcceptsNarrowProberInterface(t *testing.T) {
 }
 
 func TestBuildClientConfigInjectedReadFile(t *testing.T) {
+	t.Parallel()
 	var seenPath string
 	cfg, err := buildClientConfig(
 		mapEnv(map[string]string{
@@ -645,6 +653,7 @@ func TestBuildClientConfigInjectedReadFile(t *testing.T) {
 }
 
 func TestRunProbeRejectsTypedNilClientWithoutCreatingOutDir(t *testing.T) {
+	t.Parallel()
 	outDir := filepath.Join(t.TempDir(), "should-not-exist")
 	var nilClient *client.Client
 	_, err := RunProbe(context.Background(), nilClient, RunOptions{OutDir: outDir})

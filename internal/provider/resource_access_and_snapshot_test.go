@@ -13,6 +13,7 @@ import (
 )
 
 func TestSharedDriveAccessPolicyLifecycleDriftAndExclusivity(t *testing.T) {
+	t.Parallel()
 	const (
 		ownerID    = "44444444-4444-4444-8444-444444444444"
 		aliceID    = "66666666-6666-4666-8666-666666666666"
@@ -179,6 +180,7 @@ resource "unifidrive_shared_drive_access_policy" "priv" {
 }
 
 func TestSharedDriveAccessGrantSurgicalLifecycleAndVanishedParentDelete(t *testing.T) {
+	t.Parallel()
 	const (
 		aliceID    = "66666666-6666-4666-8666-666666666666"
 		engGroupID = "77777777-7777-4777-8777-777777777777"
@@ -310,6 +312,7 @@ resource "unifidrive_shared_drive_access_grant" "alice" {
 }
 
 func TestSharedDriveAccessGrantVanishedParentReadFailsAndDeleteDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
 	srv := startNAS(t)
 	h := newCLIHarness(t)
 
@@ -343,6 +346,7 @@ resource "unifidrive_shared_drive_access_grant" "alice" {
 }
 
 func TestSharedDriveSnapshotPolicyLifecyclePruneGuardAndNonDestructiveDetach(t *testing.T) {
+	t.Parallel()
 	srv := startNAS(t)
 	srv.MutateDrive("d-backups", func(d *testnas.Drive) {
 		d.Snapshot = &testnas.DriveSnapshotConfig{
@@ -473,6 +477,7 @@ resource "unifidrive_shared_drive_snapshot_policy" "backups" {
 // Proves scoped TOCTOU digests allow concurrent shared_drive + access_grant +
 // snapshot_policy updates on the same drive without self-sabotaging.
 func TestScopedTOCTOUConcurrentSharedDriveGrantAndSnapshotApply(t *testing.T) {
+	t.Parallel()
 	const (
 		aliceID    = "66666666-6666-4666-8666-666666666666"
 		engGroupID = "77777777-7777-4777-8777-777777777777"
