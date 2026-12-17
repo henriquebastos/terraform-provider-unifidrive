@@ -157,7 +157,7 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 			}, err)
 			return
 		}
-		if planEnc.Enabled.ValueBool() != isDriveEncrypted(liveCheck) {
+		if planEnc.Enabled.ValueBool() != liveCheck.IsEncrypted() {
 			addInPlaceEncryptionError(&resp.Diagnostics)
 			return
 		}

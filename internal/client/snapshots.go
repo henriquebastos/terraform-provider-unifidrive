@@ -2,29 +2,26 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
+
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
 )
 
 const (
 	// Hardware-verified UniFi Drive 4.6.4 snapshot limits for shared drives.
-	MinMaxSnapshotsShared      = 1
-	MaxSnapshotsShared         = 256
-	MaxSnapshotIntervalMinutes = 720
+	MinMaxSnapshotsShared      = drivecore.MinMaxSnapshotsShared
+	MaxSnapshotsShared         = drivecore.MaxSnapshotsShared
+	MaxSnapshotIntervalMinutes = drivecore.MaxSnapshotIntervalMinutes
 
 	systemsSnapshotPath = "/systems/snapshot"
 )
 
-// SnapshotPolicy represents the managed retention and schedule settings for a
-// shared drive on Drive 4.6.4.
-type SnapshotPolicy struct {
-	Enabled      bool             `json:"enabled"`
-	MaxSnapshots int              `json:"maxSnapshots"`
-	Schedule     SnapshotSchedule `json:"schedule"`
-}
+// SnapshotPolicy is re-exported from internal/drivecore as an alias.
+type SnapshotPolicy = drivecore.SnapshotPolicy
 
 // SnapshotRecord mirrors one existing snapshot entry returned by
 // GET /proxy/drive/api/v1/snapshots/shared/<driveName>.
@@ -96,139 +93,31 @@ type systemsSnapshotResponse struct {
 }
 
 // ValidateSnapshotPolicy validates a Drive 4.6.4 shared drive snapshot policy
-// before any write is attempted.
+// before any write is attempted, translating drivecore violations into client
+// errors.
 func ValidateSnapshotPolicy(policy SnapshotPolicy) error {
-	if !policy.Enabled {
-		return &Error{
-			Kind:    KindUnsupported,
-			Code:    "destructive_snapshot_disable_blocked",
-			Path:    "/snapshot-settings/shared",
-			Message: "disabling snapshot settings (enabled=false) is blocked because Drive 4.6.4 DELETE /v1/snapshot-settings/shared/:name permanently removes all existing snapshots including locked ones; keep enabled=true and set schedule.enable=false to pause scheduling",
-		}
-	}
-	if policy.MaxSnapshots < MinMaxSnapshotsShared || policy.MaxSnapshots > MaxSnapshotsShared {
-		return &Error{
-			Kind:    KindUnsupported,
-			Code:    "invalid_max_snapshots",
-			Path:    "/snapshot-settings/shared",
-			Message: fmt.Sprintf("max_snapshots must be between %d and %d, got %d", MinMaxSnapshotsShared, MaxSnapshotsShared, policy.MaxSnapshots),
-		}
-	}
-	return validateSnapshotSchedule(policy.Schedule)
-}
-
-func validateSnapshotSchedule(s SnapshotSchedule) error {
-	if s.Interval < 0 || s.Interval > MaxSnapshotIntervalMinutes {
-		return &Error{
-			Kind:    KindUnsupported,
-			Code:    "invalid_snapshot_schedule",
-			Path:    "/snapshot-settings/shared",
-			Message: fmt.Sprintf("schedule.interval must be between 0 and %d, got %d", MaxSnapshotIntervalMinutes, s.Interval),
-		}
-	}
-	if s.FirstRunTime != "" {
-		if err := validateHHMM(s.FirstRunTime, "firstRunTime"); err != nil {
-			return err
-		}
-	}
-	if s.LastRunTime != "" {
-		if err := validateHHMM(s.LastRunTime, "lastRunTime"); err != nil {
-			return err
-		}
-	}
-	if err := validateDayList(s.Weekdays, 0, 6, "weekdays"); err != nil {
-		return err
-	}
-	if err := validateDayList(s.Monthdays, 1, 31, "monthdays"); err != nil {
-		return err
-	}
-	if s.Enable {
-		if s.FirstRunTime == "" {
-			return &Error{
-				Kind:    KindUnsupported,
-				Code:    "invalid_snapshot_schedule",
-				Path:    "/snapshot-settings/shared",
-				Message: "schedule.firstRunTime (HH:MM) is required when schedule.enable is true",
-			}
-		}
-		if s.Weekdays == "" && s.Monthdays == "" {
-			return &Error{
-				Kind:    KindUnsupported,
-				Code:    "invalid_snapshot_schedule",
-				Path:    "/snapshot-settings/shared",
-				Message: "at least one of schedule.weekdays or schedule.monthdays is required when schedule.enable is true",
-			}
-		}
-		if s.LastRunTime != "" && s.FirstRunTime > s.LastRunTime {
-			return &Error{
-				Kind:    KindUnsupported,
-				Code:    "invalid_snapshot_schedule",
-				Path:    "/snapshot-settings/shared",
-				Message: fmt.Sprintf("schedule.firstRunTime (%s) must not be later than schedule.lastRunTime (%s)", s.FirstRunTime, s.LastRunTime),
-			}
-		}
-	}
-	return nil
-}
-
-func validateHHMM(val, field string) error {
-	parts := strings.Split(val, ":")
-	if len(parts) != 2 || len(parts[0]) != 2 || len(parts[1]) != 2 {
-		return &Error{
-			Kind:    KindUnsupported,
-			Code:    "invalid_snapshot_schedule",
-			Path:    "/snapshot-settings/shared",
-			Message: fmt.Sprintf("schedule.%s must be formatted as HH:MM, got %q", field, val),
-		}
-	}
-	h, errH := strconv.Atoi(parts[0])
-	m, errM := strconv.Atoi(parts[1])
-	if errH != nil || errM != nil || h < 0 || h > 23 || m < 0 || m > 59 {
-		return &Error{
-			Kind:    KindUnsupported,
-			Code:    "invalid_snapshot_schedule",
-			Path:    "/snapshot-settings/shared",
-			Message: fmt.Sprintf("schedule.%s has out-of-range time %q (expected 00:00..23:59)", field, val),
-		}
-	}
-	return nil
-}
-
-func validateDayList(val string, minDay, maxDay int, field string) error {
-	if val == "" || val == "*" {
+	err := drivecore.ValidateSnapshotPolicy(policy)
+	if err == nil {
 		return nil
 	}
-	parts := strings.Split(val, ",")
-	seen := make(map[int]bool, len(parts))
-	for _, p := range parts {
-		if p == "" || strings.TrimSpace(p) != p {
-			return &Error{
-				Kind:    KindUnsupported,
-				Code:    "invalid_snapshot_schedule",
-				Path:    "/snapshot-settings/shared",
-				Message: fmt.Sprintf("schedule.%s contains empty or whitespace-padded token in %q", field, val),
-			}
-		}
-		n, err := strconv.Atoi(p)
-		if err != nil || n < minDay || n > maxDay {
-			return &Error{
-				Kind:    KindUnsupported,
-				Code:    "invalid_snapshot_schedule",
-				Path:    "/snapshot-settings/shared",
-				Message: fmt.Sprintf("schedule.%s contains invalid day %q (expected %d..%d or '*')", field, p, minDay, maxDay),
-			}
-		}
-		if seen[n] {
-			return &Error{
-				Kind:    KindUnsupported,
-				Code:    "invalid_snapshot_schedule",
-				Path:    "/snapshot-settings/shared",
-				Message: fmt.Sprintf("schedule.%s contains duplicate day %d in %q", field, n, val),
-			}
-		}
-		seen[n] = true
+	var v *drivecore.Violation
+	if !errors.As(err, &v) {
+		return err
 	}
-	return nil
+	code := "invalid_snapshot_schedule"
+	switch v.Reason {
+	case drivecore.ReasonSnapshotDisableBlocked:
+		code = "destructive_snapshot_disable_blocked"
+	case drivecore.ReasonInvalidMaxSnapshots:
+		code = "invalid_max_snapshots"
+	}
+	return &Error{
+		Kind:    KindUnsupported,
+		Code:    code,
+		Path:    "/snapshot-settings/shared",
+		Message: v.Message,
+		Cause:   v,
+	}
 }
 
 // GetSharedDriveSnapshotState reads the current snapshot policy and existing
@@ -541,13 +430,14 @@ func (c *Client) PutSharedDriveSnapshotPolicy(
 			}
 		}
 
-		if desired.MaxSnapshots < live.ExistingCount && !opts.AllowPruneExistingSnapshots {
+		if err := drivecore.CheckSnapshotPruneGuard(current.Name, desired.MaxSnapshots, live.ExistingCount, opts.AllowPruneExistingSnapshots); err != nil {
 			return SharedDriveSnapshotState{}, &Error{
 				Kind:    KindPreconditionFailed,
 				Code:    "snapshot_prune_blocked",
 				Path:    settingPath,
-				Message: fmt.Sprintf("requested max snapshots (%d) is lower than existing snapshot count (%d) on shared drive %q", desired.MaxSnapshots, live.ExistingCount, current.Name),
+				Message: err.Error(),
 				Detail:  "UniFi Drive immediately deletes the oldest unlocked snapshots when maxSnapshots is lowered below the existing count.",
+				Cause:   err,
 			}
 		}
 
@@ -646,14 +536,5 @@ func (c *Client) PutSharedDriveSnapshotPolicy(
 }
 
 func snapshotPolicyConverged(actual, desired SnapshotPolicy) bool {
-	if !actual.Enabled || actual.MaxSnapshots != desired.MaxSnapshots {
-		return false
-	}
-	if actual.Schedule.Enable != desired.Schedule.Enable {
-		return false
-	}
-	if !desired.Schedule.Enable {
-		return true
-	}
-	return actual.Schedule == desired.Schedule
+	return drivecore.SnapshotConverged(actual, desired)
 }

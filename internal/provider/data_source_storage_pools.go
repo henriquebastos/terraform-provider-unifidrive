@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"strconv"
-	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -13,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
 )
 
 var _ datasource.DataSourceWithConfigure = (*storagePoolsDataSource)(nil)
@@ -347,7 +346,7 @@ func (d *storagePoolsDataSource) Read(ctx context.Context, _ datasource.ReadRequ
 
 	disks := append([]client.StorageDisk(nil), inv.Disks...)
 	sort.Slice(disks, func(i, j int) bool {
-		return compareSlotIDs(disks[i].SlotID, disks[j].SlotID)
+		return drivecore.CompareSlotIDs(disks[i].SlotID, disks[j].SlotID)
 	})
 
 	diskModels := make([]storageDiskModel, 0, len(disks))
@@ -390,29 +389,11 @@ func (d *storagePoolsDataSource) Read(ctx context.Context, _ datasource.ReadRequ
 }
 
 func raidLevelOrNull(s string) types.String {
-	trimmed := strings.TrimSpace(s)
-	if trimmed == "" || strings.EqualFold(trimmed, "unknown") {
+	normalized := drivecore.NormalizeRAIDLevel(s)
+	if normalized == "" {
 		return types.StringNull()
 	}
-	return types.StringValue(trimmed)
-}
-
-func compareSlotIDs(a, b string) bool {
-	ai, aErr := strconv.Atoi(strings.TrimSpace(a))
-	bi, bErr := strconv.Atoi(strings.TrimSpace(b))
-	switch {
-	case aErr == nil && bErr == nil:
-		if ai != bi {
-			return ai < bi
-		}
-		return a < b
-	case aErr == nil:
-		return true
-	case bErr == nil:
-		return false
-	default:
-		return a < b
-	}
+	return types.StringValue(normalized)
 }
 
 func stringSliceToListValue(ctx context.Context, items []string, diags *diag.Diagnostics) types.List {

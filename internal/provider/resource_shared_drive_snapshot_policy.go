@@ -20,6 +20,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
 )
 
 const privateKeySnapshotPolicyDigest = "snapshot_policy_digest"
@@ -507,10 +508,7 @@ func snapshotPolicyFieldsKnown(m sharedDriveSnapshotPolicyModel) bool {
 }
 
 func snapshotPoliciesEquivalent(live, desired client.SnapshotPolicy) bool {
-	if !live.Enabled || live.MaxSnapshots != desired.MaxSnapshots {
-		return false
-	}
-	return live.Schedule == desired.Schedule
+	return drivecore.SnapshotAdoptionMatches(live, desired)
 }
 
 func checkCreateSnapshotPolicyBaseline(live client.SharedDriveSnapshotState, desired client.SnapshotPolicy) error {
@@ -622,7 +620,7 @@ func checkSnapshotPruneGuard(plan sharedDriveSnapshotPolicyModel, live client.Sh
 	}
 	allowPrune := !plan.AllowPruneExistingSnapshots.IsNull() && !plan.AllowPruneExistingSnapshots.IsUnknown() && plan.AllowPruneExistingSnapshots.ValueBool()
 	wantMax := int(plan.MaxSnapshots.ValueInt64())
-	if wantMax < live.ExistingCount && !allowPrune {
+	if err := drivecore.CheckSnapshotPruneGuard(live.DriveName, wantMax, live.ExistingCount, allowPrune); err != nil {
 		diags.AddAttributeError(
 			path.Root("max_snapshots"),
 			"Snapshot pruning blocked",

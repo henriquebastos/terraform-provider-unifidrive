@@ -2,18 +2,13 @@ package provider
 
 import (
 	"context"
-	"math"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
 )
 
-const (
-	privateKeyDriveDigest = "drive_digest"
-	siBytesPerGB          = int64(1_000_000_000)
-	maxQuotaGB            = math.MaxInt64 / siBytesPerGB
-)
+const privateKeyDriveDigest = "drive_digest"
 
 var (
 	_ resource.ResourceWithConfigure      = (*sharedDriveResource)(nil)

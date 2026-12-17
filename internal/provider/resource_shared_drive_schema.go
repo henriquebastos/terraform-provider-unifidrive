@@ -14,6 +14,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
 )
 
 func (r *sharedDriveResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
@@ -146,7 +147,7 @@ func (r *sharedDriveResource) Schema(_ context.Context, _ resource.SchemaRequest
 						Description:         descQuotaLimitGB,
 						MarkdownDescription: descQuotaLimitGB,
 						Validators: []validator.Int64{
-							int64validator.Between(1, maxQuotaGB),
+							int64validator.Between(1, drivecore.MaxQuotaGB),
 						},
 					},
 					"allow_below_usage": schema.BoolAttribute{

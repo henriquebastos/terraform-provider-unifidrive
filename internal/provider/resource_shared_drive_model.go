@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -145,10 +144,6 @@ func desiredQuotaGB(qp *sharedDriveQuotaPolicyModel) (int64, bool) {
 	return 0, false
 }
 
-func isDriveEncrypted(d client.Drive) bool {
-	return strings.EqualFold(d.EffectiveEncryptionStatus(), "encrypted") || d.EffectiveSecurity() == client.SecurityEncryption
-}
-
 func refreshQuotaPolicyObject(ctx context.Context, priorObj types.Object, d client.Drive, diags *diag.Diagnostics) types.Object {
 	if priorObj.IsNull() || priorObj.IsUnknown() {
 		return types.ObjectNull(sharedDriveQuotaPolicyAttrTypes)
@@ -202,7 +197,7 @@ func refreshEncryptionObject(_ context.Context, priorObj types.Object, d client.
 		return types.ObjectNull(sharedDriveEncryptionAttrTypes)
 	}
 	obj, d2 := types.ObjectValue(sharedDriveEncryptionAttrTypes, map[string]attr.Value{
-		"enabled":          types.BoolValue(isDriveEncrypted(d)),
+		"enabled":          types.BoolValue(d.IsEncrypted()),
 		"pool_password_wo": types.StringNull(),
 	})
 	diags.Append(d2...)

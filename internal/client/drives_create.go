@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
 )
 
 // CreateSharedDrive creates an empty unencrypted shared drive with unlimited
@@ -235,59 +237,14 @@ func (c *Client) CreateSharedDriveWithOptions(ctx context.Context, opts CreateSh
 }
 
 func verifyCreatedDriveConvergence(created Drive, wantSecurity string, wantQuota int64, wantRecycle bool, wantMembers []DriveMember, wantGroups []DriveGroup) error {
-	if created.EffectiveSecurity() != wantSecurity {
+	if err := drivecore.VerifyCreatedDriveConvergence(created, wantSecurity, wantQuota, wantRecycle, wantMembers, wantGroups); err != nil {
 		return &Error{
 			Kind:      KindContractDrift,
 			Code:      "create_not_converged",
 			Path:      "/shared",
 			CreatedID: created.ID,
-			Message:   fmt.Sprintf("shared drive %q created (id %s) with security %q instead of requested %q", created.Name, created.ID, created.EffectiveSecurity(), wantSecurity),
-		}
-	}
-	if wantSecurity == SecurityEncryption && !strings.EqualFold(created.EffectiveEncryptionStatus(), "encrypted") {
-		return &Error{
-			Kind:      KindContractDrift,
-			Code:      "create_not_converged",
-			Path:      "/shared",
-			CreatedID: created.ID,
-			Message:   fmt.Sprintf("encrypted shared drive %q created (id %s) with encryptionStatus %q instead of encrypted", created.Name, created.ID, created.EffectiveEncryptionStatus()),
-		}
-	}
-	if wantSecurity == SecurityNone && strings.EqualFold(created.EffectiveEncryptionStatus(), "encrypted") {
-		return &Error{
-			Kind:      KindContractDrift,
-			Code:      "create_not_converged",
-			Path:      "/shared",
-			CreatedID: created.ID,
-			Message:   fmt.Sprintf("unencrypted shared drive %q created (id %s) with unexpected encryptionStatus %q", created.Name, created.ID, created.EffectiveEncryptionStatus()),
-		}
-	}
-	if created.Quota != wantQuota {
-		return &Error{
-			Kind:      KindContractDrift,
-			Code:      "create_not_converged",
-			Path:      "/shared",
-			CreatedID: created.ID,
-			Message:   fmt.Sprintf("shared drive %q created (id %s) with quota %d GB instead of requested %d GB", created.Name, created.ID, created.Quota, wantQuota),
-		}
-	}
-	if created.SambaRecycleEnabled == nil || *created.SambaRecycleEnabled != wantRecycle {
-		return &Error{
-			Kind:      KindContractDrift,
-			Code:      "create_not_converged",
-			Path:      "/shared",
-			CreatedID: created.ID,
-			Message:   fmt.Sprintf("shared drive %q created (id %s) with sambaRecycleEnabled not matching requested %t", created.Name, created.ID, wantRecycle),
-		}
-	}
-	gotAccess := canonicalAccessState(created)
-	if !driveMembersEqual(gotAccess.Members, wantMembers) || !driveGroupsEqual(gotAccess.Groups, wantGroups) {
-		return &Error{
-			Kind:      KindContractDrift,
-			Code:      "create_not_converged",
-			Path:      "/shared",
-			CreatedID: created.ID,
-			Message:   fmt.Sprintf("shared drive %q created (id %s), but initial members/groups did not match requested atomic grants", created.Name, created.ID),
+			Message:   err.Error(),
+			Cause:     err,
 		}
 	}
 	return nil
@@ -297,35 +254,17 @@ func verifyCreatedDriveConvergence(created Drive, wantSecurity string, wantQuota
 // whose ID did not exist in preflightIDs and whose name and storage pool match
 // the creation request.
 func matchCreatedDrive(after []Drive, preflightIDs map[string]bool, name, pool string) (Drive, bool, error) {
-	var matches []Drive
-	for _, d := range after {
-		if d.Type != "shared" {
-			continue
-		}
-		if preflightIDs[d.ID] {
-			continue
-		}
-		if !strings.EqualFold(d.Name, name) {
-			continue
-		}
-		if d.StoragePoolID != pool {
-			continue
-		}
-		matches = append(matches, d)
-	}
-	switch len(matches) {
-	case 0:
-		return Drive{}, false, nil
-	case 1:
-		return matches[0], true, nil
-	default:
+	matched, ok, err := drivecore.MatchCreatedDrive(after, preflightIDs, name, pool)
+	if err != nil {
 		return Drive{}, false, &Error{
 			Kind:    KindContractDrift,
 			Code:    "ambiguous_readback",
 			Path:    "/shared",
-			Message: fmt.Sprintf("found %d newly created shared drives named %q on pool %q", len(matches), name, pool),
+			Message: err.Error(),
+			Cause:   err,
 		}
 	}
+	return matched, ok, nil
 }
 
 func isAmbiguousWriteError(err error) bool {

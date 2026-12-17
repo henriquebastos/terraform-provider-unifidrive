@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
 )
 
 // ModifyPlan checks creation at plan time (free name, known pool, encryption
@@ -248,8 +250,7 @@ func (r *sharedDriveResource) planUpdate(ctx context.Context, req resource.Modif
 	}
 
 	if afterEncKnown && afterEnc != nil && !afterEnc.Enabled.IsUnknown() {
-		liveEncrypted := isDriveEncrypted(live)
-		if afterEnc.Enabled.ValueBool() != liveEncrypted {
+		if afterEnc.Enabled.ValueBool() != live.IsEncrypted() {
 			addInPlaceEncryptionError(&resp.Diagnostics)
 			return
 		}
@@ -263,21 +264,27 @@ func (r *sharedDriveResource) planUpdate(ctx context.Context, req resource.Modif
 	if afterQPKnown {
 		if quotaGB, ok := desiredQuotaGB(afterQP); ok && quotaGB > 0 && quotaGB != live.Quota {
 			allowBelow := !afterQP.AllowBelowUsage.IsNull() && !afterQP.AllowBelowUsage.IsUnknown() && afterQP.AllowBelowUsage.ValueBool()
-			if !live.UsageKnown && !allowBelow {
-				resp.Diagnostics.AddAttributeError(
-					path.Root("quota_policy").AtName("limit_gb"),
-					"Quota reduction blocked (usage unknown)",
-					fmt.Sprintf("Cannot verify finite quota %d GB against current usage on %q because the NAS omitted usage. Set `quota_policy.allow_below_usage = true` to explicitly bypass the usage guard.", quotaGB, live.Name),
-				)
-				return
-			}
-			quotaBytes := quotaGB * siBytesPerGB
-			if live.UsageKnown && quotaBytes < live.Usage && !allowBelow {
-				resp.Diagnostics.AddAttributeError(
-					path.Root("quota_policy").AtName("limit_gb"),
-					"Quota below current usage rejected",
-					fmt.Sprintf("Requested quota %d GB (%d bytes) is below current drive usage (%d bytes) on %q. Raise `quota_policy.limit_gb` above current usage or set `quota_policy.allow_below_usage = true` to explicitly allow shrinking quota below current usage.", quotaGB, quotaBytes, live.Usage, live.Name),
-				)
+			if err := drivecore.CheckQuotaAgainstUsage(live, quotaGB, allowBelow); err != nil {
+				var v *drivecore.Violation
+				if errors.As(err, &v) {
+					switch v.Reason {
+					case drivecore.ReasonUsageUnknown:
+						resp.Diagnostics.AddAttributeError(
+							path.Root("quota_policy").AtName("limit_gb"),
+							"Quota reduction blocked (usage unknown)",
+							fmt.Sprintf("Cannot verify finite quota %d GB against current usage on %q because the NAS omitted usage. Set `quota_policy.allow_below_usage = true` to explicitly bypass the usage guard.", quotaGB, live.Name),
+						)
+						return
+					case drivecore.ReasonQuotaBelowUsage:
+						resp.Diagnostics.AddAttributeError(
+							path.Root("quota_policy").AtName("limit_gb"),
+							"Quota below current usage rejected",
+							fmt.Sprintf("Requested quota %d GB (%d bytes) is below current drive usage (%d bytes) on %q. Raise `quota_policy.limit_gb` above current usage or set `quota_policy.allow_below_usage = true` to explicitly allow shrinking quota below current usage.", quotaGB, v.Limit, v.Actual, live.Name),
+						)
+						return
+					}
+				}
+				resp.Diagnostics.AddAttributeError(path.Root("quota_policy").AtName("limit_gb"), "Invalid quota", err.Error())
 				return
 			}
 		}
@@ -352,15 +359,13 @@ func (r *sharedDriveResource) checkLiveBlacklist(ctx context.Context, name strin
 		appendClientError(diags, dctx, err)
 		return false
 	}
-	for _, reserved := range blacklist {
-		if strings.EqualFold(reserved, name) {
-			diags.AddAttributeError(
-				attrPath,
-				"Reserved shared drive name",
-				fmt.Sprintf("The proposed shared drive name is reserved by the NAS blacklist (GET %s) and cannot be used.", client.EndpointPath(client.EndpointBlacklist)),
-			)
-			return false
-		}
+	if drivecore.IsBlacklistedName(blacklist, name) {
+		diags.AddAttributeError(
+			attrPath,
+			"Reserved shared drive name",
+			fmt.Sprintf("The proposed shared drive name is reserved by the NAS blacklist (GET %s) and cannot be used.", client.EndpointPath(client.EndpointBlacklist)),
+		)
+		return false
 	}
 	return true
 }

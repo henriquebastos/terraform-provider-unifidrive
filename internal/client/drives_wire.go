@@ -4,53 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-)
 
-// UnmarshalJSON decodes Drive while distinguishing explicit numeric usage,
-// explicit memberCount, and explicit groups arrays from omitted or null fields.
-func (d *Drive) UnmarshalJSON(data []byte) error {
-	type driveAlias Drive
-	var raw struct {
-		driveAlias
-		Usage       *int64        `json:"usage"`
-		MemberCount *int          `json:"memberCount"`
-		Members     []DriveMember `json:"members"`
-		Groups      []DriveGroup  `json:"groups"`
-	}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	*d = Drive(raw.driveAlias)
-	if raw.Usage != nil {
-		d.Usage = *raw.Usage
-		d.UsageKnown = true
-	} else {
-		d.Usage = 0
-		d.UsageKnown = false
-	}
-	if raw.MemberCount != nil {
-		d.MemberCount = *raw.MemberCount
-		d.MemberCountKnown = true
-	} else {
-		d.MemberCount = 0
-		d.MemberCountKnown = false
-	}
-	if raw.Members != nil {
-		d.Members = raw.Members
-		d.MembersKnown = true
-	} else {
-		d.Members = nil
-		d.MembersKnown = false
-	}
-	if raw.Groups != nil {
-		d.Groups = raw.Groups
-		d.GroupsKnown = true
-	} else {
-		d.Groups = nil
-		d.GroupsKnown = false
-	}
-	return nil
-}
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
+)
 
 type drivesResponse struct {
 	Drives []Drive `json:"drives"`
@@ -79,11 +35,7 @@ func (w *sharedDriveWire) UnmarshalJSON(data []byte) error {
 }
 
 func normalizeDriveEncryptionFields(d *Drive) {
-	if d.Protections.EncryptionStatus == "" && d.EncryptionStatus != "" {
-		d.Protections.EncryptionStatus = d.EncryptionStatus
-	} else if d.EncryptionStatus == "" && d.Protections.EncryptionStatus != "" {
-		d.EncryptionStatus = d.Protections.EncryptionStatus
-	}
+	drivecore.NormalizeDriveEncryptionFields(d)
 }
 
 func mergeDriveWithShared(base, shared Drive) (Drive, error) {

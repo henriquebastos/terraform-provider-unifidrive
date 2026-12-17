@@ -3,9 +3,10 @@ package provider
 import (
 	"context"
 	"encoding/json"
-	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
 )
 
 type privateStateReader interface {
@@ -40,24 +41,6 @@ func nonNilPrivateWriter[P interface {
 	return p
 }
 
-func isValidDigest(s string) bool {
-	const prefix = "sha256:"
-	if !strings.HasPrefix(s, prefix) {
-		return false
-	}
-	hexPart := s[len(prefix):]
-	if len(hexPart) != 64 {
-		return false
-	}
-	for i := 0; i < len(hexPart); i++ {
-		c := hexPart[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
-}
-
 func setPrivateString(ctx context.Context, pw privateStateWriter, key, value string, diags *diag.Diagnostics) {
 	if pw == nil {
 		return
@@ -87,7 +70,7 @@ func getOptionalPrivateDigest(ctx context.Context, pr privateStateReader, key st
 		return "", false
 	}
 	var value string
-	if err := json.Unmarshal(raw, &value); err != nil || !isValidDigest(value) {
+	if err := json.Unmarshal(raw, &value); err != nil || !drivecore.IsValidDigest(value) {
 		diags.AddError(
 			"Invalid update precondition digest",
 			"The stored private precondition digest is missing or malformed. Re-run `tofu plan` (with refresh enabled) to establish a fresh NAS baseline before applying.",
@@ -104,7 +87,7 @@ func requirePrivateDigest(ctx context.Context, pr privateStateReader, key string
 	if diags.HasError() {
 		return ""
 	}
-	if !present || !isValidDigest(digest) {
+	if !present || !drivecore.IsValidDigest(digest) {
 		diags.AddError(
 			"Missing update precondition digest",
 			"No trustworthy pre-update NAS digest is present in state/plan (for example after upgrading from a legacy state with `-refresh=false`). "+

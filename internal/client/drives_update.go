@@ -2,10 +2,13 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
 )
 
 // UpdateSharedDrive updates mutable local properties of a shared drive
@@ -75,26 +78,31 @@ func (c *Client) UpdateSharedDrive(ctx context.Context, id string, opts UpdateSh
 		}
 
 		if opts.QuotaGB != nil && *opts.QuotaGB != current.Quota {
-			if *opts.QuotaGB > 0 {
-				if !current.UsageKnown && !opts.AllowBelowUsage {
-					return Drive{}, &Error{
-						Kind:    KindPreconditionFailed,
-						Code:    "usage_unknown",
-						Path:    "/shared/" + url.PathEscape(current.Name),
-						Message: fmt.Sprintf("cannot verify finite quota %d GB against current usage on %q because the NAS omitted usage", *opts.QuotaGB, current.Name),
-						Detail:  "Ensure the NAS reports drive usage or explicitly allow bypassing the usage guard.",
+			if err := drivecore.CheckQuotaAgainstUsage(current, *opts.QuotaGB, opts.AllowBelowUsage); err != nil {
+				var v *drivecore.Violation
+				if errors.As(err, &v) {
+					switch v.Reason {
+					case drivecore.ReasonUsageUnknown:
+						return Drive{}, &Error{
+							Kind:    KindPreconditionFailed,
+							Code:    "usage_unknown",
+							Path:    "/shared/" + url.PathEscape(current.Name),
+							Message: v.Message,
+							Detail:  "Ensure the NAS reports drive usage or explicitly allow bypassing the usage guard.",
+							Cause:   v,
+						}
+					case drivecore.ReasonQuotaBelowUsage:
+						return Drive{}, &Error{
+							Kind:    KindPreconditionFailed,
+							Code:    "quota_below_usage",
+							Path:    "/shared/" + url.PathEscape(current.Name),
+							Message: v.Message,
+							Detail:  "Increase the quota above current usage or explicitly allow shrinking quota below current usage.",
+							Cause:   v,
+						}
 					}
 				}
-				quotaBytes := *opts.QuotaGB * siBytesPerGB
-				if current.UsageKnown && quotaBytes < current.Usage && !opts.AllowBelowUsage {
-					return Drive{}, &Error{
-						Kind:    KindPreconditionFailed,
-						Code:    "quota_below_usage",
-						Path:    "/shared/" + url.PathEscape(current.Name),
-						Message: fmt.Sprintf("requested quota %d GB (%d bytes) is below current drive usage (%d bytes) on %q", *opts.QuotaGB, quotaBytes, current.Usage, current.Name),
-						Detail:  "Increase the quota above current usage or explicitly allow shrinking quota below current usage.",
-					}
-				}
+				return Drive{}, translateDriveCoreViolation(err, "/shared/"+url.PathEscape(current.Name))
 			}
 			patch["quota"] = *opts.QuotaGB
 		}

@@ -10,7 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
-	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
 )
 
 // ValidateConfig validates static invariants across name, quota_policy,
@@ -23,7 +23,7 @@ func (r *sharedDriveResource) ValidateConfig(ctx context.Context, req resource.V
 	}
 
 	if !cfg.Name.IsNull() && !cfg.Name.IsUnknown() {
-		if err := client.ValidateSharedDriveName(cfg.Name.ValueString()); err != nil {
+		if err := drivecore.ValidateSharedDriveName(cfg.Name.ValueString()); err != nil {
 			resp.Diagnostics.AddAttributeError(path.Root("name"), "Invalid shared drive name", err.Error())
 		}
 	}

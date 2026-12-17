@@ -22,6 +22,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
 )
 
 // nfsResourceID: the NAS has a single NFS list, so the resource is a singleton.
@@ -357,7 +358,7 @@ func (r *nfsClientsResource) ModifyPlan(ctx context.Context, req resource.Modify
 		)
 	}
 
-	if removedClients := findRemovedClients(current, declaredNames); len(removedClients) > 0 {
+	if removedClients := drivecore.FindRemovedClients(current, declaredNames); len(removedClients) > 0 {
 		resp.Diagnostics.AddWarning(
 			"NFS clients will be removed",
 			fmt.Sprintf("The following existing NAS NFS clients are omitted from `clients` and allowed by `allow_client_removal`, so they will lose all NFS access: %s.",
@@ -494,23 +495,6 @@ func allowRemovalStrings(ctx context.Context, set types.Set, diags *diag.Diagnos
 		}
 	}
 	return out, true
-}
-
-func findRemovedClients(current client.NFSSettings, declaredNames []string) []string {
-	declared := make(map[string]bool, len(declaredNames))
-	for _, name := range declaredNames {
-		if k := strings.ToLower(strings.TrimSpace(name)); k != "" {
-			declared[k] = true
-		}
-	}
-	var removed []string
-	for _, conn := range current.Connections {
-		if !declared[strings.ToLower(strings.TrimSpace(conn.Client))] {
-			removed = append(removed, conn.Client)
-		}
-	}
-	sort.Strings(removed)
-	return removed
 }
 
 // sharesOf reads the shares map of a client. known = false when the map (or
