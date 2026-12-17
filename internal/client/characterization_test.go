@@ -463,74 +463,90 @@ func TestCharacterizationProbeCapabilities(t *testing.T) {
 
 	wantCommon := map[string]DomainCapability{
 		"system_info": {
-			Status: CapabilityObservable,
-			Note:   "Verified via GET /proxy/drive/api/v2/systems/device-info (and GET /api/system).",
+			Status:     CapabilityObservable,
+			ReasonCode: CapabilityReasonV2SystemInfo,
+			Note:       "Verified via GET /proxy/drive/api/v2/systems/device-info (and GET /api/system).",
 		},
 		"storage_pools": {
-			Status: CapabilityObservable,
-			Note:   "Verified via GET /proxy/drive/api/v2/storage.",
+			Status:     CapabilityObservable,
+			ReasonCode: CapabilityReasonV2StoragePools,
+			Note:       "Verified via GET /proxy/drive/api/v2/storage.",
 		},
 		"identities": {
-			Status: CapabilityObservable,
-			Note:   "Verified via GET /proxy/users/api/v2/users and /proxy/users/api/v2/user_groups.",
+			Status:     CapabilityObservable,
+			ReasonCode: CapabilityReasonV2Identities,
+			Note:       "Verified via GET /proxy/users/api/v2/users and /proxy/users/api/v2/user_groups.",
 		},
 		"blacklist": {
-			Status: CapabilityObservable,
-			Note:   "Verified via GET /proxy/drive/api/v1/blacklist under both API key and session auth.",
+			Status:     CapabilityObservable,
+			ReasonCode: CapabilityReasonV1Blacklist,
+			Note:       "Verified via GET /proxy/drive/api/v1/blacklist under both API key and session auth.",
 		},
 	}
 
 	wantAPIKey := map[string]DomainCapability{
 		"drives": {
-			Status: CapabilityRequiresSessionAuth,
-			Note:   "Drive v1/v2 drives routes require a local MFA-less session account (API key returns HTTP 500).",
+			Status:     CapabilityRequiresSessionAuth,
+			ReasonCode: CapabilityReasonDrivesRequiresSession,
+			Note:       "Drive v1/v2 drives routes require a local MFA-less session account (API key returns HTTP 500).",
 		},
 		"shared_drives": {
-			Status: CapabilityRequiresSessionAuth,
-			Note:   "Shared drive create/read/update/rename routes require a local MFA-less session account.",
+			Status:     CapabilityRequiresSessionAuth,
+			ReasonCode: CapabilityReasonSharedRequiresSession,
+			Note:       "Shared drive create/read/update/rename routes require a local MFA-less session account.",
 		},
 		"nfs": {
-			Status: CapabilityRequiresSessionAuth,
-			Note:   "NFS advanced settings routes require a local MFA-less session account (API key returns HTTP 403 invalid auth user ID).",
+			Status:     CapabilityRequiresSessionAuth,
+			ReasonCode: CapabilityReasonNFSRequiresSession,
+			Note:       "NFS advanced settings routes require a local MFA-less session account (API key returns HTTP 403 invalid auth user ID).",
 		},
 		"smb": {
-			Status: CapabilityRequiresSessionAuth,
-			Note:   "Global SMB, Time Machine, file-sharing, and Advanced ACL observation routes require a local MFA-less session account (API key returns HTTP 403 invalid auth user ID).",
+			Status:     CapabilityRequiresSessionAuth,
+			ReasonCode: CapabilityReasonSMBRequiresSession,
+			Note:       "Global SMB, Time Machine, file-sharing, and Advanced ACL observation routes require a local MFA-less session account (API key returns HTTP 403 invalid auth user ID).",
 		},
 		"snapshots": {
-			Status: CapabilityRequiresSessionAuth,
-			Note:   "Snapshot policy routes require a local MFA-less session account (API key returns HTTP 403 invalid auth user ID).",
+			Status:     CapabilityRequiresSessionAuth,
+			ReasonCode: CapabilityReasonSnapshotsRequiresSession,
+			Note:       "Snapshot policy routes require a local MFA-less session account (API key returns HTTP 403 invalid auth user ID).",
 		},
 		"access_control": {
-			Status: CapabilityRequiresSessionAuth,
-			Note:   "Drive ACL/member management routes require a local MFA-less session account (API key returns HTTP 403 invalid auth user ID).",
+			Status:     CapabilityRequiresSessionAuth,
+			ReasonCode: CapabilityReasonAccessRequiresSession,
+			Note:       "Drive ACL/member management routes require a local MFA-less session account (API key returns HTTP 403 invalid auth user ID).",
 		},
 	}
 
 	wantSession := map[string]DomainCapability{
 		"drives": {
-			Status: CapabilityObservable,
-			Note:   "Verified via GET /proxy/drive/api/v1/drives and GET /proxy/drive/api/v1/shared under local session auth.",
+			Status:     CapabilityObservable,
+			ReasonCode: CapabilityReasonDrivesSession,
+			Note:       "Verified via GET /proxy/drive/api/v1/drives and GET /proxy/drive/api/v1/shared under local session auth.",
 		},
 		"shared_drives": {
-			Status: CapabilityManageable,
-			Note:   "Create, read, quota, recycle bin, creation-only encryption/initial access, and guarded rename supported via Drive v1 routes; delete is intentionally detach-only.",
+			Status:     CapabilityManageable,
+			ReasonCode: CapabilityReasonSharedDrivesSession,
+			Note:       "Create, read, quota, recycle bin, creation-only encryption/initial access, and guarded rename supported via Drive v1 routes; delete is intentionally detach-only.",
 		},
 		"nfs": {
-			Status: CapabilityManageable,
-			Note:   "Read and guarded PATCH supported via /proxy/drive/api/v1/services/nfs/advanced-settings.",
+			Status:     CapabilityManageable,
+			ReasonCode: CapabilityReasonNFSSession,
+			Note:       "Read and guarded PATCH supported via /proxy/drive/api/v1/services/nfs/advanced-settings.",
 		},
 		"smb": {
-			Status: CapabilityObservable,
-			Note:   "Global SMB, Time Machine, NFS, file-sharing, and Advanced ACL settings are observable via Drive 4.6.4 session endpoints (data.unifidrive_smb_settings); per-share recycle bin is managed on unifidrive_shared_drive.",
+			Status:     CapabilityObservable,
+			ReasonCode: CapabilityReasonSMBSession,
+			Note:       "Global SMB, Time Machine, NFS, file-sharing, and Advanced ACL settings are observable via Drive 4.6.4 session endpoints; per-share recycle bin is managed via shared drive routes.",
 		},
 		"snapshots": {
-			Status: CapabilityManageable,
-			Note:   "Shared drive snapshot policies are manageable via PUT /proxy/drive/api/v1/snapshot-settings/shared/:name (unifidrive_shared_drive_snapshot_policy); destructive DELETE is intentionally never called.",
+			Status:     CapabilityManageable,
+			ReasonCode: CapabilityReasonSnapshotsSession,
+			Note:       "Shared drive snapshot policies are manageable via PUT /proxy/drive/api/v1/snapshot-settings/shared/:name; destructive DELETE is intentionally never called.",
 		},
 		"access_control": {
-			Status: CapabilityManageable,
-			Note:   "Shared drive RBAC member/group policies and surgical grants are manageable via Drive v2 session routes (unifidrive_shared_drive_access_policy, unifidrive_shared_drive_access_grant) and effective access is observable via data.unifidrive_shared_drive_access.",
+			Status:     CapabilityManageable,
+			ReasonCode: CapabilityReasonAccessControlSession,
+			Note:       "Shared drive RBAC member/group policies and surgical grants are manageable via Drive v2 session routes and effective access is observable via Drive session routes.",
 		},
 	}
 

@@ -15,6 +15,7 @@ import (
 	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
 )
 
 // TestCharacterizationDiagnosticFormatting locks the exact summary and detail
@@ -365,6 +366,92 @@ func TestCharacterizationSnapshotAdoptionSemantics(t *testing.T) {
 	disabledLive.Enabled = false
 	if snapshotPoliciesEquivalent(disabledLive, base) {
 		t.Fatal("expected disabled live policy not to match enabled desired policy")
+	}
+}
+
+// TestCharacterizationSystemCapabilityReasons locks the exact user-visible
+// capability reason strings exposed by data.unifidrive_system at baseline
+// 5aead31 across all 10 domains for both api_key and session auth modes,
+// verifying that moving Terraform resource/data-source prose out of
+// internal/client into internal/provider preserves every string byte-for-byte.
+func TestCharacterizationSystemCapabilityReasons(t *testing.T) {
+	srv := startNAS(t)
+
+	wantCommon := map[string]string{
+		"system_info":   "Verified via GET /proxy/drive/api/v2/systems/device-info (and GET /api/system).",
+		"storage_pools": "Verified via GET /proxy/drive/api/v2/storage.",
+		"identities":    "Verified via GET /proxy/users/api/v2/users and /proxy/users/api/v2/user_groups.",
+		"blacklist":     "Verified via GET /proxy/drive/api/v1/blacklist under both API key and session auth.",
+	}
+	wantAPIKey := map[string]string{
+		"drives":         "Drive v1/v2 drives routes require a local MFA-less session account (API key returns HTTP 500).",
+		"shared_drives":  "Shared drive create/read/update/rename routes require a local MFA-less session account.",
+		"nfs":            "NFS advanced settings routes require a local MFA-less session account (API key returns HTTP 403 invalid auth user ID).",
+		"smb":            "Global SMB, Time Machine, file-sharing, and Advanced ACL observation routes require a local MFA-less session account (API key returns HTTP 403 invalid auth user ID).",
+		"snapshots":      "Snapshot policy routes require a local MFA-less session account (API key returns HTTP 403 invalid auth user ID).",
+		"access_control": "Drive ACL/member management routes require a local MFA-less session account (API key returns HTTP 403 invalid auth user ID).",
+	}
+	wantSession := map[string]string{
+		"drives":         "Verified via GET /proxy/drive/api/v1/drives and GET /proxy/drive/api/v1/shared under local session auth.",
+		"shared_drives":  "Create, read, quota, recycle bin, creation-only encryption/initial access, and guarded rename supported via Drive v1 routes; delete is intentionally detach-only.",
+		"nfs":            "Read and guarded PATCH supported via /proxy/drive/api/v1/services/nfs/advanced-settings.",
+		"smb":            "Global SMB, Time Machine, NFS, file-sharing, and Advanced ACL settings are observable via Drive 4.6.4 session endpoints (data.unifidrive_smb_settings); per-share recycle bin is managed on unifidrive_shared_drive.",
+		"snapshots":      "Shared drive snapshot policies are manageable via PUT /proxy/drive/api/v1/snapshot-settings/shared/:name (unifidrive_shared_drive_snapshot_policy); destructive DELETE is intentionally never called.",
+		"access_control": "Shared drive RBAC member/group policies and surgical grants are manageable via Drive v2 session routes (unifidrive_shared_drive_access_policy, unifidrive_shared_drive_access_grant) and effective access is observable via data.unifidrive_shared_drive_access.",
+	}
+
+	merge := func(a, b map[string]string) map[string]string {
+		out := make(map[string]string, len(a)+len(b))
+		for k, v := range a {
+			out[k] = v
+		}
+		for k, v := range b {
+			out[k] = v
+		}
+		return out
+	}
+
+	modes := []struct {
+		name string
+		cfg  client.Config
+		want map[string]string
+	}{
+		{
+			name: "api_key",
+			cfg:  client.Config{URL: srv.URL(), APIKey: testnas.DefaultAPIKey, CAPEM: srv.CAPEM()},
+			want: merge(wantCommon, wantAPIKey),
+		},
+		{
+			name: "session",
+			cfg:  client.Config{URL: srv.URL(), Username: testnas.DefaultUsername, Password: testnas.DefaultPassword, CAPEM: srv.CAPEM()},
+			want: merge(wantCommon, wantSession),
+		},
+	}
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := client.New(tc.cfg)
+			if err != nil {
+				t.Fatalf("client.New: %v", err)
+			}
+			caps, err := c.ProbeCapabilities(context.Background())
+			if err != nil {
+				t.Fatalf("ProbeCapabilities: %v", err)
+			}
+			if len(caps.Domains) != len(tc.want) {
+				t.Fatalf("len(Domains) = %d, want %d", len(caps.Domains), len(tc.want))
+			}
+			for domain, wantReason := range tc.want {
+				dom, ok := caps.Domains[domain]
+				if !ok {
+					t.Fatalf("missing domain %q", domain)
+				}
+				m := capabilityModelFromDomain(caps.AuthMode, domain, dom)
+				if got := m.Reason.ValueString(); got != wantReason {
+					t.Fatalf("domain %q reason:\n got: %q\nwant: %q", domain, got, wantReason)
+				}
+			}
+		})
 	}
 }
 

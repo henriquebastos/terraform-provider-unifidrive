@@ -235,13 +235,8 @@ func (r *nfsClientsResource) ModifyPlan(ctx context.Context, req resource.Modify
 			return
 		}
 		if priorDigest != "" && liveDigest != priorDigest {
-			appendClientError(&resp.Diagnostics, diagContext{Action: "plan NFS permissions", ResourceType: "unifidrive_nfs_clients", Secrets: r.secrets}, &client.Error{
-				Kind:    client.KindPreconditionFailed,
-				Code:    "precondition_failed",
-				Path:    "/services/nfs/advanced-settings",
-				Message: fmt.Sprintf("NFS settings changed on the NAS since plan (expected digest %s, got %s)", priorDigest, liveDigest),
-				Detail:  "Re-run plan to refresh state before applying.",
-			})
+			appendPreconditionFailedError(&resp.Diagnostics, r.secrets,
+				fmt.Sprintf("NFS settings changed on the NAS since plan (expected digest %s, got %s)", priorDigest, liveDigest))
 			return
 		}
 		if isUpdate {

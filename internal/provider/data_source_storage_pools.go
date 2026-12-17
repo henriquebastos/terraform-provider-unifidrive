@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -96,8 +97,9 @@ func (d *storagePoolsDataSource) Metadata(_ context.Context, req datasource.Meta
 }
 
 func (d *storagePoolsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r *datasource.SchemaResponse) {
+	descDS := fmt.Sprintf("Lists UniFi Drive storage pools, RAID groups, and physical drive bays from `GET %s`. Works with both `api_key` and local session authentication. Read-only.",
+		client.EndpointPath(client.EndpointStorage))
 	const (
-		descDS             = "Lists UniFi Drive storage pools, RAID groups, and physical drive bays from `GET /proxy/drive/api/v2/storage`. Works with both `api_key` and local session authentication. Read-only."
 		descPools          = "Storage pools reported by the NAS, sorted by `number` then `id`."
 		descPoolID         = "Storage pool identifier."
 		descPoolNumber     = "Pool ordinal number."

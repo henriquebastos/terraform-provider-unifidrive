@@ -4,8 +4,26 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
 )
+
+func formatTOCTOUPreconditionDiagnostic(msg string) (string, string) {
+	var b strings.Builder
+	b.WriteString("The target state on the UniFi Drive NAS changed between plan and apply, so the write was aborted before mutating the NAS.\n\n")
+	if msg != "" {
+		b.WriteString(msg)
+		b.WriteString("\n\n")
+	}
+	b.WriteString("Re-run `tofu plan` (or `terraform plan`) to refresh and review the live NAS state before applying again.")
+	return "NAS state changed since plan (precondition failed)", b.String()
+}
+
+func appendPreconditionFailedError(diags *diag.Diagnostics, secrets []string, message string) {
+	summary, detail := formatTOCTOUPreconditionDiagnostic(redactDiagText(message, secrets...))
+	diags.AddError(summary, detail)
+}
 
 func formatPreconditionFailedDiagnostic(ce *client.Error, msg, detail string) (string, string) {
 	switch ce.Code {
@@ -26,14 +44,7 @@ func formatPreconditionFailedDiagnostic(ce *client.Error, msg, detail string) (s
 	case "snapshot_prune_blocked":
 		return "Snapshot pruning blocked", joinNonEmpty(msg, detail)
 	}
-	var b strings.Builder
-	b.WriteString("The target state on the UniFi Drive NAS changed between plan and apply, so the write was aborted before mutating the NAS.\n\n")
-	if msg != "" {
-		b.WriteString(msg)
-		b.WriteString("\n\n")
-	}
-	b.WriteString("Re-run `tofu plan` (or `terraform plan`) to refresh and review the live NAS state before applying again.")
-	return "NAS state changed since plan (precondition failed)", b.String()
+	return formatTOCTOUPreconditionDiagnostic(msg)
 }
 
 func formatAmbiguousWriteDiagnostic(dctx diagContext, ce *client.Error, resType, msg, detail string) (string, string) {
@@ -78,7 +89,7 @@ func formatAmbiguousWriteDiagnostic(dctx diagContext, ce *client.Error, resType,
 func formatConflictDiagnostic(dctx diagContext, ce *client.Error, resType, msg string) (string, string) {
 	if ce.Code == "blacklisted_name" {
 		return "Reserved shared drive name",
-			"The proposed shared drive name is reserved by the NAS blacklist (GET /proxy/drive/api/v1/blacklist) and cannot be used."
+			fmt.Sprintf("The proposed shared drive name is reserved by the NAS blacklist (GET %s) and cannot be used.", client.EndpointPath(client.EndpointBlacklist))
 	}
 	summary := "UniFi Drive conflict"
 	switch {

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -16,22 +17,24 @@ import (
 )
 
 func (r *sharedDriveResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	storagePath := client.EndpointPath(client.EndpointStorage)
+	descResource := "A UniFi Drive shared drive, managed through the private, undocumented API of the UniFi Drive web application.\n\n" +
+		fmt.Sprintf("Creating the resource creates a shared drive on an operational storage pool resolved via `GET %s` ", storagePath) +
+		"(supporting empty NASes with zero existing shared drives) with optional `quota_policy`, `recycle_bin`, creation-only `encryption`, " +
+		"and creation-only atomic `initial_access` (and not exported to any NFS client). Existing shared drives can be imported by id; " +
+		"omitted optional blocks remain unmanaged on adoption with zero drift.\n\n" +
+		"**Fail-closed refresh**: if a tracked shared drive disappears from the NAS or is replaced by another drive with the same name, " +
+		"`Read` keeps the resource in state and fails with recovery instructions instead of proposing an empty recreate.\n\n" +
+		"**Deletion never deletes data**: destroying the resource or removing its block only removes it from state; " +
+		"the shared drive and its data stay on the NAS. Delete a shared drive from the UniFi Drive web UI if you really mean to.\n\n" +
+		"**Renaming** is rejected unless `allow_rename = true`. A rename changes the NFS export path " +
+		"(`/var/nfs/shared/<name>`) as well as SMB and Time Machine share paths.\n\n" +
+		"**Encryption is creation-only**: toggling `encryption.enabled` after creation is rejected because UniFi Drive's in-place " +
+		"encryption/decryption permanently deletes all snapshots (including locked ones) and removes NFS connections.\n\n" +
+		"**Post-creation access control**: `initial_access` bootstraps permissions atomically during `POST /v1/shared`. " +
+		"Manage ongoing permissions with `unifidrive_shared_drive_access_policy` (authoritative) or `unifidrive_shared_drive_access_grant` (additive)."
+	descPool := fmt.Sprintf("Storage pool of the drive. On creation, resolved via `GET %s` (defaulting to the sole operational pool when omitted, even on a NAS with zero existing shared drives; falling back to legacy existing-drive pool discovery only if the storage route is absent). Must be non-empty when set. Cannot be changed afterwards.", storagePath)
 	const (
-		descResource = "A UniFi Drive shared drive, managed through the private, undocumented API of the UniFi Drive web application.\n\n" +
-			"Creating the resource creates a shared drive on an operational storage pool resolved via `GET /proxy/drive/api/v2/storage` " +
-			"(supporting empty NASes with zero existing shared drives) with optional `quota_policy`, `recycle_bin`, creation-only `encryption`, " +
-			"and creation-only atomic `initial_access` (and not exported to any NFS client). Existing shared drives can be imported by id; " +
-			"omitted optional blocks remain unmanaged on adoption with zero drift.\n\n" +
-			"**Fail-closed refresh**: if a tracked shared drive disappears from the NAS or is replaced by another drive with the same name, " +
-			"`Read` keeps the resource in state and fails with recovery instructions instead of proposing an empty recreate.\n\n" +
-			"**Deletion never deletes data**: destroying the resource or removing its block only removes it from state; " +
-			"the shared drive and its data stay on the NAS. Delete a shared drive from the UniFi Drive web UI if you really mean to.\n\n" +
-			"**Renaming** is rejected unless `allow_rename = true`. A rename changes the NFS export path " +
-			"(`/var/nfs/shared/<name>`) as well as SMB and Time Machine share paths.\n\n" +
-			"**Encryption is creation-only**: toggling `encryption.enabled` after creation is rejected because UniFi Drive's in-place " +
-			"encryption/decryption permanently deletes all snapshots (including locked ones) and removes NFS connections.\n\n" +
-			"**Post-creation access control**: `initial_access` bootstraps permissions atomically during `POST /v1/shared`. " +
-			"Manage ongoing permissions with `unifidrive_shared_drive_access_policy` (authoritative) or `unifidrive_shared_drive_access_grant` (additive)."
 		descID                     = "Drive id. Import an existing shared drive with `tofu import unifidrive_shared_drive.<name> <id>` (or `terraform import`)."
 		descName                   = "Name of the shared drive. Changing it RENAMES the drive and changes its NFS export path (`/var/nfs/shared/<name>`) and SMB/Time Machine path: rejected unless `allow_rename = true`. Allowed characters: letters, digits, `_` and `.` (no leading dot, no `..`, no hyphen, at most 63 bytes, not a reserved system name)."
 		descAllow                  = "Allow renaming the shared drive. Defaults to `false`. Set it only for a reviewed change: a rename breaks NFS, SMB, and Time Machine clients using the old path."
@@ -49,7 +52,6 @@ func (r *sharedDriveResource) Schema(_ context.Context, _ resource.SchemaRequest
 		descEnc                    = "Encryption status as reported by the NAS."
 		descSnapshot               = "Whether snapshots are enabled on the drive as reported by the NAS; null when unreported."
 		descRemoteBackup           = "Whether remote backup is enabled on the drive as reported by the NAS; null when unreported."
-		descPool                   = "Storage pool of the drive. On creation, resolved via `GET /proxy/drive/api/v2/storage` (defaulting to the sole operational pool when omitted, even on a NAS with zero existing shared drives; falling back to legacy existing-drive pool discovery only if the storage route is absent). Must be non-empty when set. Cannot be changed afterwards."
 
 		descQuotaPolicy     = "Optional managed quota policy. Omit (`null`) to leave the drive's existing quota unmanaged with zero drift on adoption."
 		descQuotaUnlimited  = "Set `true` for an unlimited quota (`-1` on Drive 4.6.4). Mutually exclusive with `limit_gb`."

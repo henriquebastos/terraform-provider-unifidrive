@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -236,8 +237,9 @@ func (d *identitiesDataSource) Metadata(_ context.Context, req datasource.Metada
 }
 
 func (d *identitiesDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r *datasource.SchemaResponse) {
+	descDS := fmt.Sprintf("Lists all UniFi OS users and user groups from `%s` and `%s`. Works with both `api_key` and local session authentication. Read-only.",
+		client.EndpointPath(client.EndpointUsers), client.EndpointPath(client.EndpointUserGroups))
 	const (
-		descDS     = "Lists all UniFi OS users and user groups from `/proxy/users/api/v2/users` and `/proxy/users/api/v2/user_groups`. Works with both `api_key` and local session authentication. Read-only."
 		descUsers  = "UniFi OS users, sorted by `id`."
 		descGroups = "UniFi OS user groups, sorted by `id`."
 	)

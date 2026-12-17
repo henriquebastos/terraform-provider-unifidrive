@@ -80,14 +80,14 @@ func (r *sharedDriveSnapshotPolicyResource) Metadata(_ context.Context, req reso
 }
 
 func (r *sharedDriveSnapshotPolicyResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	descResource := fmt.Sprintf("Manages the snapshot retention and schedule policy for a UniFi Drive shared drive via `PUT %s`.\n\n", client.EndpointPath(client.EndpointSnapshotSettings)) +
+		"**Snapshots are NOT independent backups** (`independent_backup` is always `false`): UniFi Drive Btrfs snapshots live on the same storage pool and do not protect against pool or hardware loss.\n\n" +
+		"**Adopt before overwriting**: creating a new `unifidrive_shared_drive_snapshot_policy` on a drive that already has a differing enabled snapshot policy on the NAS is rejected; " +
+		"import the existing policy first (`tofu import unifidrive_shared_drive_snapshot_policy.<name> <shared_drive_id>`).\n\n" +
+		"**Non-destructive pause and detach**: this provider NEVER calls `DELETE /v1/snapshot-settings/shared/:name` (which permanently removes all existing snapshots including locked ones). " +
+		"Set `schedule_enabled = false` to pause scheduled snapshots safely via `PUT`. Destroying this resource only detaches it from state without deleting existing snapshots.\n\n" +
+		"**Pruning guard**: lowering `max_snapshots` below `existing_snapshot_count` is blocked unless `allow_prune_existing_snapshots = true` because Drive immediately deletes the oldest unlocked snapshots to match the lower cap."
 	const (
-		descResource = "Manages the snapshot retention and schedule policy for a UniFi Drive shared drive via `PUT /proxy/drive/api/v1/snapshot-settings/shared/:name`.\n\n" +
-			"**Snapshots are NOT independent backups** (`independent_backup` is always `false`): UniFi Drive Btrfs snapshots live on the same storage pool and do not protect against pool or hardware loss.\n\n" +
-			"**Adopt before overwriting**: creating a new `unifidrive_shared_drive_snapshot_policy` on a drive that already has a differing enabled snapshot policy on the NAS is rejected; " +
-			"import the existing policy first (`tofu import unifidrive_shared_drive_snapshot_policy.<name> <shared_drive_id>`).\n\n" +
-			"**Non-destructive pause and detach**: this provider NEVER calls `DELETE /v1/snapshot-settings/shared/:name` (which permanently removes all existing snapshots including locked ones). " +
-			"Set `schedule_enabled = false` to pause scheduled snapshots safely via `PUT`. Destroying this resource only detaches it from state without deleting existing snapshots.\n\n" +
-			"**Pruning guard**: lowering `max_snapshots` below `existing_snapshot_count` is blocked unless `allow_prune_existing_snapshots = true` because Drive immediately deletes the oldest unlocked snapshots to match the lower cap."
 		descID           = "Resource identifier, equal to `shared_drive_id`. Import with `tofu import unifidrive_shared_drive_snapshot_policy.<name> <shared_drive_id>`."
 		descDriveID      = "ID of the shared drive. Immutable after creation."
 		descSchedEnabled = "Whether scheduled snapshots are active. Setting `false` pauses scheduling via `PUT` without deleting existing snapshots."
@@ -330,18 +330,8 @@ func (r *sharedDriveSnapshotPolicyResource) ModifyPlan(ctx context.Context, req 
 		return
 	}
 	if isUpdate && priorDigest != "" && liveDigest != priorDigest {
-		appendClientError(&resp.Diagnostics, diagContext{
-			Action:       "plan shared drive snapshot policy update",
-			ResourceType: "unifidrive_shared_drive_snapshot_policy",
-			ResourceID:   driveID,
-			Secrets:      r.secrets,
-		}, &client.Error{
-			Kind:    client.KindPreconditionFailed,
-			Code:    "precondition_failed",
-			Path:    "/snapshot-settings/shared/" + live.DriveName,
-			Message: fmt.Sprintf("snapshot policy for drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", live.DriveName, driveID, priorDigest, liveDigest),
-			Detail:  "Re-run plan to refresh snapshot policy state before applying.",
-		})
+		appendPreconditionFailedError(&resp.Diagnostics, r.secrets,
+			fmt.Sprintf("snapshot policy for drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", live.DriveName, driveID, priorDigest, liveDigest))
 		return
 	}
 

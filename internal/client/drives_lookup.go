@@ -383,7 +383,7 @@ func (c *Client) lookupSharedDriveWithInventory(ctx context.Context, id, expecte
 					Path:          "/shared",
 					ConflictingID: other.ID,
 					Message:       fmt.Sprintf("drive id %q not found, but another drive named %q exists with id %q", id, other.Name, other.ID),
-					Detail:        fmt.Sprintf("Remove the stale state entry (`tofu state rm` or a `removed` block) or import drive %q.", other.ID),
+					Detail:        fmt.Sprintf("Another drive with the same name exists under id %q; refusing to adopt it automatically.", other.ID),
 				}
 			}
 		}
@@ -395,7 +395,7 @@ func (c *Client) lookupSharedDriveWithInventory(ctx context.Context, id, expecte
 					Path:          "/shared",
 					ConflictingID: other.ID,
 					Message:       fmt.Sprintf("drive id %q not found, but another drive named %q exists with id %q", id, other.Name, other.ID),
-					Detail:        fmt.Sprintf("Remove the stale state entry (`tofu state rm` or a `removed` block) or import drive %q.", other.ID),
+					Detail:        fmt.Sprintf("Another drive with the same name exists under id %q; refusing to adopt it automatically.", other.ID),
 				}
 			}
 		}
@@ -510,7 +510,7 @@ func (c *Client) LookupDriveByID(ctx context.Context, id, expectedName string) (
 					Path:          "/drives",
 					ConflictingID: other.ID,
 					Message:       fmt.Sprintf("drive id %q not found, but another drive named %q exists with id %q", id, other.Name, other.ID),
-					Detail:        fmt.Sprintf("Remove the stale state entry (`tofu state rm` or a `removed` block) or import drive %q.", other.ID),
+					Detail:        fmt.Sprintf("Another drive with the same name exists under id %q; refusing to adopt it automatically.", other.ID),
 				}
 			}
 		}

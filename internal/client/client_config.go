@@ -46,13 +46,13 @@ func New(cfg Config) (*Client, error) {
 	hasUserPass := cfg.Username != "" || cfg.Password != ""
 	hasAPIKey := cfg.APIKey != ""
 	if hasUserPass && hasAPIKey {
-		return nil, errors.New("unifidrive: username/password and api_key are mutually exclusive")
+		return nil, errors.New("unifidrive: username/password and API key are mutually exclusive")
 	}
 	authMode := AuthModeSession
 	if hasAPIKey {
 		authMode = AuthModeAPIKey
 	} else if cfg.Username == "" || cfg.Password == "" {
-		return nil, errors.New("unifidrive: missing username or password (UNIFIDRIVE_USERNAME, UNIFIDRIVE_PASSWORD), or api_key")
+		return nil, errors.New("unifidrive: missing username or password, or API key")
 	}
 
 	timeout := cfg.Timeout
@@ -110,7 +110,7 @@ func New(cfg Config) (*Client, error) {
 
 func validateBaseURL(raw string) (*url.URL, error) {
 	if raw == "" {
-		return nil, errors.New("unifidrive: missing URL (url attribute or UNIFIDRIVE_URL)")
+		return nil, errors.New("unifidrive: missing URL")
 	}
 	if !strings.HasPrefix(strings.ToLower(raw), "https://") {
 		return nil, errors.New("unifidrive: the URL must start with https:// (credentials would otherwise travel in clear text)")

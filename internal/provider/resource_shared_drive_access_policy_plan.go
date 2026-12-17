@@ -112,18 +112,8 @@ func (r *sharedDriveAccessPolicyResource) ModifyPlan(ctx context.Context, req re
 		return
 	}
 	if isUpdate && priorDigest != "" && liveDigest != priorDigest {
-		appendClientError(&resp.Diagnostics, diagContext{
-			Action:       "plan shared drive access policy update",
-			ResourceType: "unifidrive_shared_drive_access_policy",
-			ResourceID:   driveID,
-			Secrets:      r.secrets,
-		}, &client.Error{
-			Kind:    client.KindPreconditionFailed,
-			Code:    "precondition_failed",
-			Path:    "/drives/" + driveID + "/members",
-			Message: fmt.Sprintf("access policy for drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", analysis.DriveName, driveID, priorDigest, liveDigest),
-			Detail:  "Re-run plan to refresh access policy state before applying.",
-		})
+		appendPreconditionFailedError(&resp.Diagnostics, r.secrets,
+			fmt.Sprintf("access policy for drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", analysis.DriveName, driveID, priorDigest, liveDigest))
 		return
 	}
 

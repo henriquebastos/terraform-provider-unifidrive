@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"sort"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -254,7 +255,20 @@ func capabilityModelFromDomain(mode client.AuthMode, name string, dom client.Dom
 		Observable:        types.BoolValue(observable),
 		Manageable:        types.BoolValue(manageable),
 		VerificationBasis: types.StringValue(verificationBasisForDomain(mode, name, dom.Status)),
-		Reason:            types.StringValue(dom.Note),
+		Reason:            types.StringValue(capabilityReasonForDomain(dom)),
+	}
+}
+
+func capabilityReasonForDomain(dom client.DomainCapability) string {
+	switch dom.ReasonCode {
+	case client.CapabilityReasonSMBSession:
+		return "Global SMB, Time Machine, NFS, file-sharing, and Advanced ACL settings are observable via Drive 4.6.4 session endpoints (data.unifidrive_smb_settings); per-share recycle bin is managed on unifidrive_shared_drive."
+	case client.CapabilityReasonSnapshotsSession:
+		return fmt.Sprintf("Shared drive snapshot policies are manageable via PUT %s (unifidrive_shared_drive_snapshot_policy); destructive DELETE is intentionally never called.", client.EndpointPath(client.EndpointSnapshotSettings))
+	case client.CapabilityReasonAccessControlSession:
+		return "Shared drive RBAC member/group policies and surgical grants are manageable via Drive v2 session routes (unifidrive_shared_drive_access_policy, unifidrive_shared_drive_access_grant) and effective access is observable via data.unifidrive_shared_drive_access."
+	default:
+		return dom.Note
 	}
 }
 

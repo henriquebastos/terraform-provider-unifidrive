@@ -107,3 +107,59 @@ func TestErrorKindsAndMatching(t *testing.T) {
 		t.Fatalf("expected *APIError alias to match *Error: %+v", apiErr)
 	}
 }
+
+func TestEndpointPredicates(t *testing.T) {
+	if got := EndpointPath(EndpointStorage); got != "/proxy/drive/api/v2/storage" {
+		t.Fatalf("EndpointPath(EndpointStorage) = %q", got)
+	}
+	if got := EndpointPath(EndpointBlacklist); got != "/proxy/drive/api/v1/blacklist" {
+		t.Fatalf("EndpointPath(EndpointBlacklist) = %q", got)
+	}
+	if got := EndpointPath(EndpointID("unknown")); got != "" {
+		t.Fatalf("EndpointPath(unknown) = %q, want empty", got)
+	}
+
+	// IsMissingEndpoint matches 404/405 only for the matching logical endpoint.
+	storage404 := &Error{Kind: KindNotFound, Status: 404, Path: "/storage"}
+	if !IsMissingEndpoint(storage404, EndpointStorage) {
+		t.Fatal("expected IsMissingEndpoint(storage404, EndpointStorage) = true")
+	}
+	if IsMissingEndpoint(storage404, EndpointShared) {
+		t.Fatal("expected IsMissingEndpoint(storage404, EndpointShared) = false")
+	}
+	if IsMissingEndpoint(storage404, EndpointID("unknown")) {
+		t.Fatal("expected unknown EndpointID to return false")
+	}
+	shared405 := &Error{Kind: KindUnsupported, Status: 405, Path: apiV1Prefix + "/shared"}
+	if !IsMissingEndpoint(shared405, EndpointShared) {
+		t.Fatal("expected IsMissingEndpoint(shared405, EndpointShared) = true")
+	}
+	blacklist404 := &Error{Kind: KindNotFound, Status: 404, Path: "/blacklist"}
+	if !IsMissingEndpoint(blacklist404, EndpointBlacklist) {
+		t.Fatal("expected IsMissingEndpoint(blacklist404, EndpointBlacklist) = true")
+	}
+
+	// IsIdentityError identifies UniFi Users and Drive identity/ACL routes.
+	identityPaths := []string{
+		"/proxy/users/api/v2/users",
+		"/proxy/users/api/v2/user_groups?page=1",
+		"/users",
+		"/groups/g-1",
+		"/proxy/drive/api/v2/drives/d-1/members",
+		"/proxy/drive/api/v2/drives/d-1/group-permissions",
+	}
+	for _, p := range identityPaths {
+		if !IsIdentityError(&Error{Kind: KindContractDrift, Status: 200, Path: p}) {
+			t.Fatalf("expected IsIdentityError(%q) = true", p)
+		}
+	}
+	nonIdentityPaths := []string{"", "/drives", "/storage", "/proxy/drive/api/v1/shared"}
+	for _, p := range nonIdentityPaths {
+		if IsIdentityError(&Error{Kind: KindContractDrift, Status: 200, Path: p}) {
+			t.Fatalf("expected IsIdentityError(%q) = false", p)
+		}
+	}
+	if IsIdentityError(nil) || IsIdentityError(errors.New("plain")) {
+		t.Fatal("expected nil/non-client error not to match IsIdentityError")
+	}
+}

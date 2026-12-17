@@ -82,7 +82,7 @@ func (c *Client) UpdateSharedDrive(ctx context.Context, id string, opts UpdateSh
 						Code:    "usage_unknown",
 						Path:    "/shared/" + url.PathEscape(current.Name),
 						Message: fmt.Sprintf("cannot verify finite quota %d GB against current usage on %q because the NAS omitted usage", *opts.QuotaGB, current.Name),
-						Detail:  "Ensure the NAS reports drive usage or set allow_below_usage = true to explicitly bypass the usage guard.",
+						Detail:  "Ensure the NAS reports drive usage or explicitly allow bypassing the usage guard.",
 					}
 				}
 				quotaBytes := *opts.QuotaGB * siBytesPerGB
@@ -92,7 +92,7 @@ func (c *Client) UpdateSharedDrive(ctx context.Context, id string, opts UpdateSh
 						Code:    "quota_below_usage",
 						Path:    "/shared/" + url.PathEscape(current.Name),
 						Message: fmt.Sprintf("requested quota %d GB (%d bytes) is below current drive usage (%d bytes) on %q", *opts.QuotaGB, quotaBytes, current.Usage, current.Name),
-						Detail:  "Increase quota_gb above current usage or set allow_below_usage = true to explicitly allow shrinking quota below current usage.",
+						Detail:  "Increase the quota above current usage or explicitly allow shrinking quota below current usage.",
 					}
 				}
 			}

@@ -278,7 +278,7 @@ func PlanCreateSharedDriveWithPools(ds []Drive, pools []StoragePool, name, pool 
 				for i, id := range operationalIDs {
 					sanitizedOp[i] = sanitizeDiagIdent(id)
 				}
-				return "", Drive{}, fmt.Errorf("unifidrive: %d operational storage pools found (%s): set storage_pool_id", len(operationalIDs), strings.Join(sanitizedOp, ", "))
+				return "", Drive{}, fmt.Errorf("unifidrive: %d operational storage pools found (%s): specify a storage pool ID", len(operationalIDs), strings.Join(sanitizedOp, ", "))
 			}
 		}
 		selected, ok := byID[pool]
@@ -302,7 +302,7 @@ func PlanCreateSharedDriveWithPools(ds []Drive, pools []StoragePool, name, pool 
 			for i, id := range order {
 				sanitizedOrder[i] = sanitizeDiagIdent(id)
 			}
-			return "", Drive{}, fmt.Errorf("unifidrive: %d storage pools found (%s): set storage_pool_id", len(order), strings.Join(sanitizedOrder, ", "))
+			return "", Drive{}, fmt.Errorf("unifidrive: %d storage pools found (%s): specify a storage pool ID", len(order), strings.Join(sanitizedOrder, ", "))
 		}
 		pool = order[0]
 	}
@@ -322,7 +322,7 @@ func validateQuotaGB(quotaGB int64, path string) error {
 			Kind:    KindUnsupported,
 			Code:    "invalid_quota",
 			Path:    path,
-			Message: fmt.Sprintf("quota_gb must be -1 (unlimited) or a positive SI GB integer, got %d", quotaGB),
+			Message: fmt.Sprintf("quota must be -1 (unlimited) or a positive SI GB integer, got %d", quotaGB),
 		}
 	}
 	if quotaGB > math.MaxInt64/siBytesPerGB {
@@ -330,7 +330,7 @@ func validateQuotaGB(quotaGB int64, path string) error {
 			Kind:    KindUnsupported,
 			Code:    "invalid_quota",
 			Path:    path,
-			Message: fmt.Sprintf("quota_gb %d exceeds supported byte range", quotaGB),
+			Message: fmt.Sprintf("quota %d GB exceeds supported byte range", quotaGB),
 		}
 	}
 	return nil

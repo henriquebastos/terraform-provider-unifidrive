@@ -186,13 +186,13 @@ func TestPlanCreateSharedDriveWithPools(t *testing.T) {
 		t.Fatalf("expected KindPreconditionFailed for pool with dangling activeRaidGroupId, got %v", err)
 	}
 
-	// Multiple operational pools require explicit storage_pool_id.
+	// Multiple operational pools require explicit storage pool ID.
 	twoOp := []StoragePool{
 		{ID: "p1", Status: "fullyOperational"},
 		{ID: "p2", Status: "fullyOperational"},
 	}
-	if _, _, err := PlanCreateSharedDriveWithPools(nil, twoOp, "models", ""); err == nil || !strings.Contains(err.Error(), "set storage_pool_id") {
-		t.Fatalf("expected set storage_pool_id error, got %v", err)
+	if _, _, err := PlanCreateSharedDriveWithPools(nil, twoOp, "models", ""); err == nil || !strings.Contains(err.Error(), "specify a storage pool ID") {
+		t.Fatalf("expected specify a storage pool ID error, got %v", err)
 	}
 
 	// Zero operational pools rejected when pool is empty.
@@ -396,7 +396,7 @@ func TestPlanCreateSharedDriveSeveralPools(t *testing.T) {
 		{ID: "a", Name: "A", Type: "shared", StoragePoolID: "p1"},
 		{ID: "b", Name: "B", Type: "shared", StoragePoolID: "p2"},
 	}
-	if _, _, err := PlanCreateSharedDrive(ds, "C", ""); err == nil || !strings.Contains(err.Error(), "set storage_pool_id") {
+	if _, _, err := PlanCreateSharedDrive(ds, "C", ""); err == nil || !strings.Contains(err.Error(), "specify a storage pool ID") {
 		t.Fatalf("expected a rejection, got %v", err)
 	}
 	if p, m, err := PlanCreateSharedDrive(ds, "C", "p2"); err != nil || p != "p2" || m.ID != "b" {

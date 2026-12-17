@@ -546,8 +546,8 @@ func (c *Client) PutSharedDriveSnapshotPolicy(
 				Kind:    KindPreconditionFailed,
 				Code:    "snapshot_prune_blocked",
 				Path:    settingPath,
-				Message: fmt.Sprintf("requested max_snapshots (%d) is lower than existing snapshot count (%d) on shared drive %q", desired.MaxSnapshots, live.ExistingCount, current.Name),
-				Detail:  "UniFi Drive immediately deletes the oldest unlocked snapshots when maxSnapshots is lowered below the existing count. Raise max_snapshots or set allow_prune_existing_snapshots = true to explicitly allow pruning.",
+				Message: fmt.Sprintf("requested max snapshots (%d) is lower than existing snapshot count (%d) on shared drive %q", desired.MaxSnapshots, live.ExistingCount, current.Name),
+				Detail:  "UniFi Drive immediately deletes the oldest unlocked snapshots when maxSnapshots is lowered below the existing count.",
 			}
 		}
 

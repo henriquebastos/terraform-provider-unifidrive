@@ -186,7 +186,7 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 
 	updated, err := r.c.UpdateSharedDrive(ctx, id, opts)
 	if err != nil && !hasManagedV464Blocks(plan) && !hasManagedV464Blocks(state) &&
-		client.IsMissingRouteError(err, "/shared", "/proxy/drive/api/v1/shared") {
+		client.IsMissingEndpoint(err, client.EndpointShared) {
 		// Legacy firmware fallback when /v1/shared is confirmed absent (404/405)
 		// and no Drive 4.6.4 managed blocks are configured.
 		if renaming {
@@ -210,16 +210,11 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 					return
 				}
 				if actual := client.DriveDigest(live); actual != expectedDigest {
-					err = &client.Error{
-						Kind:    client.KindPreconditionFailed,
-						Code:    "precondition_failed",
-						Path:    "/drives",
-						Message: fmt.Sprintf("drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", live.Name, id, expectedDigest, actual),
-						Detail:  "Re-run plan to refresh state before applying.",
-					}
-				} else {
-					updated = live
+					appendPreconditionFailedError(&resp.Diagnostics, r.secrets,
+						fmt.Sprintf("drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", live.Name, id, expectedDigest, actual))
+					return
 				}
+				updated = live
 			}
 		}
 	}

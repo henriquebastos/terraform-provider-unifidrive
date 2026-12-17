@@ -66,7 +66,7 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 	msg := redactDiagText(ce.Message, dctx.Secrets...)
 	detail := redactDiagText(ce.Detail, dctx.Secrets...)
 	code := ce.Code
-	if ce.Status > 0 && (isIdentityResource(dctx.ResourceType) || isIdentityEndpointPath(ce.Path)) {
+	if ce.Status > 0 && (isIdentityResource(dctx.ResourceType) || client.IsIdentityError(ce)) {
 		// Suppress arbitrary server-originated error prose and server-controlled
 		// codes on UniFi Users and identity-bearing Drive endpoints so personal
 		// names, usernames, emails, or echoed credentials from failed responses

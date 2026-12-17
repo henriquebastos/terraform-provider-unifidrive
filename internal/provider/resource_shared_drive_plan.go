@@ -100,7 +100,7 @@ func (r *sharedDriveResource) planCreate(ctx context.Context, req resource.Modif
 	var pools []client.StoragePool
 	if storageInv, storageErr := r.c.GetStorage(ctx); storageErr == nil {
 		pools = storageInv.Pools
-	} else if !client.IsMissingRouteError(storageErr, "/storage", "/proxy/drive/api/v2/storage") {
+	} else if !client.IsMissingEndpoint(storageErr, client.EndpointStorage) {
 		appendClientError(&resp.Diagnostics, diagContext{
 			Action:       "read storage pools",
 			ResourceType: "unifidrive_shared_drive",
@@ -176,7 +176,7 @@ func (r *sharedDriveResource) lookupSharedDriveForResource(ctx context.Context, 
 	if err == nil {
 		return d, nil
 	}
-	if !requireRich && client.IsMissingRouteError(err, "/shared", "/proxy/drive/api/v1/shared") {
+	if !requireRich && client.IsMissingEndpoint(err, client.EndpointShared) {
 		return r.c.LookupDriveByID(ctx, id, expectedName)
 	}
 	return client.Drive{}, err
@@ -308,19 +308,8 @@ func (r *sharedDriveResource) planUpdate(ctx context.Context, req resource.Modif
 		return
 	}
 	if isUpdate && priorDigest != "" && liveDigest != priorDigest {
-		appendClientError(&resp.Diagnostics, diagContext{
-			Action:       "plan shared drive update",
-			ResourceType: "unifidrive_shared_drive",
-			ResourceID:   before.ID.ValueString(),
-			ResourceName: before.Name.ValueString(),
-			Secrets:      r.secrets,
-		}, &client.Error{
-			Kind:    client.KindPreconditionFailed,
-			Code:    "precondition_failed",
-			Path:    "/drives",
-			Message: fmt.Sprintf("drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", live.Name, before.ID.ValueString(), priorDigest, liveDigest),
-			Detail:  "Re-run plan to refresh state before applying.",
-		})
+		appendPreconditionFailedError(&resp.Diagnostics, r.secrets,
+			fmt.Sprintf("drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", live.Name, before.ID.ValueString(), priorDigest, liveDigest))
 		return
 	}
 
@@ -357,7 +346,7 @@ func addInPlaceEncryptionError(diags *diag.Diagnostics) {
 func (r *sharedDriveResource) checkLiveBlacklist(ctx context.Context, name string, attrPath path.Path, dctx diagContext, diags *diag.Diagnostics) bool {
 	blacklist, err := r.c.GetBlacklist(ctx)
 	if err != nil {
-		if client.IsMissingRouteError(err, "/blacklist", "/proxy/drive/api/v1/blacklist") {
+		if client.IsMissingEndpoint(err, client.EndpointBlacklist) {
 			return true
 		}
 		appendClientError(diags, dctx, err)
@@ -368,7 +357,7 @@ func (r *sharedDriveResource) checkLiveBlacklist(ctx context.Context, name strin
 			diags.AddAttributeError(
 				attrPath,
 				"Reserved shared drive name",
-				"The proposed shared drive name is reserved by the NAS blacklist (GET /proxy/drive/api/v1/blacklist) and cannot be used.",
+				fmt.Sprintf("The proposed shared drive name is reserved by the NAS blacklist (GET %s) and cannot be used.", client.EndpointPath(client.EndpointBlacklist)),
 			)
 			return false
 		}
