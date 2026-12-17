@@ -257,7 +257,7 @@ func TestAccHardwareDisposableV1(t *testing.T) {
 			return
 		}
 		if shouldDelete {
-			if delErr := c.DeleteDisposableSharedDrive(cleanCtx, targetID, disposableSharePrefix); delErr != nil {
+			if delErr := c.DeleteDisposableSharedDrive(cleanCtx, targetID, disposableSharePrefix, shareName); delErr != nil {
 				t.Errorf("cleanup DeleteDisposableSharedDrive(%s, %q) failed: %v", targetID, shareName, delErr)
 				return
 			}

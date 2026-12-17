@@ -161,6 +161,14 @@ func TestDiagnosticsMapEveryErrorKind(t *testing.T) {
 			wantDetail:  []string{"failed closed", "/drives", "invalid_inventory"},
 		},
 		{
+			name:        "contract_drift_identity_endpoint_suppresses_server_code",
+			dctx:        diagContext{Action: "inspect shared drive access", ResourceType: "unifidrive_shared_drive_access"},
+			err:         &client.Error{Kind: client.KindContractDrift, Status: 200, Path: "/proxy/users/api/v2/users", Code: "LEAKED_USER_CODE_JANE", Message: "leaked prose"},
+			wantSummary: "Unexpected UniFi Drive API response (contract drift)",
+			wantDetail:  []string{"failed closed", "/proxy/users/api/v2/users", "identity_contract_drift"},
+			forbid:      []string{"LEAKED_USER_CODE_JANE", "leaked prose"},
+		},
+		{
 			name:        "precondition_failed",
 			dctx:        diagContext{Action: "rename shared drive", ResourceType: "unifidrive_shared_drive"},
 			err:         &client.Error{Kind: client.KindPreconditionFailed, Message: "drive changed since plan"},

@@ -215,12 +215,12 @@ func (c *Client) ListDrives(ctx context.Context) ([]Drive, error) {
 	seenIDs := make(map[string]bool, len(r.Drives))
 	for i := range r.Drives {
 		d := &r.Drives[i]
-		if strings.TrimSpace(d.ID) == "" {
+		if strings.TrimSpace(d.ID) == "" || strings.TrimSpace(d.ID) != d.ID {
 			return nil, &Error{
 				Kind:    KindContractDrift,
 				Status:  http.StatusOK,
 				Code:    "invalid_inventory",
-				Message: "drive inventory entry has empty id: read rejected",
+				Message: "drive inventory entry has empty or whitespace-padded id: read rejected",
 				Path:    "/drives",
 			}
 		}
@@ -305,12 +305,12 @@ func (c *Client) ListSharedDrives(ctx context.Context) ([]Drive, error) {
 			}
 		}
 		d := wp.Drive
-		if strings.TrimSpace(d.ID) == "" {
+		if strings.TrimSpace(d.ID) == "" || strings.TrimSpace(d.ID) != d.ID {
 			return nil, &Error{
 				Kind:    KindContractDrift,
 				Status:  http.StatusOK,
 				Code:    "invalid_shared_inventory",
-				Message: "shared drive entry has empty id: read rejected",
+				Message: "shared drive entry has empty or whitespace-padded id: read rejected",
 				Path:    "/shared",
 			}
 		}
@@ -353,12 +353,12 @@ func (c *Client) ListSharedDrives(ctx context.Context) ([]Drive, error) {
 		members := make([]DriveMember, 0, len(wp.RawMembers))
 		seenMembers := make(map[string]bool, len(wp.RawMembers))
 		for _, mp := range wp.RawMembers {
-			if mp == nil || strings.TrimSpace(mp.ID) == "" {
+			if mp == nil || strings.TrimSpace(mp.ID) == "" || strings.TrimSpace(mp.ID) != mp.ID {
 				return nil, &Error{
 					Kind:    KindContractDrift,
 					Status:  http.StatusOK,
 					Code:    "invalid_shared_inventory",
-					Message: fmt.Sprintf("shared drive %q contains null or empty member entry: read rejected", d.ID),
+					Message: fmt.Sprintf("shared drive %q contains null, empty, or whitespace-padded member entry: read rejected", d.ID),
 					Path:    "/shared",
 				}
 			}
@@ -386,12 +386,12 @@ func (c *Client) ListSharedDrives(ctx context.Context) ([]Drive, error) {
 		groups := make([]DriveGroup, 0, len(wp.RawGroups))
 		seenGroups := make(map[string]bool, len(wp.RawGroups))
 		for _, gp := range wp.RawGroups {
-			if gp == nil || strings.TrimSpace(gp.ID) == "" {
+			if gp == nil || strings.TrimSpace(gp.ID) == "" || strings.TrimSpace(gp.ID) != gp.ID {
 				return nil, &Error{
 					Kind:    KindContractDrift,
 					Status:  http.StatusOK,
 					Code:    "invalid_shared_inventory",
-					Message: fmt.Sprintf("shared drive %q contains null or empty group entry: read rejected", d.ID),
+					Message: fmt.Sprintf("shared drive %q contains null, empty, or whitespace-padded group entry: read rejected", d.ID),
 					Path:    "/shared",
 				}
 			}
@@ -2001,16 +2001,18 @@ func (c *Client) UpdateSharedDrive(ctx context.Context, id string, opts UpdateSh
 // "tfacc_*" hardware acceptance test fixture) via Drive 4.6.4's
 // POST /proxy/drive/api/v1/systems/storage/shared/batch-operation.
 //
-// Safety lock: expectedNamePrefix MUST be non-empty and the live drive name
-// MUST start with expectedNamePrefix; otherwise the delete is rejected before
-// any write is sent. Never wire this into production resource Delete.
-func (c *Client) DeleteDisposableSharedDrive(ctx context.Context, id, expectedNamePrefix string) error {
-	if strings.TrimSpace(id) == "" {
+// Safety lock: expectedNamePrefix AND exact expectedName MUST both be non-empty,
+// expectedName MUST start with expectedNamePrefix, and the live drive name read
+// inside the locked delete MUST equal expectedName; otherwise the delete is
+// rejected before any write is sent. Never wire this into production resource
+// Delete.
+func (c *Client) DeleteDisposableSharedDrive(ctx context.Context, id, expectedNamePrefix, expectedName string) error {
+	if strings.TrimSpace(id) == "" || strings.TrimSpace(id) != id {
 		return &Error{
 			Kind:    KindUnsupported,
 			Code:    "invalid_drive_id",
 			Path:    batchOperationPath,
-			Message: "drive id must be non-empty",
+			Message: "drive id must be non-empty without leading or trailing whitespace",
 		}
 	}
 	if strings.TrimSpace(expectedNamePrefix) == "" {
@@ -2019,6 +2021,14 @@ func (c *Client) DeleteDisposableSharedDrive(ctx context.Context, id, expectedNa
 			Code:    "missing_disposable_prefix",
 			Path:    batchOperationPath,
 			Message: "expectedNamePrefix must be non-empty to guard disposable shared drive deletion",
+		}
+	}
+	if strings.TrimSpace(expectedName) == "" || !strings.HasPrefix(expectedName, expectedNamePrefix) {
+		return &Error{
+			Kind:    KindPreconditionFailed,
+			Code:    "disposable_name_mismatch",
+			Path:    batchOperationPath,
+			Message: fmt.Sprintf("expectedName %q must be non-empty and start with required disposable prefix %q", expectedName, expectedNamePrefix),
 		}
 	}
 
@@ -2062,6 +2072,14 @@ func (c *Client) DeleteDisposableSharedDrive(ctx context.Context, id, expectedNa
 				Code:    "disposable_prefix_mismatch",
 				Path:    batchOperationPath,
 				Message: fmt.Sprintf("refusing to delete shared drive %q (%s): name does not have required disposable prefix %q", current.Name, id, expectedNamePrefix),
+			}
+		}
+		if current.Name != expectedName {
+			return &Error{
+				Kind:    KindPreconditionFailed,
+				Code:    "disposable_name_mismatch",
+				Path:    batchOperationPath,
+				Message: fmt.Sprintf("refusing to delete shared drive %q (%s): name does not match expected disposable share name %q", current.Name, id, expectedName),
 			}
 		}
 		for _, d := range ds {

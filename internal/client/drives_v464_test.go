@@ -266,24 +266,38 @@ func TestDeleteDisposableSharedDrivePrefixGuard(t *testing.T) {
 	c := newTestClient(t, srv, testnas.DefaultPassword)
 	ctx := context.Background()
 
-	// Empty prefix is rejected immediately before any HTTP call.
-	if err := c.DeleteDisposableSharedDrive(ctx, "d-media", ""); !IsKind(err, KindPreconditionFailed) {
+	// Empty prefix or empty/non-prefixed expectedName is rejected immediately before any HTTP call.
+	if err := c.DeleteDisposableSharedDrive(ctx, "d-media", "", "tfacc_x"); !IsKind(err, KindPreconditionFailed) {
 		t.Fatalf("expected KindPreconditionFailed for empty prefix, got %v", err)
 	}
+	if err := c.DeleteDisposableSharedDrive(ctx, "d-media", "tfacc_", ""); !IsKind(err, KindPreconditionFailed) {
+		t.Fatalf("expected KindPreconditionFailed for empty expectedName, got %v", err)
+	}
+	if err := c.DeleteDisposableSharedDrive(ctx, "d-media", "tfacc_", "Media"); !IsKind(err, KindPreconditionFailed) {
+		t.Fatalf("expected KindPreconditionFailed for expectedName lacking prefix, got %v", err)
+	}
 	// Production drive name without disposable prefix is rejected.
-	if err := c.DeleteDisposableSharedDrive(ctx, "d-media", "tfacc_"); !IsKind(err, KindPreconditionFailed) {
+	if err := c.DeleteDisposableSharedDrive(ctx, "d-media", "tfacc_", "tfacc_media"); !IsKind(err, KindPreconditionFailed) {
 		t.Fatalf("expected KindPreconditionFailed for non-matching prefix, got %v", err)
 	}
 	if len(srv.BatchOperations()) != 0 {
 		t.Fatalf("expected 0 batch operations after prefix rejections, got %d", len(srv.BatchOperations()))
 	}
 
-	// Create a disposable tfacc_ share and delete it cleanly.
+	// Create a disposable tfacc_ share and verify a mismatched tfacc_ expectedName is rejected!
 	disposable, err := c.CreateSharedDrive(ctx, "tfacc_disposable_1", "pool-1")
 	if err != nil {
 		t.Fatalf("CreateSharedDrive disposable: %v", err)
 	}
-	if err := c.DeleteDisposableSharedDrive(ctx, disposable.ID, "tfacc_"); err != nil {
+	if err := c.DeleteDisposableSharedDrive(ctx, disposable.ID, "tfacc_", "tfacc_different_name"); !IsKind(err, KindPreconditionFailed) {
+		t.Fatalf("expected KindPreconditionFailed for mismatched exact disposable name, got %v", err)
+	}
+	if len(srv.BatchOperations()) != 0 {
+		t.Fatalf("expected 0 batch operations after exact name mismatch, got %d", len(srv.BatchOperations()))
+	}
+
+	// Exact match succeeds cleanly.
+	if err := c.DeleteDisposableSharedDrive(ctx, disposable.ID, "tfacc_", "tfacc_disposable_1"); err != nil {
 		t.Fatalf("DeleteDisposableSharedDrive: %v", err)
 	}
 	if len(srv.BatchOperations()) != 1 || srv.BatchOperations()[0]["action"] != "delete" {

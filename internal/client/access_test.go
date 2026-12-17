@@ -527,7 +527,8 @@ func TestAccessControlBlockers3_10_11_12(t *testing.T) {
 		}
 	})
 
-	// Blocker 7: whitespace-padded principal/drive IDs rejected before any HTTP call.
+	// Blocker 7: whitespace-padded principal/drive IDs rejected before any HTTP call,
+	// and whitespace-padded live IDs on readback rejected with KindContractDrift.
 	t.Run("whitespace_padded_ids_rejected", func(t *testing.T) {
 		srv := testnas.New(t)
 		c := newTestClient(t, srv, testnas.DefaultPassword)
@@ -537,11 +538,38 @@ func TestAccessControlBlockers3_10_11_12(t *testing.T) {
 		if err := c.RevokeDriveAccessGrant(ctx, "d-media", PrincipalTypeUser, " alice ", ""); !IsKind(err, KindUnsupported) {
 			t.Fatalf("expected KindUnsupported for padded principalID in RevokeDriveAccessGrant, got %v", err)
 		}
+		if _, err := c.ReconcileDriveAccessPolicy(ctx, " d-media ", nil, nil, ""); !IsKind(err, KindUnsupported) {
+			t.Fatalf("expected KindUnsupported for padded driveID in ReconcileDriveAccessPolicy, got %v", err)
+		}
 		if _, err := c.ReconcileDriveAccessPolicy(ctx, "d-media", []DriveMember{{ID: " alice ", Role: RoleViewer}}, nil, ""); !IsKind(err, KindUnsupported) {
 			t.Fatalf("expected KindUnsupported for padded member ID in ReconcileDriveAccessPolicy, got %v", err)
 		}
+		if _, err := c.GetSharedDriveAccessAnalysis(ctx, " d-media "); !IsKind(err, KindUnsupported) {
+			t.Fatalf("expected KindUnsupported for padded driveID in GetSharedDriveAccessAnalysis, got %v", err)
+		}
 		if len(srv.MemberMutations()) != 0 || len(srv.GroupMutations()) != 0 {
 			t.Fatal("expected zero mutations when IDs contain leading/trailing whitespace")
+		}
+
+		// Padded live drive/member/group IDs on readback must fail closed with KindContractDrift.
+		srv.InjectMethodRawBody(http.MethodGet, "/proxy/drive/api/v1/shared", http.StatusOK,
+			`{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-media","name":"Media","status":"active","quota":-1,"usage":0,"storagePoolId":"pool-1","members":[{"id":" u-padded ","role":"viewer"}],"groups":[]}]}`)
+		if _, err := c.ListSharedDrives(ctx); !IsKind(err, KindContractDrift) {
+			t.Fatalf("expected KindContractDrift for padded live member ID, got %v", err)
+		}
+
+		srv.ClearFaults()
+		srv.InjectMethodRawBody(http.MethodGet, "/proxy/drive/api/v1/shared", http.StatusOK,
+			`{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-media","name":"Media","status":"active","quota":-1,"usage":0,"storagePoolId":"pool-1","members":[],"groups":[{"id":" g-padded ","role":"viewer"}]}]}`)
+		if _, err := c.ListSharedDrives(ctx); !IsKind(err, KindContractDrift) {
+			t.Fatalf("expected KindContractDrift for padded live group ID, got %v", err)
+		}
+
+		srv.ClearFaults()
+		srv.InjectMethodRawBody(http.MethodGet, "/proxy/drive/api/v1/drives", http.StatusOK,
+			`{"drives":[{"id":" d-padded ","name":"Media","type":"shared","status":"active","quota":-1,"usage":0}]}`)
+		if _, err := c.ListDrives(ctx); !IsKind(err, KindContractDrift) {
+			t.Fatalf("expected KindContractDrift for padded live drive ID, got %v", err)
 		}
 	})
 }

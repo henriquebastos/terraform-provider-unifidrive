@@ -520,12 +520,6 @@ func snapshotPoliciesEquivalent(live, desired client.SnapshotPolicy) bool {
 	if !live.Enabled || live.MaxSnapshots != desired.MaxSnapshots {
 		return false
 	}
-	if live.Schedule.Enable != desired.Schedule.Enable {
-		return false
-	}
-	if !desired.Schedule.Enable {
-		return true
-	}
 	return live.Schedule == desired.Schedule
 }
 

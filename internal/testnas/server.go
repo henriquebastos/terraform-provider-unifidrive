@@ -202,6 +202,7 @@ type Server struct {
 	failNextCreateArmed    bool
 	failNextCreateStatus   int
 	pathFaults             map[pathFaultKey]pathFault
+	requestHook            func(method, reqPath string) (int, string, bool)
 }
 
 // New starts a stateful TLS testnas Server. If t is non-nil, Close is
@@ -408,6 +409,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	if fault, ok := s.lookupPathFaultLocked(r.Method, r.URL.Path); ok {
 		writePathFault(w, fault)
 		return
+	}
+	if s.requestHook != nil {
+		if status, body, handled := s.requestHook(r.Method, r.URL.Path); handled {
+			writePathFault(w, pathFault{status: status, hasBody: true, body: body})
+			return
+		}
 	}
 
 	switch {

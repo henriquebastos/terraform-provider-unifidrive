@@ -111,12 +111,17 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 
 	msg := redactDiagText(ce.Message, dctx.Secrets...)
 	detail := redactDiagText(ce.Detail, dctx.Secrets...)
+	code := ce.Code
 	if ce.Status > 0 && (isIdentityResource(dctx.ResourceType) || isIdentityEndpointPath(ce.Path)) {
-		// Suppress arbitrary server-originated error prose on UniFi Users and
-		// identity-bearing Drive endpoints so personal names, usernames, emails,
-		// or echoed credentials from failed responses never leak into diagnostics.
+		// Suppress arbitrary server-originated error prose and server-controlled
+		// codes on UniFi Users and identity-bearing Drive endpoints so personal
+		// names, usernames, emails, or echoed credentials from failed responses
+		// never leak into diagnostics.
 		msg = ""
 		detail = ""
+		if ce.Kind == client.KindContractDrift && !isSafeIdentityContractDriftCode(code) {
+			code = "identity_contract_drift"
+		}
 	}
 	resType := dctx.ResourceType
 	if resType == "" {
@@ -262,8 +267,8 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 		if ce.Path != "" {
 			fmt.Fprintf(&b, " Endpoint: %s.", redactDiagText(ce.Path, dctx.Secrets...))
 		}
-		if ce.Code != "" {
-			fmt.Fprintf(&b, " Code: %s.", redactDiagText(ce.Code, dctx.Secrets...))
+		if code != "" {
+			fmt.Fprintf(&b, " Code: %s.", redactDiagText(code, dctx.Secrets...))
 		}
 		if msg != "" {
 			fmt.Fprintf(&b, " Detail: %s", msg)
@@ -383,6 +388,17 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 			summary = fmt.Sprintf("Unable to %s", dctx.Action)
 		}
 		return summary, joinNonEmpty(msg, detail, redactDiagText(ce.Error(), dctx.Secrets...))
+	}
+}
+
+func isSafeIdentityContractDriftCode(code string) bool {
+	switch code {
+	case "missing_code", "missing_data", "invalid_users", "invalid_groups",
+		"invalid_drive_groups", "partial_inventory",
+		"access_policy_not_converged", "access_grant_not_converged", "access_grant_revoke_not_converged":
+		return true
+	default:
+		return false
 	}
 }
 

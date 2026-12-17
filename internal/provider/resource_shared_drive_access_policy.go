@@ -242,6 +242,7 @@ func (r *sharedDriveAccessPolicyResource) ModifyPlan(ctx context.Context, req re
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	knownProposedGroups := extractKnownProposedGroups(plan.Groups)
 
 	if req.State.Raw.IsNull() {
 		if r.c == nil || plan.SharedDriveID.IsNull() || plan.SharedDriveID.IsUnknown() {
@@ -265,7 +266,7 @@ func (r *sharedDriveAccessPolicyResource) ModifyPlan(ctx context.Context, req re
 			}
 		}
 		if !plan.RequireExclusivityProof.IsUnknown() && plan.RequireExclusivityProof.ValueBool() {
-			checkExclusivityProof(analysis, proposedGroups, &resp.Diagnostics)
+			checkExclusivityProof(analysis, knownProposedGroups, &resp.Diagnostics)
 		}
 		return
 	}
@@ -301,7 +302,7 @@ func (r *sharedDriveAccessPolicyResource) ModifyPlan(ctx context.Context, req re
 	}
 
 	if !plan.RequireExclusivityProof.IsUnknown() && plan.RequireExclusivityProof.ValueBool() {
-		checkExclusivityProof(analysis, proposedGroups, &resp.Diagnostics)
+		checkExclusivityProof(analysis, knownProposedGroups, &resp.Diagnostics)
 		if resp.Diagnostics.HasError() {
 			return
 		}
@@ -399,19 +400,18 @@ func (r *sharedDriveAccessPolicyResource) Create(ctx context.Context, req resour
 		}, err)
 		return
 	}
-	if plan.RequireExclusivityProof.ValueBool() {
-		checkExclusivityProof(analysis, groups, &resp.Diagnostics)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-	}
-
 	state := accessPolicyModelFromAnalysis(ctx, analysis, plan.RequireExclusivityProof, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	setPrivateString(ctx, resp.Private, privateKeyAccessPolicyDigest, client.AccessPolicyDigest(driveID, analysis.DirectUsers, analysis.DirectGroups), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if plan.RequireExclusivityProof.ValueBool() {
+		checkExclusivityProof(analysis, groups, &resp.Diagnostics)
+	}
 }
 
 func (r *sharedDriveAccessPolicyResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -523,19 +523,18 @@ func (r *sharedDriveAccessPolicyResource) Update(ctx context.Context, req resour
 		}, err)
 		return
 	}
-	if plan.RequireExclusivityProof.ValueBool() {
-		checkExclusivityProof(analysis, groups, &resp.Diagnostics)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-	}
-
 	updated := accessPolicyModelFromAnalysis(ctx, analysis, plan.RequireExclusivityProof, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	setPrivateString(ctx, resp.Private, privateKeyAccessPolicyDigest, client.AccessPolicyDigest(driveID, analysis.DirectUsers, analysis.DirectGroups), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &updated)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if plan.RequireExclusivityProof.ValueBool() {
+		checkExclusivityProof(analysis, groups, &resp.Diagnostics)
+	}
 }
 
 // Delete is intentionally detach-only to prevent accidental mass revocation.
@@ -558,6 +557,16 @@ func (r *sharedDriveAccessPolicyResource) ImportState(ctx context.Context, req r
 func extractKnownAccessPolicySets(ctx context.Context, membersSet, groupsSet types.Set, diags *diag.Diagnostics) ([]client.DriveMember, []client.DriveGroup, bool) {
 	if membersSet.IsNull() || membersSet.IsUnknown() || groupsSet.IsNull() || groupsSet.IsUnknown() {
 		return nil, nil, false
+	}
+	for _, elem := range membersSet.Elements() {
+		if elem.IsNull() || elem.IsUnknown() {
+			return nil, nil, false
+		}
+	}
+	for _, elem := range groupsSet.Elements() {
+		if elem.IsNull() || elem.IsUnknown() {
+			return nil, nil, false
+		}
 	}
 	var rawMembers []sharedDriveMemberModel
 	diags.Append(membersSet.ElementsAs(ctx, &rawMembers, false)...)
@@ -591,6 +600,40 @@ func extractKnownAccessPolicySets(ctx context.Context, membersSet, groupsSet typ
 		})
 	}
 	return members, groups, true
+}
+
+// extractKnownProposedGroups extracts every known group_id from groupsSet even
+// if other elements, roles, or members are unknown at plan time, so known
+// unresolvable groups are still caught during ModifyPlan exclusivity checks.
+func extractKnownProposedGroups(groupsSet types.Set) []client.DriveGroup {
+	if groupsSet.IsNull() || groupsSet.IsUnknown() {
+		return nil
+	}
+	elems := groupsSet.Elements()
+	groups := make([]client.DriveGroup, 0, len(elems))
+	for _, elem := range elems {
+		if elem.IsNull() || elem.IsUnknown() {
+			continue
+		}
+		obj, ok := elem.(types.Object)
+		if !ok {
+			continue
+		}
+		attrs := obj.Attributes()
+		gidVal, ok := attrs["group_id"].(types.String)
+		if !ok || gidVal.IsNull() || gidVal.IsUnknown() || gidVal.ValueString() == "" {
+			continue
+		}
+		role := ""
+		if roleVal, ok := attrs["role"].(types.String); ok && !roleVal.IsNull() && !roleVal.IsUnknown() {
+			role = roleVal.ValueString()
+		}
+		groups = append(groups, client.DriveGroup{
+			ID:   gidVal.ValueString(),
+			Role: role,
+		})
+	}
+	return groups
 }
 
 func extractAccessPolicySets(ctx context.Context, membersSet, groupsSet types.Set, diags *diag.Diagnostics) ([]client.DriveMember, []client.DriveGroup) {

@@ -150,12 +150,12 @@ func (c *Client) ListDriveGroups(ctx context.Context) ([]DriveGroupInventory, er
 				Path:    driveGroupsPath,
 			}
 		}
-		if strings.TrimSpace(gp.ID) == "" {
+		if strings.TrimSpace(gp.ID) == "" || strings.TrimSpace(gp.ID) != gp.ID {
 			return nil, &Error{
 				Kind:    KindContractDrift,
 				Status:  http.StatusOK,
 				Code:    "invalid_drive_groups",
-				Message: "Drive group entry has empty id: read rejected",
+				Message: "Drive group entry has empty or whitespace-padded id: read rejected",
 				Path:    driveGroupsPath,
 			}
 		}
@@ -178,12 +178,12 @@ func (c *Client) ListDriveGroups(ctx context.Context) ([]DriveGroupInventory, er
 		if gp.UserIDs != nil {
 			g.MembershipKnown = true
 			for _, up := range gp.UserIDs {
-				if up == nil || strings.TrimSpace(*up) == "" {
+				if up == nil || strings.TrimSpace(*up) == "" || strings.TrimSpace(*up) != *up {
 					return nil, &Error{
 						Kind:    KindContractDrift,
 						Status:  http.StatusOK,
 						Code:    "invalid_drive_groups",
-						Message: fmt.Sprintf("Drive group %q contains null or blank userId: read rejected", sanitizeDiagIdent(gp.ID)),
+						Message: fmt.Sprintf("Drive group %q contains null, blank, or whitespace-padded userId: read rejected", sanitizeDiagIdent(gp.ID)),
 						Path:    driveGroupsPath,
 					}
 				}
@@ -212,12 +212,12 @@ func (c *Client) ReconcileDriveAccessPolicy(
 	desiredGroups []DriveGroup,
 	expectedDigest string,
 ) (DriveAccessState, error) {
-	if strings.TrimSpace(driveID) == "" {
+	if strings.TrimSpace(driveID) == "" || strings.TrimSpace(driveID) != driveID {
 		return DriveAccessState{}, &Error{
 			Kind:    KindUnsupported,
 			Code:    "invalid_drive_id",
 			Path:    "/drives",
-			Message: "drive id must be non-empty",
+			Message: "drive id must be non-empty without leading or trailing whitespace",
 		}
 	}
 	membersPath := "/drives/" + url.PathEscape(driveID) + "/members"
@@ -637,12 +637,12 @@ func (a SharedDriveAccessAnalysis) UnverifiableProposedGroups(proposed []DriveGr
 // verifiability for driveID by combining live shared drive RBAC, UniFi OS users
 // and groups, Drive groups, NFS exports, and Drive global service settings.
 func (c *Client) GetSharedDriveAccessAnalysis(ctx context.Context, driveID string) (SharedDriveAccessAnalysis, error) {
-	if strings.TrimSpace(driveID) == "" {
+	if strings.TrimSpace(driveID) == "" || strings.TrimSpace(driveID) != driveID {
 		return SharedDriveAccessAnalysis{}, &Error{
 			Kind:    KindUnsupported,
 			Code:    "invalid_drive_id",
 			Path:    "/shared",
-			Message: "drive id must be non-empty",
+			Message: "drive id must be non-empty without leading or trailing whitespace",
 		}
 	}
 

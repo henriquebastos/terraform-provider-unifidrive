@@ -185,6 +185,14 @@ func (s *Server) ClearMethodPathFault(method, path string) {
 	})
 }
 
+// SetHook registers a dynamic request interceptor evaluated after
+// authentication and static path faults (pass nil to clear).
+func (s *Server) SetHook(fn func(method, reqPath string) (int, string, bool)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requestHook = fn
+}
+
 // ClearFaults clears all injected path faults, session expiry, login MFA/rate
 // limit faults, and pending post-write create failures.
 func (s *Server) ClearFaults() {
@@ -195,6 +203,7 @@ func (s *Server) ClearFaults() {
 	s.failLoginWithRateLimit = false
 	s.failNextCreateArmed = false
 	s.failNextCreateStatus = 0
+	s.requestHook = nil
 	clear(s.pathFaults)
 }
 

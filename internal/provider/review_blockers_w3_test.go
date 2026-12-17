@@ -506,15 +506,44 @@ resource "unifidrive_shared_drive_snapshot_policy" "media" {
 		},
 	})
 
-	// Blocker 13: Simulate firmware retaining a non-default inactive schedule window
-	// ("1,3,5" / "03:00"-"05:00" / interval 60) even when PUT pauses schedule_enabled=false!
+	// Blocker 5 residual + Blocker 13:
+	//   - Existing paused policy with differing inactive schedule ("1,3,5") MUST be rejected on Create without import.
+	//   - After import, applying schedule_enabled=false when firmware retains the prior inactive schedule window
+	//     ("1,3,5" / "03:00"-"05:00" / interval 60) MUST NOT cause a Terraform plan-vs-apply consistency error.
 	srv2 := startNAS(t)
 	srv2.InjectMethodRawBody(http.MethodGet, "/proxy/drive/api/v1/systems/snapshot", http.StatusOK,
 		`{"type":"single","err":null,"data":{"personal":[],"shared":[{"settingId":"snap-paused","totalCount":0,"lockedCount":0,"maxCount":7,"schedule":{"enable":false,"weekdays":"1,3,5","monthdays":"","firstRunTime":"03:00","lastRunTime":"05:00","interval":60},"sharedDrive":{"id":"d-media","name":"Media","status":"active"}}]}}`)
 
+	since := len(srv2.Requests())
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
 		Steps: []resource.TestStep{
+			// 1. Fresh Create with default schedule ("*") over existing paused policy ("1,3,5") fails closed!
+			{
+				Config: providerConfig(srv2) + `
+resource "unifidrive_shared_drive_snapshot_policy" "media" {
+  shared_drive_id  = "d-media"
+  schedule_enabled = false
+  max_snapshots    = 7
+}
+`,
+				ExpectError: regexp.MustCompile(`Existing snapshot policy differs on NAS[\s\S]*tofu import`),
+			},
+			// 2. Import the existing paused policy first.
+			{
+				Config: providerConfig(srv2) + `
+resource "unifidrive_shared_drive_snapshot_policy" "media" {
+  shared_drive_id  = "d-media"
+  schedule_enabled = false
+  max_snapshots    = 7
+}
+`,
+				ResourceName:       "unifidrive_shared_drive_snapshot_policy.media",
+				ImportState:        true,
+				ImportStateId:      "d-media",
+				ImportStatePersist: true,
+			},
+			// 3. Apply paused policy with default schedule fields while firmware keeps returning "1,3,5".
 			{
 				Config: providerConfig(srv2) + `
 resource "unifidrive_shared_drive_snapshot_policy" "media" {
@@ -530,7 +559,7 @@ resource "unifidrive_shared_drive_snapshot_policy" "media" {
 					resource.TestCheckResourceAttr("unifidrive_shared_drive_snapshot_policy.media", "first_run_time", "00:00"),
 				),
 			},
-			// Subsequent plan MUST be empty (zero drift, zero plan-vs-apply mismatch)!
+			// 4. Subsequent plan MUST be empty (zero drift, zero plan-vs-apply mismatch)!
 			{
 				Config: providerConfig(srv2) + `
 resource "unifidrive_shared_drive_snapshot_policy" "media" {
@@ -542,5 +571,178 @@ resource "unifidrive_shared_drive_snapshot_policy" "media" {
 				PlanOnly: true,
 			},
 		},
+	})
+	if len(srv2.SnapshotSettingUpdates()) == 0 {
+		t.Fatalf("expected snapshot PUT after import, got 0 (requests since=%d total=%d)", since, len(srv2.Requests()))
+	}
+}
+
+// Stage 3C Surgical Fix #1 & #3:
+//   - Fix #1: If post-apply checkExclusivityProof fails in Create after NAS grants were mutated,
+//     the provider MUST still persist state and private digest so live grants remain tracked.
+//   - Fix #3: Plan-time exclusivity check MUST inspect every known group_id even when another
+//     element/role or members set contains unknown values.
+func TestAccessPolicySurgicalFixesStatePersistenceAndPartialUnknownGroups(t *testing.T) {
+	ctx := context.Background()
+	const aliceID = "66666666-6666-4666-8666-666666666666"
+
+	// Part A (Fix #3): Partial unknown group/member during PlanResourceChange still catches known unresolvable group.
+	t.Run("partial_unknown_groups_still_checked_at_plan_time", func(t *testing.T) {
+		srv := startNAS(t)
+		srv.SetDrives(append(srv.Drives(), testnas.Drive{
+			ID:                  "d-clean",
+			Name:                "clean_share",
+			Type:                "shared",
+			Status:              "active",
+			Quota:               -1,
+			Usage:               1024,
+			NFSIsolated:         testnas.BoolPtr(false),
+			StoragePoolID:       "pool-1",
+			SambaRecycleEnabled: testnas.BoolPtr(false),
+			Security:            "none",
+			Protections:         testnas.Protections{EncryptionStatus: "unencrypted"},
+			ACL:                 &testnas.DriveACLInfo{State: "rbac", Status: "idle"},
+		}))
+		srv.InjectRawBody("/proxy/users/api/v2/user_groups", http.StatusOK,
+			`{"code":1,"codeS":"SUCCESS","msg":"success","data":[{"unique_id":"g-opaque","name":"Opaque"}]}`)
+
+		ps := configuredProtoServer(t, srv)
+		schemaResp, err := ps.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
+		if err != nil {
+			t.Fatalf("GetProviderSchema: %v", err)
+		}
+		polType := schemaResp.ResourceSchemas["unifidrive_shared_drive_access_policy"].ValueType()
+		objT := polType.(tftypes.Object)
+		memberElemType := objT.AttributeTypes["members"].(tftypes.Set).ElementType
+		groupElemType := objT.AttributeTypes["groups"].(tftypes.Set).ElementType
+
+		proposedVal := tftypes.NewValue(polType, map[string]tftypes.Value{
+			"id":                        tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+			"shared_drive_id":           tftypes.NewValue(tftypes.String, "d-clean"),
+			"require_exclusivity_proof": tftypes.NewValue(tftypes.Bool, true),
+			"members": tftypes.NewValue(objT.AttributeTypes["members"], []tftypes.Value{
+				tftypes.NewValue(memberElemType, map[string]tftypes.Value{
+					"user_id": tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+					"role":    tftypes.NewValue(tftypes.String, "viewer"),
+				}),
+			}),
+			"groups": tftypes.NewValue(objT.AttributeTypes["groups"], []tftypes.Value{
+				tftypes.NewValue(groupElemType, map[string]tftypes.Value{
+					"group_id": tftypes.NewValue(tftypes.String, "g-opaque"),
+					"role":     tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+				}),
+				tftypes.NewValue(groupElemType, map[string]tftypes.Value{
+					"group_id": tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+					"role":     tftypes.NewValue(tftypes.String, "viewer"),
+				}),
+			}),
+			"implicit_admin_ids":     tftypes.NewValue(objT.AttributeTypes["implicit_admin_ids"], tftypes.UnknownValue),
+			"nfs_export_clients":     tftypes.NewValue(objT.AttributeTypes["nfs_export_clients"], tftypes.UnknownValue),
+			"public_link_count":      tftypes.NewValue(tftypes.Number, tftypes.UnknownValue),
+			"smb_enabled":            tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+			"time_machine_enabled":   tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+			"exclusivity_verifiable": tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+			"unverifiable_channels":  tftypes.NewValue(objT.AttributeTypes["unverifiable_channels"], tftypes.UnknownValue),
+		})
+
+		since := len(srv.Requests())
+		planResp, err := ps.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+			TypeName:         "unifidrive_shared_drive_access_policy",
+			PriorState:       mustDynamicValue(t, polType, tftypes.NewValue(polType, nil)),
+			ProposedNewState: mustDynamicValue(t, polType, proposedVal),
+			Config:           mustDynamicValue(t, polType, proposedVal),
+		})
+		if err != nil {
+			t.Fatalf("PlanResourceChange: %v", err)
+		}
+		if !diagHasErrorContaining(planResp.Diagnostics, "group:g-opaque:membership_unresolvable") {
+			t.Fatalf("expected plan-time exclusivity failure for known g-opaque despite unknown siblings, got %+v", planResp.Diagnostics)
+		}
+		assertNoMutatingHTTPRequests(t, srv, since)
+	})
+
+	// Part B (Fix #1): Post-create exclusivity failure MUST still persist state and private digest!
+	t.Run("post_create_exclusivity_failure_preserves_state_and_private", func(t *testing.T) {
+		srv := startNAS(t)
+		srv.SetDrives(append(srv.Drives(), testnas.Drive{
+			ID:                  "d-clean",
+			Name:                "clean_share",
+			Type:                "shared",
+			Status:              "active",
+			Quota:               -1,
+			Usage:               1024,
+			NFSIsolated:         testnas.BoolPtr(false),
+			StoragePoolID:       "pool-1",
+			SambaRecycleEnabled: testnas.BoolPtr(false),
+			Security:            "none",
+			Protections:         testnas.Protections{EncryptionStatus: "unencrypted"},
+			ACL:                 &testnas.DriveACLInfo{State: "rbac", Status: "idle"},
+		}))
+		// Flip /v1/groups to 403 AFTER the first read (pre-check passes, post-apply check fails).
+		var groupReads int
+		srv.SetHook(func(method, reqPath string) (int, string, bool) {
+			if method == http.MethodGet && reqPath == "/proxy/drive/api/v1/groups" {
+				groupReads++
+				if groupReads >= 2 {
+					return http.StatusForbidden, `{"err":{"code":"forbidden"}}`, true
+				}
+			}
+			return 0, "", false
+		})
+
+		ps := configuredProtoServer(t, srv)
+		schemaResp, err := ps.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
+		if err != nil {
+			t.Fatalf("GetProviderSchema: %v", err)
+		}
+		polType := schemaResp.ResourceSchemas["unifidrive_shared_drive_access_policy"].ValueType()
+		objT := polType.(tftypes.Object)
+		memberElemType := objT.AttributeTypes["members"].(tftypes.Set).ElementType
+
+		plannedVal := tftypes.NewValue(polType, map[string]tftypes.Value{
+			"id":                        tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+			"shared_drive_id":           tftypes.NewValue(tftypes.String, "d-clean"),
+			"require_exclusivity_proof": tftypes.NewValue(tftypes.Bool, true),
+			"members": tftypes.NewValue(objT.AttributeTypes["members"], []tftypes.Value{
+				tftypes.NewValue(memberElemType, map[string]tftypes.Value{
+					"user_id": tftypes.NewValue(tftypes.String, aliceID),
+					"role":    tftypes.NewValue(tftypes.String, "editor"),
+				}),
+			}),
+			"groups":                 tftypes.NewValue(objT.AttributeTypes["groups"], []tftypes.Value{}),
+			"implicit_admin_ids":     tftypes.NewValue(objT.AttributeTypes["implicit_admin_ids"], tftypes.UnknownValue),
+			"nfs_export_clients":     tftypes.NewValue(objT.AttributeTypes["nfs_export_clients"], tftypes.UnknownValue),
+			"public_link_count":      tftypes.NewValue(tftypes.Number, tftypes.UnknownValue),
+			"smb_enabled":            tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+			"time_machine_enabled":   tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+			"exclusivity_verifiable": tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+			"unverifiable_channels":  tftypes.NewValue(objT.AttributeTypes["unverifiable_channels"], tftypes.UnknownValue),
+		})
+
+		applyResp, err := ps.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+			TypeName:     "unifidrive_shared_drive_access_policy",
+			PriorState:   mustDynamicValue(t, polType, tftypes.NewValue(polType, nil)),
+			PlannedState: mustDynamicValue(t, polType, plannedVal),
+			Config:       mustDynamicValue(t, polType, plannedVal),
+		})
+		if err != nil {
+			t.Fatalf("ApplyResourceChange: %v", err)
+		}
+		if !diagHasErrorContaining(applyResp.Diagnostics, "Exclusivity proof failed") {
+			t.Fatalf("expected post-apply Exclusivity proof failed error, got %+v", applyResp.Diagnostics)
+		}
+		if applyResp.NewState == nil || len(applyResp.NewState.MsgPack) == 0 {
+			t.Fatal("expected NewState to be persisted after NAS mutation even when post-apply exclusivity check failed")
+		}
+		gotState, err := applyResp.NewState.Unmarshal(polType)
+		if err != nil {
+			t.Fatalf("unmarshal NewState: %v", err)
+		}
+		if gotState.IsNull() {
+			t.Fatal("expected non-null persisted NewState so live NAS grants remain tracked")
+		}
+		if len(applyResp.Private) == 0 {
+			t.Fatal("expected private access_policy_digest to be persisted alongside NewState")
+		}
 	})
 }
