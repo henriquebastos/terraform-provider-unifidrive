@@ -240,3 +240,68 @@ func TestRedactJSON(t *testing.T) {
 		t.Fatal("expected error for invalid JSON")
 	}
 }
+
+func TestRedactJSONAppliedStorageProfileDisplayNamePII(t *testing.T) {
+	input := `{
+		"data": [
+			{
+				"id": "44444444-4444-4444-8444-444444444444",
+				"status": "active",
+				"role": "admin",
+				"appliedStorageProfile": {
+					"enable": true,
+					"id": "88888888-8888-4888-8888-888888888888",
+					"name": "Alice Personal Drive",
+					"displayName": "Alice Example",
+					"label": "Alice Home",
+					"quota": -1,
+					"storagePoolId": "11111111-1111-4111-8111-111111111111"
+				},
+				"storageProfile": {
+					"id": "99999999-9999-4999-8999-999999999999",
+					"name": "Bob Private Profile"
+				},
+				"sharedDrive": {
+					"id": "77777777-7777-4777-8777-777777777777",
+					"name": "Shared_Drive_Example",
+					"status": "active"
+				},
+				"pool": {
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "Storage Pool 1"
+				}
+			}
+		]
+	}`
+
+	out, err := RedactJSON([]byte(input))
+	if err != nil {
+		t.Fatalf("RedactJSON: %v", err)
+	}
+	s := string(out)
+
+	for _, pii := range []string{
+		"Alice Personal Drive",
+		"Alice Example",
+		"Alice Home",
+		"Bob Private Profile",
+	} {
+		if strings.Contains(s, pii) {
+			t.Fatalf("storage profile display-name PII %q leaked:\n%s", pii, s)
+		}
+	}
+
+	for _, keep := range []string{
+		`"id": "44444444-4444-4444-8444-444444444444"`,
+		`"id": "88888888-8888-4888-8888-888888888888"`,
+		`"storagePoolId": "11111111-1111-4111-8111-111111111111"`,
+		`"role": "admin"`,
+		`"status": "active"`,
+		`"name": "Shared_Drive_Example"`,
+		`"name": "Storage Pool 1"`,
+	} {
+		if !strings.Contains(s, keep) {
+			t.Fatalf("structural key %q was unexpectedly stripped:\n%s", keep, s)
+		}
+	}
+}

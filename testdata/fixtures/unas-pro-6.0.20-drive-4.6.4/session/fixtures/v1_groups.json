@@ -1,0 +1,18 @@
+{
+  "data": [
+    {
+      "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "name": "Drive Manager",
+      "type": "default",
+      "userIds": [
+        "44444444-4444-4444-8444-444444444444",
+        "55555555-5555-4555-8555-555555555555"
+      ]
+    }
+  ],
+  "err": null,
+  "limit": 0,
+  "offset": 0,
+  "total": 1,
+  "type": "collection"
+}

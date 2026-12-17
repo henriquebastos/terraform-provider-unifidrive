@@ -1,0 +1,67 @@
+{
+  "data": {
+    "personal": [
+      {
+        "coverageSize": 0,
+        "deletionCount": 0,
+        "lastSnapshotTime": null,
+        "lockedCount": 0,
+        "maxCount": 0,
+        "nextSnapshotTime": null,
+        "paused": false,
+        "restoreTriggerDisabled": false,
+        "restoringDrive": false,
+        "schedule": {
+          "enable": false,
+          "firstRunTime": "",
+          "interval": 0,
+          "lastRunTime": "",
+          "monthdays": "",
+          "weekdays": ""
+        },
+        "settingId": null,
+        "storageProfile": {
+          "enable": true,
+          "id": "88888888-8888-4888-8888-888888888888"
+        },
+        "totalCount": 0,
+        "user": {
+          "firstName": "[REDACTED]",
+          "id": "44444444-4444-4444-8444-444444444444",
+          "lastName": "[REDACTED]",
+          "username": "[REDACTED]"
+        }
+      }
+    ],
+    "shared": [
+      {
+        "coverageSize": 0,
+        "deletionCount": 0,
+        "lastSnapshotTime": null,
+        "lockedCount": 0,
+        "maxCount": 0,
+        "nextSnapshotTime": null,
+        "paused": false,
+        "restoreTriggerDisabled": false,
+        "restoringDrive": false,
+        "schedule": {
+          "enable": false,
+          "firstRunTime": "",
+          "interval": 0,
+          "lastRunTime": "",
+          "monthdays": "",
+          "weekdays": ""
+        },
+        "settingId": null,
+        "sharedDrive": {
+          "id": "77777777-7777-4777-8777-777777777777",
+          "name": "Shared_Drive_Example",
+          "status": "active"
+        },
+        "totalCount": 0
+      }
+    ]
+  },
+  "err": null,
+  "type": "single"
+}

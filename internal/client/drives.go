@@ -5,35 +5,128 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
 )
 
+const (
+	siBytesPerGB int64 = 1_000_000_000
+
+	SecurityNone       = "none"
+	SecurityEncryption = "encryption"
+
+	batchOperationPath = "/systems/storage/shared/batch-operation"
+)
+
+// DriveMember represents a direct user RBAC entry on a shared drive.
+type DriveMember struct {
+	ID   string `json:"id"`
+	Role string `json:"role"`
+}
+
+// DriveGroup represents a direct group RBAC entry on a shared drive.
+type DriveGroup struct {
+	ID   string `json:"id"`
+	Role string `json:"role"`
+}
+
+// DriveACLInfo mirrors the acl metadata returned on GET /v1/drives and
+// GET /v2/drives/:driveId.
+type DriveACLInfo struct {
+	State  string `json:"state,omitempty"`  // e.g. "rbac" or "acl"
+	Status string `json:"status,omitempty"` // e.g. "idle"
+}
+
+// SnapshotSchedule mirrors the schedule object returned in GET /v1/shared and
+// GET /v1/systems/snapshot, and sent in PUT /v1/snapshot-settings/shared/:name.
+type SnapshotSchedule struct {
+	Enable       bool   `json:"enable"`
+	Weekdays     string `json:"weekdays"`
+	Monthdays    string `json:"monthdays"`
+	FirstRunTime string `json:"firstRunTime"`
+	LastRunTime  string `json:"lastRunTime"`
+	Interval     int    `json:"interval"`
+}
+
+// DriveSnapshotSummary mirrors the snapshot summary object returned on
+// GET /v1/shared and GET /v1/systems/snapshot.
+type DriveSnapshotSummary struct {
+	SettingID              *string          `json:"settingId,omitempty"`
+	TotalCount             int              `json:"totalCount"`
+	LockedCount            int              `json:"lockedCount,omitempty"`
+	MaxCount               int              `json:"maxCount"`
+	DeletionCount          int              `json:"deletionCount,omitempty"`
+	CoverageSize           int64            `json:"coverageSize,omitempty"`
+	LastSnapshotTime       *string          `json:"lastSnapshotTime,omitempty"`
+	NextSnapshotTime       *string          `json:"nextSnapshotTime,omitempty"`
+	Paused                 bool             `json:"paused"`
+	RestoreTriggerDisabled bool             `json:"restoreTriggerDisabled,omitempty"`
+	RestoringDrive         bool             `json:"restoringDrive,omitempty"`
+	Schedule               SnapshotSchedule `json:"schedule"`
+}
+
 // Drive is a UniFi Drive shared or personal drive.
 //
-// Fields as returned by GET /drives on a real NAS. Only the ones useful to
-// infrastructure as code are kept.
+// Fields combine the hardware-verified GET /v1/drives and GET /v1/shared
+// schemas on UNAS Pro (UniFi OS 6.0.20 / Drive 4.6.4).
 type Drive struct {
 	ID     string `json:"id"`
 	Name   string `json:"name"`
 	Type   string `json:"type,omitempty"`   // "shared" or "personal"
 	Status string `json:"status,omitempty"` // "active"...
-	Quota  int64  `json:"quota,omitempty"`
+	Quota  int64  `json:"quota,omitempty"`  // integer SI GB or -1 (unlimited)
+	Usage  int64  `json:"usage,omitempty"`  // current usage in bytes
 	// NFSIsolated: NFS "Isolated" mode. PERMANENT on the NAS: it cannot be
 	// turned off again. This client never writes it. Absent (nil) on a
 	// personal drive: such a drive is never offered to NFS.
 	NFSIsolated *bool       `json:"nfsIsolated,omitempty"`
 	Protections Protections `json:"protections"`
-	// Storage pool settings, copied from an existing shared drive on
-	// creation (string values as returned by a real NAS).
-	StoragePoolID    string `json:"storagePoolId,omitempty"`
-	DataSync         string `json:"dataSync,omitempty"`
-	RecordSize       string `json:"recordSize,omitempty"`
-	CompressionLevel string `json:"compressionLevel,omitempty"`
-	Deduplication    string `json:"deduplication,omitempty"`
+	// Storage pool settings, copied from an existing shared drive on legacy
+	// creation fallback (string values as returned by a real NAS).
+	StoragePoolID       string                `json:"storagePoolId,omitempty"`
+	DataSync            string                `json:"dataSync,omitempty"`
+	RecordSize          string                `json:"recordSize,omitempty"`
+	CompressionLevel    string                `json:"compressionLevel,omitempty"`
+	Deduplication       string                `json:"deduplication,omitempty"`
+	Members             []DriveMember         `json:"members,omitempty"`
+	Groups              []DriveGroup          `json:"groups,omitempty"`
+	MemberCount         int                   `json:"memberCount,omitempty"`
+	Role                string                `json:"role,omitempty"`
+	SambaRecycleEnabled *bool                 `json:"sambaRecycleEnabled,omitempty"`
+	SambaRecycleStatus  string                `json:"sambaRecycleStatus,omitempty"`
+	Security            string                `json:"security,omitempty"`
+	EncryptionStatus    string                `json:"encryptionStatus,omitempty"`
+	EncryptionMigrating *bool                 `json:"encryptionMigrating,omitempty"`
+	ACL                 *DriveACLInfo         `json:"acl,omitempty"`
+	Snapshot            *DriveSnapshotSummary `json:"snapshot,omitempty"`
+}
+
+// EffectiveEncryptionStatus returns the normalized encryption status across
+// both GET /v1/drives (protections.encryptionStatus) and GET /v1/shared
+// (top-level encryptionStatus).
+func (d Drive) EffectiveEncryptionStatus() string {
+	if s := strings.TrimSpace(d.Protections.EncryptionStatus); s != "" {
+		return s
+	}
+	return strings.TrimSpace(d.EncryptionStatus)
+}
+
+// EffectiveSecurity returns the canonical security mode ("none" or
+// "encryption") consistently across GET /v1/drives (which omits security) and
+// GET /v1/shared (which includes security).
+func (d Drive) EffectiveSecurity() string {
+	if s := strings.TrimSpace(d.Security); s != "" {
+		return s
+	}
+	if strings.EqualFold(d.EffectiveEncryptionStatus(), "encrypted") {
+		return SecurityEncryption
+	}
+	return SecurityNone
 }
 
 // Protections: encryption, snapshots, remote backup.
@@ -69,7 +162,8 @@ func (c *Client) ListDrives(ctx context.Context) ([]Drive, error) {
 		}
 	}
 	seenIDs := make(map[string]bool, len(r.Drives))
-	for _, d := range r.Drives {
+	for i := range r.Drives {
+		d := &r.Drives[i]
 		if strings.TrimSpace(d.ID) == "" {
 			return nil, &Error{
 				Kind:    KindContractDrift,
@@ -88,9 +182,276 @@ func (c *Client) ListDrives(ctx context.Context) ([]Drive, error) {
 				Path:    "/drives",
 			}
 		}
+		if d.Usage < 0 {
+			return nil, &Error{
+				Kind:    KindContractDrift,
+				Status:  http.StatusOK,
+				Code:    "invalid_inventory",
+				Message: fmt.Sprintf("drive %q reported negative usage %d: read rejected", d.ID, d.Usage),
+				Path:    "/drives",
+			}
+		}
 		seenIDs[d.ID] = true
+		normalizeDriveEncryptionFields(d)
 	}
 	return r.Drives, nil
+}
+
+// ListSharedDrives returns all shared drives from GET /proxy/drive/api/v1/shared
+// (enveloped collection {data:[...]}), carrying Drive 4.6.4 rich fields
+// (members, groups, quota, usage, sambaRecycleEnabled, security, snapshot,
+// encryptionStatus, encryptionMigrating, nfsIsolated, storagePoolId).
+func (c *Client) ListSharedDrives(ctx context.Context) ([]Drive, error) {
+	var raw []*Drive
+	if err := c.callV1(ctx, http.MethodGet, "/shared", nil, &raw); err != nil {
+		return nil, err
+	}
+	if raw == nil {
+		return nil, &Error{
+			Kind:    KindContractDrift,
+			Status:  http.StatusOK,
+			Code:    "invalid_shared_inventory",
+			Message: "response without shared drives: read rejected",
+			Path:    "/shared",
+		}
+	}
+	out := make([]Drive, 0, len(raw))
+	seenIDs := make(map[string]bool, len(raw))
+	for _, dp := range raw {
+		if dp == nil {
+			return nil, &Error{
+				Kind:    KindContractDrift,
+				Status:  http.StatusOK,
+				Code:    "invalid_shared_inventory",
+				Message: "shared drive inventory contains null entry: read rejected",
+				Path:    "/shared",
+			}
+		}
+		d := *dp
+		if strings.TrimSpace(d.ID) == "" {
+			return nil, &Error{
+				Kind:    KindContractDrift,
+				Status:  http.StatusOK,
+				Code:    "invalid_shared_inventory",
+				Message: "shared drive entry has empty id: read rejected",
+				Path:    "/shared",
+			}
+		}
+		if seenIDs[d.ID] {
+			return nil, &Error{
+				Kind:    KindContractDrift,
+				Status:  http.StatusOK,
+				Code:    "invalid_shared_inventory",
+				Message: fmt.Sprintf("duplicate shared drive id %q in inventory: read rejected", d.ID),
+				Path:    "/shared",
+			}
+		}
+		if d.Usage < 0 {
+			return nil, &Error{
+				Kind:    KindContractDrift,
+				Status:  http.StatusOK,
+				Code:    "invalid_shared_inventory",
+				Message: fmt.Sprintf("shared drive %q reported negative usage %d: read rejected", d.ID, d.Usage),
+				Path:    "/shared",
+			}
+		}
+		for _, m := range d.Members {
+			if strings.TrimSpace(m.ID) == "" {
+				return nil, &Error{
+					Kind:    KindContractDrift,
+					Status:  http.StatusOK,
+					Code:    "invalid_shared_inventory",
+					Message: fmt.Sprintf("shared drive %q contains member with empty id: read rejected", d.ID),
+					Path:    "/shared",
+				}
+			}
+		}
+		for _, g := range d.Groups {
+			if strings.TrimSpace(g.ID) == "" {
+				return nil, &Error{
+					Kind:    KindContractDrift,
+					Status:  http.StatusOK,
+					Code:    "invalid_shared_inventory",
+					Message: fmt.Sprintf("shared drive %q contains group with empty id: read rejected", d.ID),
+					Path:    "/shared",
+				}
+			}
+		}
+		if d.Type == "" {
+			d.Type = "shared"
+		}
+		if d.Members == nil {
+			d.Members = []DriveMember{}
+		}
+		if d.Groups == nil {
+			d.Groups = []DriveGroup{}
+		}
+		normalizeDriveEncryptionFields(&d)
+		if d.Protections.SnapshotEnabled == nil && d.Snapshot != nil {
+			enabled := d.Snapshot.SettingID != nil || d.Snapshot.MaxCount > 0 || d.Snapshot.Schedule.Enable
+			d.Protections.SnapshotEnabled = &enabled
+		}
+		seenIDs[d.ID] = true
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+func normalizeDriveEncryptionFields(d *Drive) {
+	if d.Protections.EncryptionStatus == "" && d.EncryptionStatus != "" {
+		d.Protections.EncryptionStatus = d.EncryptionStatus
+	} else if d.EncryptionStatus == "" && d.Protections.EncryptionStatus != "" {
+		d.EncryptionStatus = d.Protections.EncryptionStatus
+	}
+}
+
+func mergeDriveWithShared(base, shared Drive) Drive {
+	out := base
+	out.Type = "shared"
+	if shared.Name != "" {
+		out.Name = shared.Name
+	}
+	if shared.Status != "" {
+		out.Status = shared.Status
+	}
+	if shared.StoragePoolID != "" {
+		out.StoragePoolID = shared.StoragePoolID
+	}
+	if shared.Quota != 0 {
+		out.Quota = shared.Quota
+	}
+	if shared.Usage != 0 || out.Usage == 0 {
+		out.Usage = shared.Usage
+	}
+	if shared.NFSIsolated != nil {
+		v := *shared.NFSIsolated
+		out.NFSIsolated = &v
+	}
+	if shared.SambaRecycleEnabled != nil {
+		v := *shared.SambaRecycleEnabled
+		out.SambaRecycleEnabled = &v
+	}
+	if shared.SambaRecycleStatus != "" {
+		out.SambaRecycleStatus = shared.SambaRecycleStatus
+	}
+	if shared.Security != "" {
+		out.Security = shared.Security
+	}
+	if shared.EncryptionStatus != "" {
+		out.EncryptionStatus = shared.EncryptionStatus
+		out.Protections.EncryptionStatus = shared.EncryptionStatus
+	}
+	if shared.EncryptionMigrating != nil {
+		v := *shared.EncryptionMigrating
+		out.EncryptionMigrating = &v
+	}
+	if shared.Snapshot != nil {
+		snapCopy := *shared.Snapshot
+		out.Snapshot = &snapCopy
+	}
+	out.Members = append([]DriveMember{}, shared.Members...)
+	out.Groups = append([]DriveGroup{}, shared.Groups...)
+	normalizeDriveEncryptionFields(&out)
+	return out
+}
+
+// SharedDriveByID returns the enriched shared drive matching id by combining
+// GET /v1/drives and GET /v1/shared.
+func (c *Client) SharedDriveByID(ctx context.Context, id string) (Drive, error) {
+	return c.LookupSharedDriveByID(ctx, id, "")
+}
+
+// LookupSharedDriveByID combines GET /v1/drives and GET /v1/shared for a
+// single shared drive ID. If absent and expectedName matches another drive
+// case-insensitively, returns KindIdentityMismatch with ConflictingID.
+func (c *Client) LookupSharedDriveByID(ctx context.Context, id, expectedName string) (Drive, error) {
+	d, _, err := c.lookupSharedDriveWithInventory(ctx, id, expectedName)
+	return d, err
+}
+
+func (c *Client) lookupSharedDriveWithInventory(ctx context.Context, id, expectedName string) (Drive, []Drive, error) {
+	allDrives, err := c.ListDrives(ctx)
+	if err != nil {
+		return Drive{}, nil, err
+	}
+	sharedDrives, err := c.ListSharedDrives(ctx)
+	if err != nil {
+		return Drive{}, nil, err
+	}
+
+	var fromAll *Drive
+	for i := range allDrives {
+		if allDrives[i].ID == id {
+			fromAll = &allDrives[i]
+			break
+		}
+	}
+	var fromShared *Drive
+	for i := range sharedDrives {
+		if sharedDrives[i].ID == id {
+			fromShared = &sharedDrives[i]
+			break
+		}
+	}
+
+	if fromAll != nil && fromAll.Type != "shared" && fromShared == nil {
+		return Drive{}, allDrives, &Error{
+			Kind:    KindUnsupported,
+			Code:    "not_shared",
+			Path:    "/shared",
+			Message: fmt.Sprintf("%s is not a shared drive (type %q)", id, fromAll.Type),
+		}
+	}
+	if fromAll != nil && fromShared != nil {
+		return mergeDriveWithShared(*fromAll, *fromShared), allDrives, nil
+	}
+	if fromShared != nil {
+		return *fromShared, allDrives, nil
+	}
+	if fromAll != nil {
+		return Drive{}, allDrives, &Error{
+			Kind:    KindContractDrift,
+			Status:  http.StatusOK,
+			Code:    "shared_inventory_mismatch",
+			Path:    "/shared",
+			Message: fmt.Sprintf("shared drive %q present in /drives but missing from /shared inventory", id),
+		}
+	}
+
+	if expectedName != "" {
+		for _, other := range allDrives {
+			if strings.EqualFold(other.Name, expectedName) {
+				return Drive{}, allDrives, &Error{
+					Kind:          KindIdentityMismatch,
+					Code:          "identity_mismatch",
+					Path:          "/shared",
+					ConflictingID: other.ID,
+					Message:       fmt.Sprintf("drive id %q not found, but another drive named %q exists with id %q", id, other.Name, other.ID),
+					Detail:        fmt.Sprintf("Remove the stale state entry (`tofu state rm` or a `removed` block) or import drive %q.", other.ID),
+				}
+			}
+		}
+		for _, other := range sharedDrives {
+			if strings.EqualFold(other.Name, expectedName) {
+				return Drive{}, allDrives, &Error{
+					Kind:          KindIdentityMismatch,
+					Code:          "identity_mismatch",
+					Path:          "/shared",
+					ConflictingID: other.ID,
+					Message:       fmt.Sprintf("drive id %q not found, but another drive named %q exists with id %q", id, other.Name, other.ID),
+					Detail:        fmt.Sprintf("Remove the stale state entry (`tofu state rm` or a `removed` block) or import drive %q.", other.ID),
+				}
+			}
+		}
+	}
+
+	return Drive{}, allDrives, &Error{
+		Kind:    KindNotFound,
+		Code:    "not_found",
+		Path:    "/shared",
+		Message: fmt.Sprintf("shared drive id %q not found", id),
+		Cause:   ErrDriveNotFound,
+	}
 }
 
 // GetBlacklist fetches the list of OS/service-reserved share names from
@@ -555,22 +916,50 @@ func (c *Client) RenameSharedDriveWithOptions(ctx context.Context, id, newName, 
 	return nil
 }
 
-// createBody: ALLOW LIST of the POST /shared body, as sent by the creation
-// screen of the Drive web UI. No encryption, no quota (-1 = pool size), no
-// member or group, no WORM.
+// createBody: ALLOW LIST of the POST /shared body verified against Drive 4.6.4.
 type createBody struct {
-	Name                string   `json:"name"`
-	StoragePoolID       string   `json:"storagePoolId"`
-	Quota               int64    `json:"quota"`
-	Members             []string `json:"members"`
-	Groups              []string `json:"groups"`
-	Security            string   `json:"security"`
-	DataSync            string   `json:"dataSync,omitempty"`
-	RecordSize          string   `json:"recordSize,omitempty"`
-	CompressionLevel    string   `json:"compressionLevel,omitempty"`
-	Deduplication       string   `json:"deduplication,omitempty"`
-	SambaRecycleEnabled bool     `json:"sambaRecycleEnabled"`
-	IsDuplicate         bool     `json:"isDuplicate"`
+	Name                string        `json:"name"`
+	StoragePoolID       string        `json:"storagePoolId"`
+	Quota               int64         `json:"quota"`
+	Members             []DriveMember `json:"members"`
+	Groups              []DriveGroup  `json:"groups"`
+	Security            string        `json:"security"`
+	DataSync            string        `json:"dataSync,omitempty"`
+	RecordSize          string        `json:"recordSize,omitempty"`
+	CompressionLevel    string        `json:"compressionLevel,omitempty"`
+	Deduplication       string        `json:"deduplication,omitempty"`
+	SambaRecycleEnabled bool          `json:"sambaRecycleEnabled"`
+	IsDuplicate         bool          `json:"isDuplicate"`
+}
+
+// CreateSharedDriveOptions configures atomic Drive 4.6.4 shared drive creation
+// via POST /proxy/drive/api/v1/shared.
+type CreateSharedDriveOptions struct {
+	Name          string
+	StoragePoolID string
+	// QuotaGB is an explicit SI gigabyte limit (> 0) or -1 for unlimited.
+	QuotaGB int64
+	// Members and Groups are applied atomically on POST /v1/shared.
+	Members []DriveMember
+	Groups  []DriveGroup
+	// Security must be "", "none", or "encryption".
+	Security string
+	// EncryptionPoolPassword is required when Security == "encryption". It is
+	// exchanged in-memory for a short-lived pool Bearer token and never logged,
+	// stored, or returned.
+	EncryptionPoolPassword string
+	SambaRecycleEnabled    bool
+}
+
+// UpdateSharedDriveOptions configures guarded Drive 4.6.4 shared drive updates
+// via PATCH /proxy/drive/api/v1/shared/<current.Name>. Only non-nil changed
+// fields are sent. Implicit encryption transitions are not supported.
+type UpdateSharedDriveOptions struct {
+	Name                *string
+	QuotaGB             *int64
+	AllowBelowUsage     bool
+	SambaRecycleEnabled *bool
+	ExpectedDigest      string
 }
 
 // PlanCreateSharedDrive checks that a shared drive can be created, without
@@ -743,21 +1132,124 @@ func (c *Client) checkLiveBlacklist(ctx context.Context, name, actionPath string
 	return nil
 }
 
-// CreateSharedDrive creates an empty shared drive under createDriveMu, then
-// reads it back and verifies the created drive's ID is new, on the selected
-// pool, and unique. Route used by the web UI: POST /api/v1/shared.
-//
-// If POST /shared fails with a confirmed pre-execution auth rejection (401 or
-// 403 ErrCSRF), CreateSharedDrive refreshes the session and re-runs the full
-// guarded live-read + plan + write under createDriveMu.
-//
-// If POST /shared fails with an ambiguous transport/timeout/5xx/EOF error
-// (never 4xx, including 429), CreateSharedDrive performs ONE reconciliation
-// ListDrives call: if a new shared drive matching name and pool now exists, it
-// returns *Error{Kind: KindAmbiguousWrite, CreatedID: d.ID} with import
-// guidance; if the reconciliation read itself fails, it returns
-// *Error{Kind: KindAmbiguousWrite} to preserve the unknown write outcome.
+// CreateSharedDrive creates an empty unencrypted shared drive with unlimited
+// quota under createDriveMu. It is a backward-compatible wrapper around
+// CreateSharedDriveWithOptions.
 func (c *Client) CreateSharedDrive(ctx context.Context, name, pool string) (Drive, error) {
+	return c.CreateSharedDriveWithOptions(ctx, CreateSharedDriveOptions{
+		Name:          name,
+		StoragePoolID: pool,
+		QuotaGB:       -1,
+		Security:      SecurityNone,
+	})
+}
+
+func validateQuotaGB(quotaGB int64, path string) error {
+	if quotaGB == -1 {
+		return nil
+	}
+	if quotaGB <= 0 {
+		return &Error{
+			Kind:    KindUnsupported,
+			Code:    "invalid_quota",
+			Path:    path,
+			Message: fmt.Sprintf("quota_gb must be -1 (unlimited) or a positive SI GB integer, got %d", quotaGB),
+		}
+	}
+	if quotaGB > math.MaxInt64/siBytesPerGB {
+		return &Error{
+			Kind:    KindUnsupported,
+			Code:    "invalid_quota",
+			Path:    path,
+			Message: fmt.Sprintf("quota_gb %d exceeds supported byte range", quotaGB),
+		}
+	}
+	return nil
+}
+
+func validateCreateOptions(opts CreateSharedDriveOptions) (security string, members []DriveMember, groups []DriveGroup, err error) {
+	if err := ValidateSharedDriveName(opts.Name); err != nil {
+		return "", nil, nil, err
+	}
+	if err := validateQuotaGB(opts.QuotaGB, "/shared"); err != nil {
+		return "", nil, nil, err
+	}
+	members, err = canonicalizeDriveMembers(opts.Members, "/shared")
+	if err != nil {
+		return "", nil, nil, err
+	}
+	groups, err = canonicalizeDriveGroups(opts.Groups, "/shared")
+	if err != nil {
+		return "", nil, nil, err
+	}
+	security = opts.Security
+	if security == "" {
+		security = SecurityNone
+	}
+	switch security {
+	case SecurityNone:
+	case SecurityEncryption:
+		if opts.EncryptionPoolPassword == "" {
+			return "", nil, nil, &Error{
+				Kind:    KindUnsupported,
+				Code:    "missing_encryption_password",
+				Path:    "/shared",
+				Message: "encryption pool password is required when creating an encrypted shared drive",
+			}
+		}
+	default:
+		return "", nil, nil, &Error{
+			Kind:    KindUnsupported,
+			Code:    "invalid_security",
+			Path:    "/shared",
+			Message: fmt.Sprintf("security must be %q or %q, got %q", SecurityNone, SecurityEncryption, opts.Security),
+		}
+	}
+	return security, members, groups, nil
+}
+
+func (c *Client) authenticateEncryptionPool(ctx context.Context, poolID, password string) (string, error) {
+	authPath := "/encryption/storage/pools/" + url.PathEscape(poolID) + "/auth"
+	var resp struct {
+		AccessToken string `json:"accessToken"`
+	}
+	if err := c.callV1(ctx, http.MethodPost, authPath, map[string]string{"password": password}, &resp); err != nil {
+		var ce *Error
+		if errors.As(err, &ce) && (ce.Status == http.StatusUnauthorized || ce.Status == http.StatusForbidden) && !strings.EqualFold(ce.Code, "ErrCSRF") {
+			return "", &Error{
+				Kind:    KindAuthFailed,
+				Status:  ce.Status,
+				Code:    "encryption_pool_auth_failed",
+				Path:    authPath,
+				Message: "storage pool encryption authentication rejected by NAS",
+			}
+		}
+		return "", err
+	}
+	if strings.TrimSpace(resp.AccessToken) == "" {
+		return "", &Error{
+			Kind:    KindContractDrift,
+			Status:  http.StatusOK,
+			Code:    "missing_encryption_token",
+			Path:    authPath,
+			Message: "encryption pool auth response missing accessToken",
+		}
+	}
+	return resp.AccessToken, nil
+}
+
+// CreateSharedDriveWithOptions creates a shared drive atomically under
+// createDriveMu using Drive 4.6.4's POST /proxy/drive/api/v1/shared payload.
+//
+// When opts.Security == "encryption", it exchanges opts.EncryptionPoolPassword
+// in-memory via POST /proxy/drive/api/v1/encryption/storage/pools/<poolId>/auth
+// and sends Authorization: Bearer <accessToken> ONLY on POST /v1/shared.
+func (c *Client) CreateSharedDriveWithOptions(ctx context.Context, opts CreateSharedDriveOptions) (Drive, error) {
+	security, members, groups, err := validateCreateOptions(opts)
+	if err != nil {
+		return Drive{}, err
+	}
+
 	c.createDriveMu.Lock()
 	defer c.createDriveMu.Unlock()
 
@@ -779,12 +1271,12 @@ func (c *Client) CreateSharedDrive(ctx context.Context, name, pool string) (Driv
 			return Drive{}, storageErr
 		}
 
-		chosenPool, template, err := PlanCreateSharedDriveWithPools(ds, pools, name, pool)
+		chosenPool, template, err := PlanCreateSharedDriveWithPools(ds, pools, opts.Name, opts.StoragePoolID)
 		if err != nil {
 			return Drive{}, err
 		}
 		seenGen := c.currentSessionGen()
-		if blErr := c.checkLiveBlacklist(ctx, name, "/shared"); blErr != nil {
+		if blErr := c.checkLiveBlacklist(ctx, opts.Name, "/shared"); blErr != nil {
 			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(blErr) {
 				if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
 					return Drive{}, loginErr
@@ -793,20 +1285,46 @@ func (c *Client) CreateSharedDrive(ctx context.Context, name, pool string) (Driv
 			}
 			return Drive{}, blErr
 		}
-		body := createBody{
-			Name: name, StoragePoolID: chosenPool, Quota: -1,
-			Members: []string{}, Groups: []string{}, Security: "none",
-			DataSync: template.DataSync, RecordSize: template.RecordSize,
-			CompressionLevel: template.CompressionLevel, Deduplication: template.Deduplication,
+
+		var headers map[string]string
+		if security == SecurityEncryption {
+			accessToken, encErr := c.authenticateEncryptionPool(ctx, chosenPool, opts.EncryptionPoolPassword)
+			if encErr != nil {
+				var ce *Error
+				if attempt+1 < maxGuardedAuthAttempts && errors.As(encErr, &ce) && ce.Status == http.StatusForbidden && strings.EqualFold(ce.Code, "ErrCSRF") {
+					if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
+						return Drive{}, loginErr
+					}
+					continue
+				}
+				return Drive{}, encErr
+			}
+			headers = map[string]string{"Authorization": "Bearer " + accessToken}
 		}
-		if err := c.call(ctx, http.MethodPost, "/shared", body, nil); err != nil {
-			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(err) {
+
+		body := createBody{
+			Name:                opts.Name,
+			StoragePoolID:       chosenPool,
+			Quota:               opts.QuotaGB,
+			Members:             members,
+			Groups:              groups,
+			Security:            security,
+			DataSync:            template.DataSync,
+			RecordSize:          template.RecordSize,
+			CompressionLevel:    template.CompressionLevel,
+			Deduplication:       template.Deduplication,
+			SambaRecycleEnabled: opts.SambaRecycleEnabled,
+		}
+		postErr := c.callV1WithHeaders(ctx, http.MethodPost, "/shared", headers, body, nil)
+		headers = nil
+		if postErr != nil {
+			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(postErr) {
 				if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
 					return Drive{}, loginErr
 				}
 				continue
 			}
-			if isAmbiguousWriteError(err) {
+			if isAmbiguousWriteError(postErr) {
 				checkCtx := ctx
 				var cancel context.CancelFunc
 				if ctx.Err() != nil {
@@ -819,12 +1337,12 @@ func (c *Client) CreateSharedDrive(ctx context.Context, name, pool string) (Driv
 						Kind:    KindAmbiguousWrite,
 						Code:    "ambiguous_write_unverified",
 						Path:    "/shared",
-						Message: fmt.Sprintf("POST /shared for %q failed ambiguously and reconciling NAS inventory also failed", name),
+						Message: fmt.Sprintf("POST /shared for %q failed ambiguously and reconciling NAS inventory also failed", opts.Name),
 						Detail:  "Inspect the NAS before retrying creation to avoid creating a duplicate drive.",
-						Cause:   errors.Join(err, listErr),
+						Cause:   errors.Join(postErr, listErr),
 					}
 				}
-				created, found, matchErr := matchCreatedDrive(after, preflightIDs, name, chosenPool)
+				created, found, matchErr := matchCreatedDrive(after, preflightIDs, opts.Name, chosenPool)
 				if matchErr != nil {
 					return Drive{}, matchErr
 				}
@@ -836,11 +1354,11 @@ func (c *Client) CreateSharedDrive(ctx context.Context, name, pool string) (Driv
 						CreatedID: created.ID,
 						Message:   fmt.Sprintf("shared drive %q was created (id %s) despite an ambiguous POST /shared error", created.Name, created.ID),
 						Detail:    fmt.Sprintf("Do not retry creation; import the created drive with id %q.", created.ID),
-						Cause:     err,
+						Cause:     postErr,
 					}
 				}
 			}
-			return Drive{}, err
+			return Drive{}, postErr
 		}
 
 		after, err := c.ListDrives(ctx)
@@ -849,25 +1367,398 @@ func (c *Client) CreateSharedDrive(ctx context.Context, name, pool string) (Driv
 				Kind:    KindAmbiguousWrite,
 				Code:    "readback_failed",
 				Path:    "/shared",
-				Message: fmt.Sprintf("shared drive %q created, but reading it back failed", name),
+				Message: fmt.Sprintf("shared drive %q created, but reading it back failed", opts.Name),
 				Cause:   err,
 			}
 		}
-		created, found, matchErr := matchCreatedDrive(after, preflightIDs, name, chosenPool)
+		created, found, matchErr := matchCreatedDrive(after, preflightIDs, opts.Name, chosenPool)
 		if matchErr != nil {
 			return Drive{}, matchErr
 		}
-		if found {
-			return created, nil
+		if !found {
+			return Drive{}, &Error{
+				Kind:    KindContractDrift,
+				Code:    "readback_missing",
+				Path:    "/shared",
+				Message: fmt.Sprintf("shared drive %q created on pool %q but not found as a new drive when reading it back", opts.Name, chosenPool),
+			}
 		}
-		return Drive{}, &Error{
-			Kind:    KindContractDrift,
-			Code:    "readback_missing",
-			Path:    "/shared",
-			Message: fmt.Sprintf("shared drive %q created on pool %q but not found as a new drive when reading it back", name, chosenPool),
+		if sharedAfter, sharedErr := c.ListSharedDrives(ctx); sharedErr == nil {
+			for _, sd := range sharedAfter {
+				if sd.ID == created.ID {
+					created = mergeDriveWithShared(created, sd)
+					break
+				}
+			}
+		} else if !IsMissingRouteError(sharedErr, "/shared", apiV1Prefix+"/shared") {
+			return Drive{}, &Error{
+				Kind:      KindAmbiguousWrite,
+				Code:      "readback_failed",
+				Path:      "/shared",
+				CreatedID: created.ID,
+				Message:   fmt.Sprintf("shared drive %q created (id %s), but enriching shared drive state failed", opts.Name, created.ID),
+				Cause:     sharedErr,
+			}
 		}
+		return created, nil
 	}
 	return Drive{}, nil
+}
+
+// UpdateSharedDrive updates mutable local properties of a shared drive
+// (name, quota, sambaRecycleEnabled) under driveMu(id) using Drive 4.6.4's
+// PATCH /proxy/drive/api/v1/shared/<current.Name>.
+//
+// Only changed fields are sent. Lowering quota below current.Usage is rejected
+// with KindPreconditionFailed unless opts.AllowBelowUsage is true.
+func (c *Client) UpdateSharedDrive(ctx context.Context, id string, opts UpdateSharedDriveOptions) (Drive, error) {
+	if strings.TrimSpace(id) == "" {
+		return Drive{}, &Error{
+			Kind:    KindUnsupported,
+			Code:    "invalid_drive_id",
+			Path:    "/shared",
+			Message: "drive id must be non-empty",
+		}
+	}
+	if opts.Name != nil {
+		if err := ValidateSharedDriveName(*opts.Name); err != nil {
+			return Drive{}, err
+		}
+	}
+	if opts.QuotaGB != nil {
+		if err := validateQuotaGB(*opts.QuotaGB, "/shared"); err != nil {
+			return Drive{}, err
+		}
+	}
+
+	mu := c.driveMu(id)
+	mu.Lock()
+	defer mu.Unlock()
+
+	const maxGuardedAuthAttempts = 4
+	for attempt := 0; attempt < maxGuardedAuthAttempts; attempt++ {
+		current, allDrives, err := c.lookupSharedDriveWithInventory(ctx, id, "")
+		if err != nil {
+			return Drive{}, err
+		}
+		if opts.ExpectedDigest != "" {
+			actual := DriveDigest(current)
+			if actual != opts.ExpectedDigest {
+				return Drive{}, &Error{
+					Kind:    KindPreconditionFailed,
+					Code:    "precondition_failed",
+					Path:    "/shared/" + url.PathEscape(current.Name),
+					Message: fmt.Sprintf("drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", current.Name, id, opts.ExpectedDigest, actual),
+					Detail:  "Re-run plan to refresh state before applying.",
+				}
+			}
+		}
+
+		patch := make(map[string]any)
+		renaming := opts.Name != nil && *opts.Name != current.Name
+		if renaming {
+			for _, d := range allDrives {
+				if d.ID != id && strings.EqualFold(d.Name, *opts.Name) {
+					return Drive{}, &Error{
+						Kind:          KindConflict,
+						Code:          "already_exists",
+						Path:          "/shared",
+						ConflictingID: d.ID,
+						Message:       fmt.Sprintf("a drive named %q already exists", d.Name),
+					}
+				}
+			}
+			patch["name"] = *opts.Name
+		}
+
+		if opts.QuotaGB != nil && *opts.QuotaGB != current.Quota {
+			if *opts.QuotaGB > 0 {
+				quotaBytes := *opts.QuotaGB * siBytesPerGB
+				if quotaBytes < current.Usage && !opts.AllowBelowUsage {
+					return Drive{}, &Error{
+						Kind:    KindPreconditionFailed,
+						Code:    "quota_below_usage",
+						Path:    "/shared/" + url.PathEscape(current.Name),
+						Message: fmt.Sprintf("requested quota %d GB (%d bytes) is below current drive usage (%d bytes) on %q", *opts.QuotaGB, quotaBytes, current.Usage, current.Name),
+						Detail:  "Increase quota_gb above current usage or set allow_below_usage = true to explicitly allow shrinking quota below current usage.",
+					}
+				}
+			}
+			patch["quota"] = *opts.QuotaGB
+		}
+
+		if opts.SambaRecycleEnabled != nil {
+			if current.SambaRecycleEnabled == nil || *current.SambaRecycleEnabled != *opts.SambaRecycleEnabled {
+				patch["sambaRecycleEnabled"] = *opts.SambaRecycleEnabled
+			}
+		}
+
+		if len(patch) == 0 {
+			return current, nil
+		}
+
+		if !isSafeRenamePathSegment(current.Name) {
+			return Drive{}, &Error{
+				Kind:    KindContractDrift,
+				Code:    "unsafe_drive_name",
+				Path:    "/shared",
+				Message: fmt.Sprintf("drive %s has unsafe current name %q for path-addressed PATCH", id, current.Name),
+			}
+		}
+		for _, d := range allDrives {
+			if d.ID != id && d.Type == "shared" && strings.EqualFold(d.Name, current.Name) {
+				return Drive{}, &Error{
+					Kind:          KindConflict,
+					Code:          "ambiguous_current_name",
+					Path:          "/shared",
+					ConflictingID: d.ID,
+					Message:       fmt.Sprintf("cannot safely update drive %s: another shared drive (%s) also has name %q", id, d.ID, d.Name),
+				}
+			}
+		}
+
+		seenGen := c.currentSessionGen()
+		if renaming {
+			if blErr := c.checkLiveBlacklist(ctx, *opts.Name, "/shared"); blErr != nil {
+				if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(blErr) {
+					if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
+						return Drive{}, loginErr
+					}
+					continue
+				}
+				return Drive{}, blErr
+			}
+		}
+
+		patchPath := "/shared/" + url.PathEscape(current.Name)
+		if err := c.callV1(ctx, http.MethodPatch, patchPath, patch, nil); err != nil {
+			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(err) {
+				if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
+					return Drive{}, loginErr
+				}
+				continue
+			}
+			return Drive{}, err
+		}
+
+		after, err := c.LookupSharedDriveByID(ctx, id, "")
+		if err != nil {
+			return Drive{}, &Error{
+				Kind:    KindAmbiguousWrite,
+				Code:    "update_readback_failed",
+				Path:    patchPath,
+				Message: fmt.Sprintf("update of shared drive %s sent, but confirming converged state failed", id),
+				Cause:   err,
+			}
+		}
+		if opts.Name != nil && after.Name != *opts.Name {
+			return Drive{}, &Error{
+				Kind:    KindContractDrift,
+				Code:    "update_not_converged",
+				Path:    patchPath,
+				Message: fmt.Sprintf("update of drive %s name to %q did not converge (observed %q)", id, *opts.Name, after.Name),
+			}
+		}
+		if opts.QuotaGB != nil && after.Quota != *opts.QuotaGB {
+			return Drive{}, &Error{
+				Kind:    KindContractDrift,
+				Code:    "update_not_converged",
+				Path:    patchPath,
+				Message: fmt.Sprintf("update of drive %s quota to %d GB did not converge (observed %d)", id, *opts.QuotaGB, after.Quota),
+			}
+		}
+		if opts.SambaRecycleEnabled != nil && (after.SambaRecycleEnabled == nil || *after.SambaRecycleEnabled != *opts.SambaRecycleEnabled) {
+			return Drive{}, &Error{
+				Kind:    KindContractDrift,
+				Code:    "update_not_converged",
+				Path:    patchPath,
+				Message: fmt.Sprintf("update of drive %s sambaRecycleEnabled to %t did not converge", id, *opts.SambaRecycleEnabled),
+			}
+		}
+		return after, nil
+	}
+	return Drive{}, nil
+}
+
+// DeleteDisposableSharedDrive deletes a disposable shared drive (such as a
+// "tfacc_*" hardware acceptance test fixture) via Drive 4.6.4's
+// POST /proxy/drive/api/v1/systems/storage/shared/batch-operation.
+//
+// Safety lock: expectedNamePrefix MUST be non-empty and the live drive name
+// MUST start with expectedNamePrefix; otherwise the delete is rejected before
+// any write is sent. Never wire this into production resource Delete.
+func (c *Client) DeleteDisposableSharedDrive(ctx context.Context, id, expectedNamePrefix string) error {
+	if strings.TrimSpace(id) == "" {
+		return &Error{
+			Kind:    KindUnsupported,
+			Code:    "invalid_drive_id",
+			Path:    batchOperationPath,
+			Message: "drive id must be non-empty",
+		}
+	}
+	if strings.TrimSpace(expectedNamePrefix) == "" {
+		return &Error{
+			Kind:    KindPreconditionFailed,
+			Code:    "missing_disposable_prefix",
+			Path:    batchOperationPath,
+			Message: "expectedNamePrefix must be non-empty to guard disposable shared drive deletion",
+		}
+	}
+
+	mu := c.driveMu(id)
+	mu.Lock()
+	defer mu.Unlock()
+
+	const maxGuardedAuthAttempts = 4
+	for attempt := 0; attempt < maxGuardedAuthAttempts; attempt++ {
+		ds, err := c.ListDrives(ctx)
+		if err != nil {
+			return err
+		}
+		var current *Drive
+		for i := range ds {
+			if ds[i].ID == id {
+				current = &ds[i]
+				break
+			}
+		}
+		if current == nil {
+			return &Error{
+				Kind:    KindNotFound,
+				Code:    "not_found",
+				Path:    "/drives",
+				Message: fmt.Sprintf("drive id %q not found", id),
+				Cause:   ErrDriveNotFound,
+			}
+		}
+		if current.Type != "shared" {
+			return &Error{
+				Kind:    KindUnsupported,
+				Code:    "not_shared",
+				Path:    batchOperationPath,
+				Message: fmt.Sprintf("%s is not a shared drive (type %q): delete rejected", id, current.Type),
+			}
+		}
+		if !strings.HasPrefix(current.Name, expectedNamePrefix) {
+			return &Error{
+				Kind:    KindPreconditionFailed,
+				Code:    "disposable_prefix_mismatch",
+				Path:    batchOperationPath,
+				Message: fmt.Sprintf("refusing to delete shared drive %q (%s): name does not have required disposable prefix %q", current.Name, id, expectedNamePrefix),
+			}
+		}
+		for _, d := range ds {
+			if d.ID != id && d.Type == "shared" && strings.EqualFold(d.Name, current.Name) {
+				return &Error{
+					Kind:          KindConflict,
+					Code:          "ambiguous_current_name",
+					Path:          batchOperationPath,
+					ConflictingID: d.ID,
+					Message:       fmt.Sprintf("cannot safely delete drive %s: another shared drive (%s) also has name %q", id, d.ID, d.Name),
+				}
+			}
+		}
+
+		seenGen := c.currentSessionGen()
+		payload := map[string]any{
+			"action": "delete",
+			"names":  []string{current.Name},
+		}
+		if err := c.callV1(ctx, http.MethodPost, batchOperationPath, payload, nil); err != nil {
+			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(err) {
+				if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
+					return loginErr
+				}
+				continue
+			}
+			return err
+		}
+
+		after, err := c.ListDrives(ctx)
+		if err != nil {
+			return &Error{
+				Kind:    KindAmbiguousWrite,
+				Code:    "delete_readback_failed",
+				Path:    batchOperationPath,
+				Message: fmt.Sprintf("disposable shared drive %q (%s) delete sent, but confirming removal failed", current.Name, id),
+				Cause:   err,
+			}
+		}
+		for _, d := range after {
+			if d.ID == id {
+				return &Error{
+					Kind:    KindContractDrift,
+					Code:    "delete_not_converged",
+					Path:    batchOperationPath,
+					Message: fmt.Sprintf("disposable shared drive %q (%s) still present after batch-operation delete", current.Name, id),
+				}
+			}
+		}
+		return nil
+	}
+	return nil
+}
+
+func canonicalizeDriveMembers(in []DriveMember, path string) ([]DriveMember, error) {
+	out := make([]DriveMember, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for _, m := range in {
+		id := strings.TrimSpace(m.ID)
+		if id == "" {
+			return nil, &Error{
+				Kind:    KindUnsupported,
+				Code:    "invalid_member",
+				Path:    path,
+				Message: "member id must be non-empty",
+			}
+		}
+		if seen[id] {
+			return nil, &Error{
+				Kind:    KindConflict,
+				Code:    "duplicate_member",
+				Path:    path,
+				Message: fmt.Sprintf("duplicate member id %q", sanitizeDiagIdent(id)),
+			}
+		}
+		if err := ValidateDriveRole(m.Role); err != nil {
+			return nil, err
+		}
+		seen[id] = true
+		out = append(out, DriveMember{ID: id, Role: m.Role})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func canonicalizeDriveGroups(in []DriveGroup, path string) ([]DriveGroup, error) {
+	out := make([]DriveGroup, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for _, g := range in {
+		id := strings.TrimSpace(g.ID)
+		if id == "" {
+			return nil, &Error{
+				Kind:    KindUnsupported,
+				Code:    "invalid_group",
+				Path:    path,
+				Message: "group id must be non-empty",
+			}
+		}
+		if seen[id] {
+			return nil, &Error{
+				Kind:    KindConflict,
+				Code:    "duplicate_group",
+				Path:    path,
+				Message: fmt.Sprintf("duplicate group id %q", sanitizeDiagIdent(id)),
+			}
+		}
+		if err := ValidateDriveRole(g.Role); err != nil {
+			return nil, err
+		}
+		seen[id] = true
+		out = append(out, DriveGroup{ID: id, Role: g.Role})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
 }
 
 // matchCreatedDrive locates the unique newly created shared drive in after

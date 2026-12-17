@@ -20,20 +20,85 @@ const (
 	DefaultAPIKey = "test-api-key-valid"
 )
 
-// Drive mirrors the wire format returned by GET /proxy/drive/api/v1/drives.
+// DriveMember mirrors one direct user RBAC entry on a shared drive.
+type DriveMember struct {
+	ID   string `json:"id"`
+	Role string `json:"role"`
+}
+
+// DriveGroup mirrors one direct group RBAC entry on a shared drive.
+type DriveGroup struct {
+	ID   string `json:"id"`
+	Role string `json:"role"`
+}
+
+// DriveACLInfo mirrors acl metadata on GET /v1/drives and GET /v2/drives/:id.
+type DriveACLInfo struct {
+	State  string `json:"state,omitempty"`
+	Status string `json:"status,omitempty"`
+}
+
+// SnapshotSchedule mirrors schedule in GET /v1/shared, GET /v1/systems/snapshot,
+// and PUT /v1/snapshot-settings/shared/:name.
+type SnapshotSchedule struct {
+	Enable       bool   `json:"enable"`
+	Weekdays     string `json:"weekdays"`
+	Monthdays    string `json:"monthdays"`
+	FirstRunTime string `json:"firstRunTime"`
+	LastRunTime  string `json:"lastRunTime"`
+	Interval     int    `json:"interval"`
+}
+
+// SnapshotRecord mirrors one snapshot entry in GET /v1/snapshots/shared/:name.
+type SnapshotRecord struct {
+	ID          string `json:"id,omitempty"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+	Locked      bool   `json:"locked"`
+	CreatedAt   string `json:"createdAt,omitempty"`
+	Timestamp   int64  `json:"timestamp,omitempty"`
+}
+
+// DriveSnapshotConfig holds simulated snapshot policy and existing snapshots
+// for one shared drive inside testnas.
+type DriveSnapshotConfig struct {
+	SettingID        string
+	Enabled          bool
+	MaxCount         int
+	Paused           bool
+	CoverageSize     int64
+	LastSnapshotTime string
+	NextSnapshotTime string
+	Schedule         SnapshotSchedule
+	Records          []SnapshotRecord
+}
+
+// Drive mirrors the wire format returned by GET /proxy/drive/api/v1/drives
+// and backs GET /proxy/drive/api/v1/shared and GET /proxy/drive/api/v2/drives*.
 type Drive struct {
-	ID               string      `json:"id"`
-	Name             string      `json:"name"`
-	Type             string      `json:"type,omitempty"`
-	Status           string      `json:"status,omitempty"`
-	Quota            int64       `json:"quota,omitempty"`
-	NFSIsolated      *bool       `json:"nfsIsolated,omitempty"`
-	Protections      Protections `json:"protections"`
-	StoragePoolID    string      `json:"storagePoolId,omitempty"`
-	DataSync         string      `json:"dataSync,omitempty"`
-	RecordSize       string      `json:"recordSize,omitempty"`
-	CompressionLevel string      `json:"compressionLevel,omitempty"`
-	Deduplication    string      `json:"deduplication,omitempty"`
+	ID                  string               `json:"id"`
+	Name                string               `json:"name"`
+	Type                string               `json:"type,omitempty"`
+	Status              string               `json:"status,omitempty"`
+	Quota               int64                `json:"quota,omitempty"`
+	Usage               int64                `json:"usage,omitempty"`
+	NFSIsolated         *bool                `json:"nfsIsolated,omitempty"`
+	Protections         Protections          `json:"protections"`
+	StoragePoolID       string               `json:"storagePoolId,omitempty"`
+	DataSync            string               `json:"dataSync,omitempty"`
+	RecordSize          string               `json:"recordSize,omitempty"`
+	CompressionLevel    string               `json:"compressionLevel,omitempty"`
+	Deduplication       string               `json:"deduplication,omitempty"`
+	Members             []DriveMember        `json:"-"`
+	Groups              []DriveGroup         `json:"groups,omitempty"`
+	MemberCount         int                  `json:"memberCount,omitempty"`
+	Role                string               `json:"role,omitempty"`
+	SambaRecycleEnabled *bool                `json:"sambaRecycleEnabled,omitempty"`
+	SambaRecycleStatus  string               `json:"sambaRecycleStatus,omitempty"`
+	Security            string               `json:"security,omitempty"`
+	EncryptionMigrating *bool                `json:"encryptionMigrating,omitempty"`
+	ACL                 *DriveACLInfo        `json:"acl,omitempty"`
+	Snapshot            *DriveSnapshotConfig `json:"-"`
 }
 
 // Protections mirrors the drive protections object in GET /drives.
@@ -248,12 +313,110 @@ type IdentityGroup struct {
 	MemberUserIDs []string `json:"member_user_ids,omitempty"`
 }
 
+// DriveGroupInventory mirrors one entry in GET /proxy/drive/api/v1/groups.
+type DriveGroupInventory struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Type    string   `json:"type,omitempty"`
+	UserIDs []string `json:"userIds"`
+}
+
+// FileSharingLink mirrors one entry in GET /proxy/drive/api/v1/file-sharing/links.
+type FileSharingLink struct {
+	ID            string `json:"id"`
+	Type          string `json:"type,omitempty"`
+	Path          string `json:"path,omitempty"`
+	DriveID       string `json:"driveId,omitempty"`
+	SharedDriveID string `json:"sharedDriveId,omitempty"`
+	DriveName     string `json:"driveName,omitempty"`
+	ExpiresAt     string `json:"expiresAt,omitempty"`
+	AccessLimit   *int   `json:"accessLimit,omitempty"`
+	UploadEnabled bool   `json:"uploadEnabled,omitempty"`
+	HasPassword   bool   `json:"hasPassword,omitempty"`
+	Status        string `json:"status,omitempty"`
+}
+
+// ServicesState holds simulated Drive 4.6.4 global service settings.
+type ServicesState struct {
+	SMBEnabled                      bool
+	SMBPersonalRecycleEnabled       bool
+	SMBPersonalRecycleStatus        string
+	TimeMachineEnabled              bool
+	NFSEnabled                      bool
+	FileSharingInfoEnabled          bool
+	FileSharingEnabled              bool
+	FileSharingNonAdminGuestUploads bool
+	FileSharingLinks                []FileSharingLink
+	ACLEnabled                      bool
+	ACLDefaultOn                    bool
+}
+
+// FeatureSupport mirrors one feature support flag in GET /v1/systems/info.
+type FeatureSupport struct {
+	Supported       bool   `json:"supported"`
+	UnsupportedCode string `json:"unsupportedCode,omitempty"`
+}
+
+// DriveSystemInfo mirrors the data payload of GET /proxy/drive/api/v1/systems/info.
+type DriveSystemInfo struct {
+	Console struct {
+		Model    string `json:"model"`
+		Name     string `json:"name"`
+		Timezone string `json:"timezone,omitempty"`
+	} `json:"console"`
+	FirmwareVersion     string `json:"firmwareVersion"`
+	Version             string `json:"version"`
+	HasInternet         bool   `json:"hasInternet"`
+	RemoteAccessEnabled bool   `json:"remoteAccessEnabled"`
+	SSHEnabled          bool   `json:"sshEnabled"`
+	Features            struct {
+		AdvancedACL struct {
+			Management FeatureSupport `json:"management"`
+		} `json:"advancedACL"`
+		Drive struct {
+			CompressionLevel FeatureSupport `json:"compressionLevel"`
+			DataSync         FeatureSupport `json:"dataSync"`
+			Deduplication    FeatureSupport `json:"deduplication"`
+			RecordSize       FeatureSupport `json:"recordSize"`
+			WORM             FeatureSupport `json:"worm"`
+		} `json:"drive"`
+		FileSharing struct {
+			GuestUpload      FeatureSupport `json:"guestUpload"`
+			UserNotification FeatureSupport `json:"userNotification"`
+		} `json:"fileSharing"`
+		ISCSI struct {
+			LUNAndHostGroupManagement FeatureSupport `json:"lunAndHostGroupManagement"`
+		} `json:"iscsi"`
+		StorageEncryption struct {
+			Firmware FeatureSupport `json:"firmware"`
+		} `json:"storageEncryption"`
+	} `json:"features"`
+	ModelSpecs struct {
+		Encryption bool `json:"encryption"`
+		Storage    struct {
+			FileSystem            string   `json:"fileSystem"`
+			DisplayableRAIDLevels []string `json:"displayableRaidLevels,omitempty"`
+			PreferRAIDLevels      []string `json:"preferRaidLevels,omitempty"`
+			GlobalHotSpare        bool     `json:"globalHotSpare"`
+			MultiplePools         bool     `json:"multiplePools"`
+			SlotCount             int      `json:"slotCount"`
+			SSDCache              bool     `json:"ssdCache"`
+			SSDDisk               bool     `json:"ssdDisk"`
+		} `json:"storage"`
+	} `json:"modelSpecs"`
+}
+
+// DefaultPoolEncryptionPassword is the default pool encryption password
+// accepted by POST /v1/encryption/storage/pools/pool-1/auth.
+const DefaultPoolEncryptionPassword = "pool-enc-secret"
+
 // RecordedRequest captures metadata about each HTTP request handled by Server.
 type RecordedRequest struct {
-	Method   string
-	Path     string
-	RawQuery string
-	AuthMode string // "none", "session", "api_key"
+	Method        string
+	Path          string
+	RawQuery      string
+	AuthMode      string // "none", "session", "api_key"
+	HasBearerAuth bool
 }
 
 // BoolPtr allocates a bool pointer for Drive.NFSIsolated fixtures.
@@ -270,42 +433,58 @@ func DefaultDrives() []Drive {
 			Protections: Protections{EncryptionStatus: ""},
 		},
 		{
-			ID:          "d-docs",
-			Name:        "My Docs",
-			Type:        "shared",
-			Status:      "active",
-			NFSIsolated: BoolPtr(false),
-			Protections: Protections{EncryptionStatus: "unencrypted"},
+			ID:                  "d-docs",
+			Name:                "My Docs",
+			Type:                "shared",
+			Status:              "active",
+			Usage:               65536,
+			NFSIsolated:         BoolPtr(false),
+			Protections:         Protections{EncryptionStatus: "unencrypted"},
+			SambaRecycleEnabled: BoolPtr(false),
+			Security:            "none",
+			ACL:                 &DriveACLInfo{State: "rbac", Status: "idle"},
 		},
 		{
-			ID:          "d-backups",
-			Name:        "backups",
-			Type:        "shared",
-			Status:      "active",
-			Quota:       500,
-			NFSIsolated: BoolPtr(false),
-			Protections: Protections{EncryptionStatus: "unencrypted"},
+			ID:                  "d-backups",
+			Name:                "backups",
+			Type:                "shared",
+			Status:              "active",
+			Quota:               500,
+			Usage:               100 * 1_000_000_000,
+			NFSIsolated:         BoolPtr(false),
+			Protections:         Protections{EncryptionStatus: "unencrypted"},
+			SambaRecycleEnabled: BoolPtr(false),
+			Security:            "none",
+			ACL:                 &DriveACLInfo{State: "rbac", Status: "idle"},
 		},
 		{
-			ID:               "d-media",
-			Name:             "Media",
-			Type:             "shared",
-			Status:           "active",
-			NFSIsolated:      BoolPtr(false),
-			StoragePoolID:    "pool-1",
-			DataSync:         "standard",
-			RecordSize:       "128K",
-			CompressionLevel: "lz4",
-			Deduplication:    "off",
-			Protections:      Protections{EncryptionStatus: "unencrypted"},
+			ID:                  "d-media",
+			Name:                "Media",
+			Type:                "shared",
+			Status:              "active",
+			Usage:               65536,
+			NFSIsolated:         BoolPtr(false),
+			StoragePoolID:       "pool-1",
+			DataSync:            "standard",
+			RecordSize:          "128K",
+			CompressionLevel:    "lz4",
+			Deduplication:       "off",
+			Protections:         Protections{EncryptionStatus: "unencrypted"},
+			SambaRecycleEnabled: BoolPtr(false),
+			Security:            "none",
+			ACL:                 &DriveACLInfo{State: "rbac", Status: "idle"},
 		},
 		{
-			ID:          "d-isolated",
-			Name:        "Isolated",
-			Type:        "shared",
-			Status:      "active",
-			NFSIsolated: BoolPtr(true),
-			Protections: Protections{EncryptionStatus: "unencrypted"},
+			ID:                  "d-isolated",
+			Name:                "Isolated",
+			Type:                "shared",
+			Status:              "active",
+			Usage:               65536,
+			NFSIsolated:         BoolPtr(true),
+			Protections:         Protections{EncryptionStatus: "unencrypted"},
+			SambaRecycleEnabled: BoolPtr(false),
+			Security:            "none",
+			ACL:                 &DriveACLInfo{State: "rbac", Status: "idle"},
 		},
 	}
 }
@@ -590,6 +769,71 @@ func DefaultBlacklist() []string {
 	}
 }
 
+// DefaultDriveGroups returns baseline synthetic Drive-scoped groups matching
+// GET /proxy/drive/api/v1/groups.
+func DefaultDriveGroups() []DriveGroupInventory {
+	return []DriveGroupInventory{
+		{
+			ID:      "99999999-9999-4999-8999-999999999999",
+			Name:    "Drive Manager",
+			Type:    "default",
+			UserIDs: []string{"44444444-4444-4444-8444-444444444444"},
+		},
+	}
+}
+
+// DefaultServicesState returns the real-shape Drive 4.6.4 global service flags
+// observed on UNAS Pro (UniFi OS 6.0.20 / Drive 4.6.4).
+func DefaultServicesState() ServicesState {
+	return ServicesState{
+		SMBEnabled:                      true,
+		SMBPersonalRecycleEnabled:       true,
+		SMBPersonalRecycleStatus:        "optimal",
+		TimeMachineEnabled:              true,
+		NFSEnabled:                      false,
+		FileSharingInfoEnabled:          true,
+		FileSharingEnabled:              true,
+		FileSharingNonAdminGuestUploads: false,
+		FileSharingLinks:                []FileSharingLink{},
+		ACLEnabled:                      false,
+		ACLDefaultOn:                    false,
+	}
+}
+
+// DefaultDriveSystemInfo returns the real-shape UNAS Pro 6.0.20 / Drive 4.6.4
+// payload for GET /proxy/drive/api/v1/systems/info.
+func DefaultDriveSystemInfo() DriveSystemInfo {
+	var info DriveSystemInfo
+	info.Console.Model = "UNASPRO"
+	info.Console.Name = "UNAS Pro"
+	info.Console.Timezone = "UTC"
+	info.FirmwareVersion = "6.0.20"
+	info.Version = "4.6.4"
+	info.HasInternet = true
+	info.RemoteAccessEnabled = true
+	info.SSHEnabled = false
+	info.Features.AdvancedACL.Management = FeatureSupport{Supported: true}
+	info.Features.Drive.CompressionLevel = FeatureSupport{Supported: false}
+	info.Features.Drive.DataSync = FeatureSupport{Supported: false}
+	info.Features.Drive.Deduplication = FeatureSupport{Supported: false}
+	info.Features.Drive.RecordSize = FeatureSupport{Supported: false}
+	info.Features.Drive.WORM = FeatureSupport{Supported: false}
+	info.Features.FileSharing.GuestUpload = FeatureSupport{Supported: true}
+	info.Features.FileSharing.UserNotification = FeatureSupport{Supported: true}
+	info.Features.ISCSI.LUNAndHostGroupManagement = FeatureSupport{Supported: false, UnsupportedCode: "E_UNIFI_OS_OUTDATED"}
+	info.Features.StorageEncryption.Firmware = FeatureSupport{Supported: true}
+	info.ModelSpecs.Encryption = true
+	info.ModelSpecs.Storage.FileSystem = "Btrfs"
+	info.ModelSpecs.Storage.DisplayableRAIDLevels = []string{"raid1", "raid5", "raid6", "raid10"}
+	info.ModelSpecs.Storage.PreferRAIDLevels = []string{"raid5", "raid6", "raid10"}
+	info.ModelSpecs.Storage.GlobalHotSpare = true
+	info.ModelSpecs.Storage.MultiplePools = true
+	info.ModelSpecs.Storage.SlotCount = 7
+	info.ModelSpecs.Storage.SSDCache = false
+	info.ModelSpecs.Storage.SSDDisk = true
+	return info
+}
+
 func cloneDrive(d Drive) Drive {
 	if d.NFSIsolated != nil {
 		v := *d.NFSIsolated
@@ -603,7 +847,55 @@ func cloneDrive(d Drive) Drive {
 		v := *d.Protections.RemoteBackupEnabled
 		d.Protections.RemoteBackupEnabled = &v
 	}
+	if d.SambaRecycleEnabled != nil {
+		v := *d.SambaRecycleEnabled
+		d.SambaRecycleEnabled = &v
+	}
+	if d.EncryptionMigrating != nil {
+		v := *d.EncryptionMigrating
+		d.EncryptionMigrating = &v
+	}
+	if d.ACL != nil {
+		a := *d.ACL
+		d.ACL = &a
+	}
+	d.Members = slices.Clone(d.Members)
+	d.Groups = slices.Clone(d.Groups)
+	if d.Snapshot != nil {
+		sc := *d.Snapshot
+		sc.Records = slices.Clone(d.Snapshot.Records)
+		d.Snapshot = &sc
+	}
 	return d
+}
+
+func cloneDriveGroups(in []DriveGroupInventory) []DriveGroupInventory {
+	out := make([]DriveGroupInventory, len(in))
+	for i, g := range in {
+		g.UserIDs = slices.Clone(g.UserIDs)
+		out[i] = g
+	}
+	return out
+}
+
+func cloneServicesState(in ServicesState) ServicesState {
+	out := in
+	out.FileSharingLinks = make([]FileSharingLink, len(in.FileSharingLinks))
+	for i, l := range in.FileSharingLinks {
+		if l.AccessLimit != nil {
+			v := *l.AccessLimit
+			l.AccessLimit = &v
+		}
+		out.FileSharingLinks[i] = l
+	}
+	return out
+}
+
+func cloneDriveSystemInfo(in DriveSystemInfo) DriveSystemInfo {
+	out := in
+	out.ModelSpecs.Storage.DisplayableRAIDLevels = slices.Clone(in.ModelSpecs.Storage.DisplayableRAIDLevels)
+	out.ModelSpecs.Storage.PreferRAIDLevels = slices.Clone(in.ModelSpecs.Storage.PreferRAIDLevels)
+	return out
 }
 
 func cloneDrives(in []Drive) []Drive {

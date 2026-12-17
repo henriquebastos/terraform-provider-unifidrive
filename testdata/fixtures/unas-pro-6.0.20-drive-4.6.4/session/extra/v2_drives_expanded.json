@@ -1,0 +1,62 @@
+{
+  "drives": [
+    {
+      "acl": {
+        "aces": null,
+        "state": "rbac",
+        "status": "idle"
+      },
+      "compressionLevel": "",
+      "dataSync": "",
+      "deduplication": "",
+      "deduplicationEverEnabled": false,
+      "groups": [],
+      "id": "77777777-7777-4777-8777-777777777777",
+      "memberCount": 2,
+      "name": "Shared_Drive_Example",
+      "nfsIsolated": false,
+      "protections": {
+        "encryptionStatus": "unencrypted",
+        "remoteBackupEnabled": false,
+        "snapshotEnabled": false
+      },
+      "quota": -1,
+      "recordSize": "",
+      "role": "admin",
+      "sambaRecycleEnabled": false,
+      "sambaRecycleStatus": "",
+      "status": "active",
+      "storagePoolId": "11111111-1111-4111-8111-111111111111",
+      "type": "shared",
+      "usage": 65536
+    },
+    {
+      "compressionLevel": "",
+      "dataSync": "",
+      "deduplication": "",
+      "deduplicationEverEnabled": false,
+      "groups": [],
+      "id": "88888888-8888-4888-8888-888888888888",
+      "memberCount": 1,
+      "name": "uisys-synthetic00000000000000001",
+      "owner": {
+        "firstName": "[REDACTED]",
+        "id": "44444444-4444-4444-8444-444444444444",
+        "lastName": "[REDACTED]",
+        "status": "active"
+      },
+      "protections": {
+        "encryptionStatus": "unencrypted",
+        "remoteBackupEnabled": false,
+        "snapshotEnabled": false
+      },
+      "quota": -1,
+      "recordSize": "",
+      "role": "",
+      "status": "active",
+      "storagePoolId": "11111111-1111-4111-8111-111111111111",
+      "type": "personal",
+      "usage": 65536
+    }
+  ]
+}

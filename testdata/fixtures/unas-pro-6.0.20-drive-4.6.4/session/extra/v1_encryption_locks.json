@@ -1,0 +1,13 @@
+{
+  "data": [
+    {
+      "locked": false,
+      "storagePoolId": "11111111-1111-4111-8111-111111111111"
+    }
+  ],
+  "err": null,
+  "limit": 0,
+  "offset": 0,
+  "total": 1,
+  "type": "collection"
+}

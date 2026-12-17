@@ -1,0 +1,25 @@
+{
+  "data": {
+    "customDomain": "",
+    "networkInterfaces": [
+      {
+        "connected": false,
+        "interface": "ethernet",
+        "interfaceName": "enp0s1",
+        "linkSpeed": "",
+        "maxSpeed": "GbE"
+      },
+      {
+        "address": "[REDACTED_IP]",
+        "connected": true,
+        "interface": "sfp+",
+        "interfaceName": "enp0s2",
+        "linkSpeed": "10 GbE",
+        "mac": "[REDACTED]",
+        "maxSpeed": "10 GbE"
+      }
+    ]
+  },
+  "err": null,
+  "type": "single"
+}

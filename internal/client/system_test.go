@@ -26,6 +26,68 @@ func loadGoldenFixture(t *testing.T, name string) string {
 	return string(b)
 }
 
+func loadSessionFixture(t *testing.T, rel string) string {
+	t.Helper()
+	p := filepath.Join("..", "..", "testdata", "fixtures", "unas-pro-6.0.20-drive-4.6.4", "session", rel)
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("read session golden fixture %s: %v", p, err)
+	}
+	return string(b)
+}
+
+func TestGetDriveSystemInfoGoldenFixtureAndAuthModes(t *testing.T) {
+	fixture := loadSessionFixture(t, filepath.Join("extra", "v1_systems_info.json"))
+	srv := testnas.New(t)
+	srv.InjectRawBody("/proxy/drive/api/v1/systems/info", http.StatusOK, fixture)
+
+	sessionClient := newTestClient(t, srv, testnas.DefaultPassword)
+	info, err := sessionClient.GetDriveSystemInfo(context.Background())
+	if err != nil {
+		t.Fatalf("GetDriveSystemInfo: %v", err)
+	}
+	if info.FileSystem != "Btrfs" || info.ModelSpecs.Storage.FileSystem != "Btrfs" {
+		t.Fatalf("expected Btrfs filesystem, got %q / %q", info.FileSystem, info.ModelSpecs.Storage.FileSystem)
+	}
+	if info.Version != "4.6.4" || info.FirmwareVersion != "6.0.20" || info.Console.Model != "UNASPRO" {
+		t.Fatalf("unexpected version/console metadata: %+v", info)
+	}
+	if !info.Features.AdvancedACL.Management.Supported {
+		t.Fatal("expected advancedACL.management.supported = true")
+	}
+	if !info.Features.StorageEncryption.Firmware.Supported {
+		t.Fatal("expected storageEncryption.firmware.supported = true")
+	}
+	if !info.Features.FileSharing.GuestUpload.Supported {
+		t.Fatal("expected fileSharing.guestUpload.supported = true")
+	}
+	if info.Features.Drive.CompressionLevel.Supported ||
+		info.Features.Drive.DataSync.Supported ||
+		info.Features.Drive.Deduplication.Supported ||
+		info.Features.Drive.RecordSize.Supported ||
+		info.Features.Drive.WORM.Supported {
+		t.Fatalf("expected ZFS-only drive features to be false on Btrfs UNAS Pro: %+v", info.Features.Drive)
+	}
+	if info.Features.ISCSI.LUNAndHostGroupManagement.Supported || info.Features.ISCSI.LUNAndHostGroupManagement.UnsupportedCode != "E_UNIFI_OS_OUTDATED" {
+		t.Fatalf("unexpected iSCSI feature flag: %+v", info.Features.ISCSI)
+	}
+
+	// API key mode is rejected with KindAuthModeUnsupported (session-only route).
+	apiClient, err := New(Config{URL: srv.URL(), APIKey: testnas.DefaultAPIKey, CAPEM: srv.CAPEM()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := apiClient.GetDriveSystemInfo(context.Background()); !IsKind(err, KindAuthModeUnsupported) {
+		t.Fatalf("expected KindAuthModeUnsupported under api_key, got %v", err)
+	}
+
+	// Contract drift: missing required fileSystem or version fails closed.
+	srv.InjectRawBody("/proxy/drive/api/v1/systems/info", http.StatusOK, `{"type":"single","err":null,"data":{"version":"4.6.4","modelSpecs":{"storage":{}}}}`)
+	if _, err := sessionClient.GetDriveSystemInfo(context.Background()); !IsKind(err, KindContractDrift) {
+		t.Fatalf("expected KindContractDrift when fileSystem missing, got %v", err)
+	}
+}
+
 func TestGetDeviceInfoGoldenFixtureAndAuthModes(t *testing.T) {
 	fixture := loadGoldenFixture(t, "v2_device_info.json")
 	srv := testnas.New(t)

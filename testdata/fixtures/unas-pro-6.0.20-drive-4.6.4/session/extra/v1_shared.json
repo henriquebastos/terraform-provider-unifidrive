@@ -1,0 +1,49 @@
+{
+  "data": [
+    {
+      "capabilities": {
+        "canManagePermissions": true
+      },
+      "encryptionMigrating": false,
+      "encryptionStatus": "unencrypted",
+      "groups": [],
+      "id": "77777777-7777-4777-8777-777777777777",
+      "members": [],
+      "name": "Shared_Drive_Example",
+      "nfsIsolated": false,
+      "quota": -1,
+      "remoteBackupTasks": [],
+      "sambaRecycleEnabled": false,
+      "sambaRecycleStatus": "",
+      "security": "none",
+      "snapshot": {
+        "coverageSize": 0,
+        "deletionCount": 0,
+        "lastSnapshotTime": null,
+        "maxCount": 0,
+        "nextSnapshotTime": null,
+        "paused": false,
+        "restoreTriggerDisabled": false,
+        "restoringDrive": false,
+        "schedule": {
+          "enable": false,
+          "firstRunTime": "",
+          "interval": 0,
+          "lastRunTime": "",
+          "monthdays": "",
+          "weekdays": ""
+        },
+        "settingId": null,
+        "totalCount": 0
+      },
+      "status": "active",
+      "storagePoolId": "11111111-1111-4111-8111-111111111111",
+      "usage": 65536
+    }
+  ],
+  "err": null,
+  "limit": 0,
+  "offset": 0,
+  "total": 1,
+  "type": "collection"
+}

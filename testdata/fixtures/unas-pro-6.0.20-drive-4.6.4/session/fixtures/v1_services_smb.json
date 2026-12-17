@@ -1,0 +1,6 @@
+{
+  "err": {
+    "code": "ErrNotFound",
+    "msg": "route not found"
+  }
+}

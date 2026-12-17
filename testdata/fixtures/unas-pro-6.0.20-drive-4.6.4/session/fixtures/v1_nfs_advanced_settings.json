@@ -1,0 +1,10 @@
+{
+  "data": {
+    "connections": [],
+    "domainName": "",
+    "maxProtocolVersion": "3",
+    "security": "AUTH_SYS"
+  },
+  "err": null,
+  "type": "single"
+}

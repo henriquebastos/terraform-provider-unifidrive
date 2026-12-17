@@ -244,6 +244,35 @@ func (s *Server) SetNFS(nfs NFSSettings) {
 	s.nfs = cloneNFS(nfs)
 }
 
+// SetServices replaces the server's global services state with a defensive copy.
+func (s *Server) SetServices(svc ServicesState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.services = cloneServicesState(svc)
+}
+
+// MutateServices calls fn with a pointer to the server's global services state
+// while holding the server state lock.
+func (s *Server) MutateServices(fn func(*ServicesState)) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fn(&s.services)
+}
+
+// SetPoolEncryptionPassword configures the password accepted by
+// POST /v1/encryption/storage/pools/:poolId/auth for poolID.
+func (s *Server) SetPoolEncryptionPassword(poolID, password string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.poolPasswords == nil {
+		s.poolPasswords = make(map[string]string)
+	}
+	s.poolPasswords[poolID] = password
+}
+
 func normalizeFaultPath(path string) string {
 	path = strings.TrimSpace(path)
 	if idx := strings.IndexByte(path, '?'); idx >= 0 {

@@ -1,0 +1,8 @@
+{
+  "data": {
+    "personalDriveRecycleEnabled": true,
+    "personalDriveRecycleStatus": "optimal"
+  },
+  "err": null,
+  "type": "single"
+}

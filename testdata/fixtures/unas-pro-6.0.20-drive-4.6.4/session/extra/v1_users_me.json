@@ -1,0 +1,45 @@
+{
+  "data": {
+    "appliedStorageProfile": {
+      "enable": false,
+      "id": "99999999-9999-4999-8999-999999999999",
+      "name": "[REDACTED]",
+      "quota": 0,
+      "storagePoolId": ""
+    },
+    "avatar": "",
+    "createdAt": "2026-01-01T00:00:00Z",
+    "email": "[REDACTED]",
+    "emailStatus": "[REDACTED]",
+    "employeeNumber": "",
+    "firstName": "[REDACTED]",
+    "fullName": "[REDACTED]",
+    "groupIds": [
+      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    ],
+    "hasUniFiSsoId": false,
+    "id": "55555555-5555-4555-8555-555555555555",
+    "isInSyncWithSambaAccount": true,
+    "isOwner": false,
+    "lastLogin": "2026-01-01T00:00:00Z",
+    "lastName": "[REDACTED]",
+    "linkedToAD": false,
+    "mustChangePassword": "[REDACTED]",
+    "onboardTime": 0,
+    "quickStart": false,
+    "roles": [
+      {
+        "level": 2,
+        "systemKey": "[REDACTED]"
+      }
+    ],
+    "sharedDrives": null,
+    "ssoId": "",
+    "status": "active",
+    "uidSsoId": "",
+    "usage": 0,
+    "username": "[REDACTED]"
+  },
+  "err": null,
+  "type": "single"
+}

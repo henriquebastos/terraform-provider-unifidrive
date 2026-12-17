@@ -972,3 +972,141 @@ func TestUsersV2EnvelopeMatchesGoldenFixture(t *testing.T) {
 		}
 	}
 }
+
+func TestDrive464RoutesSnapshotPruneAndDeleteWipe(t *testing.T) {
+	srv := testnas.New(t)
+	srv.MutateDrive("d-media", func(d *testnas.Drive) {
+		d.Snapshot = &testnas.DriveSnapshotConfig{
+			SettingID: "set-1",
+			Enabled:   true,
+			MaxCount:  10,
+			Records: []testnas.SnapshotRecord{
+				{ID: "s1", Locked: false},
+				{ID: "s2", Locked: true},
+				{ID: "s3", Locked: false},
+				{ID: "s4", Locked: false},
+			},
+		}
+	})
+
+	c := newTLSClient(t, srv.CAPEM())
+	loginStatus, csrf := loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
+	if loginStatus != http.StatusOK || csrf == "" {
+		t.Fatalf("login failed: status=%d csrf=%q", loginStatus, csrf)
+	}
+
+	doSession := func(method, path, body string, extraHeaders map[string]string) (int, string) {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, srv.URL()+path, rdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if method != http.MethodGet {
+			req.Header.Set("X-CSRF-Token", csrf)
+		}
+		for k, v := range extraHeaders {
+			req.Header.Set(k, v)
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if upd := resp.Header.Get("X-Updated-Csrf-Token"); upd != "" {
+			csrf = upd
+		}
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	// API key must be rejected on session-only v2 routes (/v2/drives, /v2/acl/settings).
+	for _, p := range []string{"/proxy/drive/api/v2/drives", "/proxy/drive/api/v2/acl/settings"} {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL()+p, nil)
+		req.Header.Set("X-API-KEY", testnas.DefaultAPIKey)
+		resp, err := newTLSClient(t, srv.CAPEM()).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for API key on %s, got %d", p, resp.StatusCode)
+		}
+	}
+
+	// GET /v2/drives, /v2/drives/d-media, /v1/shared, /v1/systems/info, /v2/acl/settings.
+	for _, p := range []string{
+		"/proxy/drive/api/v2/drives",
+		"/proxy/drive/api/v2/drives/d-media",
+		"/proxy/drive/api/v1/shared",
+		"/proxy/drive/api/v1/systems/info",
+		"/proxy/drive/api/v1/systems/snapshot",
+		"/proxy/drive/api/v1/snapshots/shared/Media",
+		"/proxy/drive/api/v1/services/smb/settings",
+		"/proxy/drive/api/v1/services/smb/advanced-settings",
+		"/proxy/drive/api/v1/services/time-machine/settings",
+		"/proxy/drive/api/v1/services/nfs/settings",
+		"/proxy/drive/api/v1/file-sharing/info",
+		"/proxy/drive/api/v1/file-sharing/settings",
+		"/proxy/drive/api/v1/file-sharing/links",
+		"/proxy/drive/api/v2/acl/settings",
+	} {
+		if st, body := doSession(http.MethodGet, p, "", nil); st != http.StatusOK {
+			t.Fatalf("GET %s = %d: %s", p, st, body)
+		}
+	}
+
+	// PUT /v1/snapshot-settings/shared/Media with maxSnapshots=2 prunes oldest UNLOCKED snapshots (s1, s3), preserving locked s2 and newest s4.
+	if st, body := doSession(http.MethodPut, "/proxy/drive/api/v1/snapshot-settings/shared/Media",
+		`{"name":"Media","enabled":true,"maxSnapshots":2,"schedule":{"enable":false,"weekdays":"","monthdays":"","firstRunTime":"","lastRunTime":"","interval":0}}`, nil); st != http.StatusOK {
+		t.Fatalf("PUT snapshot-settings = %d: %s", st, body)
+	}
+	_, listAfterPut := doSession(http.MethodGet, "/proxy/drive/api/v1/snapshots/shared/Media", "", nil)
+	if !strings.Contains(listAfterPut, `"s2"`) || !strings.Contains(listAfterPut, `"s4"`) || strings.Contains(listAfterPut, `"s1"`) {
+		t.Fatalf("expected locked s2 and newest s4 preserved after prune, got %s", listAfterPut)
+	}
+
+	// DELETE /v1/snapshot-settings/shared/Media wipes ALL snapshots including locked s2!
+	if st, body := doSession(http.MethodDelete, "/proxy/drive/api/v1/snapshot-settings/shared/Media", "", nil); st != http.StatusOK {
+		t.Fatalf("DELETE snapshot-settings = %d: %s", st, body)
+	}
+	_, listAfterDel := doSession(http.MethodGet, "/proxy/drive/api/v1/snapshots/shared/Media", "", nil)
+	if strings.Contains(listAfterDel, `"s2"`) || strings.Contains(listAfterDel, `"s4"`) {
+		t.Fatalf("expected DELETE snapshot-settings to wipe all snapshots including locked, got %s", listAfterDel)
+	}
+	if len(srv.SnapshotSettingDeletes()) != 1 || srv.SnapshotSettingDeletes()[0] != "Media" {
+		t.Fatalf("expected recorded SnapshotSettingDeletes=[Media], got %v", srv.SnapshotSettingDeletes())
+	}
+
+	// Encrypted POST /v1/shared requires valid Bearer token from POST /v1/encryption/storage/pools/pool-1/auth.
+	if st, _ := doSession(http.MethodPost, "/proxy/drive/api/v1/shared",
+		`{"name":"enc_no_tok","storagePoolId":"pool-1","quota":-1,"members":[],"groups":[],"security":"encryption","sambaRecycleEnabled":false,"isDuplicate":false}`, nil); st != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for encrypted create without Bearer token, got %d", st)
+	}
+	st, authBody := doSession(http.MethodPost, "/proxy/drive/api/v1/encryption/storage/pools/pool-1/auth", `{"password":"`+testnas.DefaultPoolEncryptionPassword+`"}`, nil)
+	if st != http.StatusOK {
+		t.Fatalf("pool auth = %d: %s", st, authBody)
+	}
+	var authEnv struct {
+		Data struct {
+			AccessToken string `json:"accessToken"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(authBody), &authEnv); err != nil || authEnv.Data.AccessToken == "" {
+		t.Fatalf("missing accessToken in %s", authBody)
+	}
+	if st, body := doSession(http.MethodPost, "/proxy/drive/api/v1/shared",
+		`{"name":"enc_with_tok","storagePoolId":"pool-1","quota":-1,"members":[],"groups":[],"security":"encryption","sambaRecycleEnabled":false,"isDuplicate":false}`,
+		map[string]string{"Authorization": "Bearer " + authEnv.Data.AccessToken}); st != http.StatusOK {
+		t.Fatalf("encrypted create with Bearer = %d: %s", st, body)
+	}
+	if len(srv.PoolAuthRequests()) != 1 || srv.PoolAuthRequests()[0] != "pool-1" {
+		t.Fatalf("expected PoolAuthRequests=[pool-1], got %v", srv.PoolAuthRequests())
+	}
+}

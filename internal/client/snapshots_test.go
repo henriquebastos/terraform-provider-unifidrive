@@ -1,0 +1,140 @@
+package client
+
+import (
+	"context"
+	"net/http"
+	"path/filepath"
+	"testing"
+
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
+)
+
+func TestGetSharedDriveSnapshotStateGoldenFixtures(t *testing.T) {
+	srv := testnas.New(t)
+	srv.InjectRawBody("/proxy/drive/api/v1/drives", http.StatusOK, loadSessionFixture(t, filepath.Join("fixtures", "v1_drives.json")))
+	srv.InjectRawBody("/proxy/drive/api/v1/systems/snapshot", http.StatusOK, loadSessionFixture(t, filepath.Join("fixtures", "v1_systems_snapshot.json")))
+	srv.InjectRawBody("/proxy/drive/api/v1/snapshots/shared/Shared_Drive_Example", http.StatusOK, loadSessionFixture(t, filepath.Join("extra", "v1_snapshots_shared_example.json")))
+
+	c := newTestClient(t, srv, testnas.DefaultPassword)
+	st, err := c.GetSharedDriveSnapshotState(context.Background(), "77777777-7777-4777-8777-777777777777")
+	if err != nil {
+		t.Fatalf("GetSharedDriveSnapshotState: %v", err)
+	}
+	if st.DriveName != "Shared_Drive_Example" || st.Policy.Enabled || st.Policy.MaxSnapshots != 0 || st.ExistingCount != 0 || st.LockedCount != 0 {
+		t.Fatalf("unexpected snapshot state from golden fixtures: %+v", st)
+	}
+}
+
+func TestPutSharedDriveSnapshotPolicyPruneGuardAndNoDelete(t *testing.T) {
+	srv := testnas.New(t)
+	srv.MutateDrive("d-media", func(d *testnas.Drive) {
+		d.Snapshot = &testnas.DriveSnapshotConfig{
+			SettingID:        "snap-setting-media",
+			Enabled:          true,
+			MaxCount:         16,
+			LastSnapshotTime: "2026-01-05T02:00:00Z",
+			Schedule: testnas.SnapshotSchedule{
+				Enable:       true,
+				Weekdays:     "*",
+				FirstRunTime: "02:00",
+				LastRunTime:  "02:00",
+				Interval:     1440,
+			},
+			Records: []testnas.SnapshotRecord{
+				{ID: "s1", CreatedAt: "2026-01-01T02:00:00Z", Locked: false},
+				{ID: "s2", CreatedAt: "2026-01-02T02:00:00Z", Locked: true},
+				{ID: "s3", CreatedAt: "2026-01-03T02:00:00Z", Locked: false},
+				{ID: "s4", CreatedAt: "2026-01-04T02:00:00Z", Locked: false},
+				{ID: "s5", CreatedAt: "2026-01-05T02:00:00Z", Locked: false},
+			},
+		}
+	})
+
+	c := newTestClient(t, srv, testnas.DefaultPassword)
+	ctx := context.Background()
+
+	live, err := c.GetSharedDriveSnapshotState(ctx, "d-media")
+	if err != nil {
+		t.Fatalf("GetSharedDriveSnapshotState: %v", err)
+	}
+	if live.ExistingCount != 5 || live.LockedCount != 1 || live.LatestTimestamp != "2026-01-05T02:00:00Z" {
+		t.Fatalf("unexpected live snapshot state: %+v", live)
+	}
+	digest := SnapshotPolicyDigest("d-media", live.Policy)
+
+	// Validation rejections: enabled=false (destructive), out-of-range maxSnapshots, malformed schedule.
+	invalidPolicies := []SnapshotPolicy{
+		{Enabled: false, MaxSnapshots: 16},
+		{Enabled: true, MaxSnapshots: 0},
+		{Enabled: true, MaxSnapshots: 257},
+		{Enabled: true, MaxSnapshots: 16, Schedule: SnapshotSchedule{Enable: true, Weekdays: "*", FirstRunTime: "25:00"}},
+		{Enabled: true, MaxSnapshots: 16, Schedule: SnapshotSchedule{Enable: true, Weekdays: "9", FirstRunTime: "02:00"}},
+		{Enabled: true, MaxSnapshots: 16, Schedule: SnapshotSchedule{Enable: true, Monthdays: "0", FirstRunTime: "02:00"}},
+		{Enabled: true, MaxSnapshots: 16, Schedule: SnapshotSchedule{Enable: true, FirstRunTime: "02:00"}},
+		{Enabled: true, MaxSnapshots: 16, Schedule: SnapshotSchedule{Enable: true, Weekdays: "*", FirstRunTime: "10:00", LastRunTime: "08:00"}},
+	}
+	for i, bad := range invalidPolicies {
+		if _, err := c.PutSharedDriveSnapshotPolicy(ctx, "d-media", bad, SnapshotApplyOptions{}); !IsKind(err, KindUnsupported) {
+			t.Fatalf("invalid policy[%d]: expected KindUnsupported, got %v", i, err)
+		}
+	}
+
+	// CRITICAL NON-DESTRUCTIVE GUARD: lowering maxSnapshots below existing count (3 < 5)
+	// MUST be rejected with KindPreconditionFailed when AllowPruneExistingSnapshots is false.
+	lowerPolicy := live.Policy
+	lowerPolicy.MaxSnapshots = 3
+	_, err = c.PutSharedDriveSnapshotPolicy(ctx, "d-media", lowerPolicy, SnapshotApplyOptions{
+		ExpectedDigest:              digest,
+		AllowPruneExistingSnapshots: false,
+	})
+	if !IsKind(err, KindPreconditionFailed) {
+		t.Fatalf("expected KindPreconditionFailed when lowering maxSnapshots below existing count, got %v", err)
+	}
+	if len(srv.SnapshotSettingUpdates()) != 0 {
+		t.Fatalf("expected 0 PUTs when prune guard blocked, got %d", len(srv.SnapshotSettingUpdates()))
+	}
+
+	// Taking a new snapshot on the NAS (changing count/timestamp) does NOT break SnapshotPolicyDigest.
+	srv.MutateDrive("d-media", func(d *testnas.Drive) {
+		d.Snapshot.Records = append(d.Snapshot.Records, testnas.SnapshotRecord{
+			ID: "s6", CreatedAt: "2026-01-06T02:00:00Z", Locked: false,
+		})
+		d.Snapshot.LastSnapshotTime = "2026-01-06T02:00:00Z"
+	})
+
+	// Explicit opt-in AllowPruneExistingSnapshots=true succeeds and prunes oldest UNLOCKED snapshots.
+	pruned, err := c.PutSharedDriveSnapshotPolicy(ctx, "d-media", lowerPolicy, SnapshotApplyOptions{
+		ExpectedDigest:              digest,
+		AllowPruneExistingSnapshots: true,
+	})
+	if err != nil {
+		t.Fatalf("PutSharedDriveSnapshotPolicy with AllowPruneExistingSnapshots=true: %v", err)
+	}
+	if pruned.Policy.MaxSnapshots != 3 || pruned.ExistingCount != 3 || pruned.LockedCount != 1 {
+		t.Fatalf("expected converged max=3, existing=3, locked=1, got %+v", pruned)
+	}
+
+	// Stale digest rejected with KindPreconditionFailed.
+	if _, err := c.PutSharedDriveSnapshotPolicy(ctx, "d-media", lowerPolicy, SnapshotApplyOptions{ExpectedDigest: digest}); !IsKind(err, KindPreconditionFailed) {
+		t.Fatalf("expected KindPreconditionFailed for stale snapshot policy digest, got %v", err)
+	}
+
+	// Disabling scheduling uses PUT with enabled=true, schedule.enable=false — NEVER DELETE!
+	pausePolicy := SnapshotPolicy{
+		Enabled:      true,
+		MaxSnapshots: 3,
+		Schedule:     SnapshotSchedule{Enable: false},
+	}
+	paused, err := c.PutSharedDriveSnapshotPolicy(ctx, "d-media", pausePolicy, SnapshotApplyOptions{
+		ExpectedDigest: SnapshotPolicyDigest("d-media", pruned.Policy),
+	})
+	if err != nil {
+		t.Fatalf("PutSharedDriveSnapshotPolicy pause schedule: %v", err)
+	}
+	if !paused.Policy.Enabled || paused.Policy.Schedule.Enable || paused.ExistingCount != 3 {
+		t.Fatalf("expected enabled=true, schedule.enable=false, 3 snapshots preserved, got %+v", paused)
+	}
+	if len(srv.SnapshotSettingDeletes()) != 0 {
+		t.Fatalf("client MUST NEVER call DELETE /snapshot-settings/shared/:name, got %v", srv.SnapshotSettingDeletes())
+	}
+}

@@ -1,0 +1,264 @@
+{
+  "data": {
+    "console": {
+      "deviceId": "[REDACTED]:000000000",
+      "model": "UNASPRO",
+      "name": "UNAS Pro",
+      "sysId": "00000",
+      "timezone": "UTC"
+    },
+    "desktop": {
+      "macos": {
+        "minVersion": "",
+        "optVersion": ""
+      },
+      "windows": {
+        "minVersion": "",
+        "optVersion": ""
+      }
+    },
+    "deviceLayout": {
+      "data": [
+        [
+          {
+            "type": "lcd"
+          },
+          {
+            "slotId": "1",
+            "type": "slot"
+          },
+          {
+            "slotId": "2",
+            "type": "slot"
+          },
+          {
+            "slotId": "3",
+            "type": "slot"
+          },
+          [
+            {
+              "interface": "ethernet",
+              "interfaceName": "enp0s1",
+              "type": "network"
+            },
+            {
+              "interface": "sfp+",
+              "interfaceName": "enp0s2",
+              "type": "network"
+            }
+          ]
+        ],
+        [
+          {
+            "slotId": "4",
+            "type": "slot"
+          },
+          {
+            "slotId": "5",
+            "type": "slot"
+          },
+          {
+            "slotId": "6",
+            "type": "slot"
+          },
+          {
+            "slotId": "7",
+            "type": "slot"
+          }
+        ]
+      ],
+      "version": "v1"
+    },
+    "features": {
+      "advancedACL": {
+        "management": {
+          "supported": true
+        }
+      },
+      "drive": {
+        "compressionLevel": {
+          "supported": false
+        },
+        "dataSync": {
+          "supported": false
+        },
+        "deduplication": {
+          "supported": false
+        },
+        "recordSize": {
+          "supported": false
+        },
+        "worm": {
+          "supported": false
+        }
+      },
+      "fileSharing": {
+        "guestUpload": {
+          "supported": true
+        },
+        "userNotification": {
+          "supported": true
+        }
+      },
+      "iscsi": {
+        "lunAndHostGroupManagement": {
+          "supported": false,
+          "unsupportedCode": "E_UNIFI_OS_OUTDATED"
+        }
+      },
+      "m365": {
+        "backupCancellation": {
+          "supported": true
+        },
+        "deleteTenant": {
+          "supported": true
+        },
+        "exchange": {
+          "supported": true
+        },
+        "oneDrive": {
+          "supported": true
+        },
+        "ucsBackup": {
+          "supported": true
+        },
+        "ucsBackupDataDeletion": {
+          "supported": true
+        }
+      },
+      "ncaAuth": {
+        "localPortalAutoLogin": {
+          "supported": true
+        }
+      },
+      "photoBackup": {
+        "createDate": {
+          "supported": true
+        },
+        "iosLivePhoto": {
+          "supported": true
+        },
+        "organize": {
+          "supported": true
+        },
+        "sortByCreateTime": {
+          "supported": true
+        }
+      },
+      "remoteBackup": {
+        "b2": {
+          "supported": true
+        },
+        "dropbox": {
+          "supported": true
+        },
+        "googleDrive": {
+          "supported": true
+        },
+        "oneDrive": {
+          "supported": true
+        },
+        "s3": {
+          "supported": true
+        },
+        "ucs": {
+          "supported": true
+        },
+        "ucsRestoreToAlternateDrive": {
+          "supported": true
+        },
+        "wasabi": {
+          "supported": true
+        }
+      },
+      "storage": {
+        "pool": {
+          "supported": true
+        },
+        "setup": {
+          "supported": true
+        }
+      },
+      "storageEncryption": {
+        "firmware": {
+          "supported": true
+        }
+      },
+      "thumbnail": {
+        "uploadHEVC": {
+          "supported": true
+        }
+      },
+      "ulp": {
+        "userConsolidationViaGlobalFunc": {
+          "supported": true
+        },
+        "userSidePanelRenderedByUlpGo": {
+          "supported": true
+        }
+      },
+      "userGroup": {
+        "driveOwnerCanRemoveOtherRoles": {
+          "supported": true
+        },
+        "driveRoleManagement": {
+          "supported": true
+        }
+      }
+    },
+    "firmwareVersion": "6.0.20",
+    "hasInternet": true,
+    "mobile": "[REDACTED]",
+    "modelSpecs": {
+      "encryption": true,
+      "storage": {
+        "displayableRaidLevels": [
+          "raid1",
+          "raid5",
+          "raid6",
+          "raid10"
+        ],
+        "fileSystem": "Btrfs",
+        "globalHotSpare": true,
+        "multiplePools": true,
+        "preferRaidLevels": [
+          "raid5",
+          "raid6",
+          "raid10"
+        ],
+        "raidGroupCountLimit": {
+          "raid1": 1,
+          "raid10": 1
+        },
+        "slotCount": 7,
+        "ssdCache": false,
+        "ssdDisk": true
+      }
+    },
+    "remoteAccessEnabled": true,
+    "sshEnabled": false,
+    "ui": {
+      "cdn": "https://cdn.pkg.svc.ui.com/unifi-drive-ui/4.6.4-790dd2",
+      "dir": "./ui",
+      "index": "swai-4.6.4.js",
+      "portal": "index.html",
+      "swaiVersion": 4
+    },
+    "uidb": {
+      "guid": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      "images": {
+        "default": "00000000000000000000000000000001",
+        "nopadding": "00000000000000000000000000000002",
+        "topology": "00000000000000000000000000000003"
+      },
+      "product": {
+        "abbrev": "UNAS Pro",
+        "name": "UNAS Pro"
+      }
+    },
+    "version": "4.6.4"
+  },
+  "err": null,
+  "type": "single"
+}

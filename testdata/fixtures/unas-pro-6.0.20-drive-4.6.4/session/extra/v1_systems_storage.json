@@ -1,0 +1,14 @@
+{
+  "data": {
+    "diskInfo": {
+      "needMoreDisk": false,
+      "recommendedDiskSize": 0,
+      "slots": []
+    },
+    "estimate": 0,
+    "progress": 0,
+    "status": "healthy"
+  },
+  "err": null,
+  "type": "single"
+}

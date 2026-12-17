@@ -7,7 +7,96 @@ import (
 	"strings"
 )
 
-const deviceInfoPath = "/systems/device-info"
+const (
+	deviceInfoPath      = "/systems/device-info"
+	driveSystemInfoPath = "/systems/info"
+)
+
+// FeatureSupport mirrors one feature flag entry returned by
+// GET /proxy/drive/api/v1/systems/info.
+type FeatureSupport struct {
+	Supported       bool   `json:"supported"`
+	UnsupportedCode string `json:"unsupportedCode,omitempty"`
+}
+
+// DriveAdvancedACLFeatures mirrors features.advancedACL in GET /v1/systems/info.
+type DriveAdvancedACLFeatures struct {
+	Management FeatureSupport `json:"management"`
+}
+
+// DriveStorageOptionFeatures mirrors features.drive in GET /v1/systems/info.
+type DriveStorageOptionFeatures struct {
+	CompressionLevel FeatureSupport `json:"compressionLevel"`
+	DataSync         FeatureSupport `json:"dataSync"`
+	Deduplication    FeatureSupport `json:"deduplication"`
+	RecordSize       FeatureSupport `json:"recordSize"`
+	WORM             FeatureSupport `json:"worm"`
+}
+
+// DriveFileSharingFeatures mirrors features.fileSharing in GET /v1/systems/info.
+type DriveFileSharingFeatures struct {
+	GuestUpload      FeatureSupport `json:"guestUpload"`
+	UserNotification FeatureSupport `json:"userNotification"`
+}
+
+// DriveStorageEncryptionFeatures mirrors features.storageEncryption in GET /v1/systems/info.
+type DriveStorageEncryptionFeatures struct {
+	Firmware FeatureSupport `json:"firmware"`
+}
+
+// DriveISCSIFeatures mirrors features.iscsi in GET /v1/systems/info.
+type DriveISCSIFeatures struct {
+	LUNAndHostGroupManagement FeatureSupport `json:"lunAndHostGroupManagement"`
+}
+
+// DriveFeatures mirrors the features object in GET /v1/systems/info.
+type DriveFeatures struct {
+	AdvancedACL       DriveAdvancedACLFeatures       `json:"advancedACL"`
+	Drive             DriveStorageOptionFeatures     `json:"drive"`
+	FileSharing       DriveFileSharingFeatures       `json:"fileSharing"`
+	ISCSI             DriveISCSIFeatures             `json:"iscsi"`
+	StorageEncryption DriveStorageEncryptionFeatures `json:"storageEncryption"`
+}
+
+// DriveModelStorageSpecs mirrors modelSpecs.storage in GET /v1/systems/info.
+type DriveModelStorageSpecs struct {
+	FileSystem            string   `json:"fileSystem"`
+	DisplayableRAIDLevels []string `json:"displayableRaidLevels,omitempty"`
+	PreferRAIDLevels      []string `json:"preferRaidLevels,omitempty"`
+	GlobalHotSpare        bool     `json:"globalHotSpare"`
+	MultiplePools         bool     `json:"multiplePools"`
+	SlotCount             int      `json:"slotCount"`
+	SSDCache              bool     `json:"ssdCache"`
+	SSDDisk               bool     `json:"ssdDisk"`
+}
+
+// DriveModelSpecs mirrors modelSpecs in GET /v1/systems/info.
+type DriveModelSpecs struct {
+	Encryption bool                   `json:"encryption"`
+	Storage    DriveModelStorageSpecs `json:"storage"`
+}
+
+// DriveConsoleInfo mirrors console metadata in GET /v1/systems/info.
+type DriveConsoleInfo struct {
+	Model    string `json:"model"`
+	Name     string `json:"name"`
+	Timezone string `json:"timezone,omitempty"`
+}
+
+// DriveSystemInfo mirrors the enveloped single payload returned by
+// GET /proxy/drive/api/v1/systems/info on UNAS Pro (UniFi OS 6.0.20 / Drive 4.6.4).
+type DriveSystemInfo struct {
+	Console             DriveConsoleInfo `json:"console"`
+	FirmwareVersion     string           `json:"firmwareVersion"`
+	Version             string           `json:"version"`
+	HasInternet         bool             `json:"hasInternet"`
+	RemoteAccessEnabled bool             `json:"remoteAccessEnabled"`
+	SSHEnabled          bool             `json:"sshEnabled"`
+	Features            DriveFeatures    `json:"features"`
+	ModelSpecs          DriveModelSpecs  `json:"modelSpecs"`
+	// FileSystem is populated from ModelSpecs.Storage.FileSystem (e.g. "Btrfs").
+	FileSystem string `json:"-"`
+}
 
 // CPUInfo mirrors the cpu object returned by GET /proxy/drive/api/v2/systems/device-info.
 type CPUInfo struct {
@@ -126,6 +215,29 @@ func (c *Client) GetDeviceInfo(ctx context.Context) (DeviceInfo, error) {
 			Path:    deviceInfoPath,
 		}
 	}
+	return info, nil
+}
+
+// GetDriveSystemInfo fetches Drive 4.6.4 feature flags and model storage specs
+// from GET /proxy/drive/api/v1/systems/info (enveloped single; requires local
+// session authentication). Fails closed with KindContractDrift if required
+// version or filesystem metadata is missing.
+func (c *Client) GetDriveSystemInfo(ctx context.Context) (DriveSystemInfo, error) {
+	var info DriveSystemInfo
+	if err := c.callV1(ctx, http.MethodGet, driveSystemInfoPath, nil, &info); err != nil {
+		return DriveSystemInfo{}, err
+	}
+	if strings.TrimSpace(info.Version) == "" ||
+		strings.TrimSpace(info.ModelSpecs.Storage.FileSystem) == "" {
+		return DriveSystemInfo{}, &Error{
+			Kind:    KindContractDrift,
+			Status:  http.StatusOK,
+			Code:    "invalid_drive_system_info",
+			Message: "drive system info response missing required version or modelSpecs.storage.fileSystem: read rejected",
+			Path:    driveSystemInfoPath,
+		}
+	}
+	info.FileSystem = info.ModelSpecs.Storage.FileSystem
 	return info, nil
 }
 

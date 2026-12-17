@@ -1,0 +1,27 @@
+{
+  "data": [
+    {
+      "avatar": "",
+      "email": "[REDACTED]",
+      "firstName": "[REDACTED]",
+      "fullName": "[REDACTED]",
+      "id": "44444444-4444-4444-8444-444444444444",
+      "lastName": "[REDACTED]",
+      "username": "[REDACTED]"
+    },
+    {
+      "avatar": "",
+      "email": "[REDACTED]",
+      "firstName": "[REDACTED]",
+      "fullName": "[REDACTED]",
+      "id": "55555555-5555-4555-8555-555555555555",
+      "lastName": "[REDACTED]",
+      "username": "[REDACTED]"
+    }
+  ],
+  "err": null,
+  "limit": 2,
+  "offset": 0,
+  "total": 2,
+  "type": "collection"
+}

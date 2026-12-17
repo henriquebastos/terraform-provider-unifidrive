@@ -99,6 +99,7 @@ var sensitiveCompoundKeys = []string{
 	"fullname",
 	"firstname",
 	"lastname",
+	"displayname",
 	"apikey",
 }
 
@@ -249,13 +250,17 @@ func RedactJSONWithOptions(raw []byte, opts RedactOptions) ([]byte, error) {
 	if err := dec.Decode(&v); err != nil {
 		return nil, err
 	}
-	cleaned := redactValue("", v, opts)
+	cleaned := redactValueWithParent("", "", v, opts)
 	return json.MarshalIndent(cleaned, "", "  ")
 }
 
 func redactValue(key string, v any, opts RedactOptions) any {
+	return redactValueWithParent("", key, v, opts)
+}
+
+func redactValueWithParent(parentKey, key string, v any, opts RedactOptions) any {
 	if key != "" {
-		if isSensitiveKey(key) {
+		if isSensitiveKey(key) || isSensitiveChildKey(parentKey, key) {
 			return redactedValue
 		}
 		if opts.RedactIPs && isIPKey(key) {
@@ -266,13 +271,13 @@ func redactValue(key string, v any, opts RedactOptions) any {
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, val := range x {
-			out[k] = redactValue(k, val, opts)
+			out[k] = redactValueWithParent(key, k, val, opts)
 		}
 		return out
 	case []any:
 		out := make([]any, len(x))
 		for i, item := range x {
-			out[i] = redactValue("", item, opts)
+			out[i] = redactValueWithParent(key, "", item, opts)
 		}
 		return out
 	case string:
@@ -280,6 +285,26 @@ func redactValue(key string, v any, opts RedactOptions) any {
 	default:
 		return v
 	}
+}
+
+// isSensitiveChildKey matches contextual PII fields whose bare key name (such
+// as "name" or "label") is structural elsewhere (shared drives, storage pools,
+// groups) but holds user display-name PII under specific parent objects such
+// as appliedStorageProfile / storageProfile.
+func isSensitiveChildKey(parentKey, key string) bool {
+	if parentKey == "" || key == "" {
+		return false
+	}
+	parentJoined := strings.Join(splitKeyWords(parentKey), "")
+	switch parentJoined {
+	case "appliedstorageprofile", "storageprofile":
+		childJoined := strings.Join(splitKeyWords(key), "")
+		switch childJoined {
+		case "name", "displayname", "profilename", "label", "nickname":
+			return true
+		}
+	}
+	return false
 }
 
 func isSensitiveKey(key string) bool {

@@ -1,0 +1,91 @@
+{
+  "data": [
+    {
+      "appliedStorageProfile": {
+        "enable": true,
+        "id": "88888888-8888-4888-8888-888888888888",
+        "name": "[REDACTED]",
+        "quota": -1,
+        "storagePoolId": "11111111-1111-4111-8111-111111111111"
+      },
+      "avatar": "",
+      "createdAt": "2026-01-01T00:00:00Z",
+      "email": "[REDACTED]",
+      "emailStatus": "[REDACTED]",
+      "employeeNumber": "",
+      "firstName": "[REDACTED]",
+      "fullName": "[REDACTED]",
+      "groupIds": [
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+      ],
+      "hasUniFiSsoId": true,
+      "id": "44444444-4444-4444-8444-444444444444",
+      "isInSyncWithSambaAccount": false,
+      "isOwner": true,
+      "lastLogin": "2026-01-01T00:00:00Z",
+      "lastName": "[REDACTED]",
+      "linkedToAD": false,
+      "mustChangePassword": "[REDACTED]",
+      "onboardTime": 0,
+      "quickStart": false,
+      "roles": [
+        {
+          "level": 1,
+          "systemKey": "[REDACTED]"
+        }
+      ],
+      "sharedDrives": null,
+      "ssoId": "33333333-3333-4333-8333-333333333333",
+      "status": "active",
+      "uidSsoId": "",
+      "usage": 65536,
+      "username": "[REDACTED]"
+    },
+    {
+      "appliedStorageProfile": {
+        "enable": false,
+        "id": "99999999-9999-4999-8999-999999999999",
+        "name": "[REDACTED]",
+        "quota": 0,
+        "storagePoolId": ""
+      },
+      "avatar": "",
+      "createdAt": "2026-01-01T00:00:00Z",
+      "email": "[REDACTED]",
+      "emailStatus": "[REDACTED]",
+      "employeeNumber": "",
+      "firstName": "[REDACTED]",
+      "fullName": "[REDACTED]",
+      "groupIds": [
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+      ],
+      "hasUniFiSsoId": false,
+      "id": "55555555-5555-4555-8555-555555555555",
+      "isInSyncWithSambaAccount": true,
+      "isOwner": false,
+      "lastLogin": "2026-01-01T00:00:00Z",
+      "lastName": "[REDACTED]",
+      "linkedToAD": false,
+      "mustChangePassword": "[REDACTED]",
+      "onboardTime": 0,
+      "quickStart": false,
+      "roles": [
+        {
+          "level": 2,
+          "systemKey": "[REDACTED]"
+        }
+      ],
+      "sharedDrives": null,
+      "ssoId": "",
+      "status": "active",
+      "uidSsoId": "",
+      "usage": 0,
+      "username": "[REDACTED]"
+    }
+  ],
+  "err": null,
+  "limit": 2,
+  "offset": 0,
+  "total": 2,
+  "type": "collection"
+}

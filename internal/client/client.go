@@ -452,8 +452,9 @@ func csrfToken(h http.Header) string {
 
 // envelope is the common shape of Drive responses.
 type envelope struct {
-	Type string          `json:"type"`
-	Data json.RawMessage `json:"data"`
+	Type  string          `json:"type"`
+	Data  json.RawMessage `json:"data"`
+	Total *int            `json:"total,omitempty"`
 }
 
 // envelopeMode controls whether doPrefix unwraps Drive's {type, err, data}
@@ -472,28 +473,41 @@ func (c *Client) call(ctx context.Context, method, path string, in, out any) err
 
 // callV1 sends a request to /proxy/drive/api/v1 (requires a local session).
 func (c *Client) callV1(ctx context.Context, method, path string, in, out any) error {
-	return c.callWithPrefix(ctx, apiV1Prefix, method, path, in, out, true, envelopeDrive)
+	return c.callWithPrefixHeaders(ctx, apiV1Prefix, method, path, nil, in, out, true, envelopeDrive)
+}
+
+// callV1WithHeaders sends a request to /proxy/drive/api/v1 (requires a local
+// session) with per-request extra headers (such as a short-lived storage-pool
+// encryption Authorization: Bearer token scoped strictly to one request).
+func (c *Client) callV1WithHeaders(ctx context.Context, method, path string, headers map[string]string, in, out any) error {
+	return c.callWithPrefixHeaders(ctx, apiV1Prefix, method, path, headers, in, out, true, envelopeDrive)
 }
 
 // callV1AllowAPIKey sends a request to /proxy/drive/api/v1 for routes verified
 // to work under both session and API key auth (such as GET /blacklist).
 func (c *Client) callV1AllowAPIKey(ctx context.Context, method, path string, in, out any) error {
-	return c.callWithPrefix(ctx, apiV1Prefix, method, path, in, out, false, envelopeDrive)
+	return c.callWithPrefixHeaders(ctx, apiV1Prefix, method, path, nil, in, out, false, envelopeDrive)
 }
 
 // callV2 sends a request to /proxy/drive/api/v2 (supports both session and API key).
 func (c *Client) callV2(ctx context.Context, method, path string, in, out any) error {
-	return c.callWithPrefix(ctx, apiV2Prefix, method, path, in, out, false, envelopeDrive)
+	return c.callWithPrefixHeaders(ctx, apiV2Prefix, method, path, nil, in, out, false, envelopeDrive)
+}
+
+// callV2Session sends a request to /proxy/drive/api/v2 for routes that require
+// a local session (such as per-drive ACL/member mutations and v2 ACL settings).
+func (c *Client) callV2Session(ctx context.Context, method, path string, in, out any) error {
+	return c.callWithPrefixHeaders(ctx, apiV2Prefix, method, path, nil, in, out, true, envelopeDrive)
 }
 
 // callRaw sends a request to an absolute path (such as /api/system or
 // /proxy/users/api/v2/users) without Drive envelope unwrapping, allowing
 // callers to validate non-Drive envelopes directly.
 func (c *Client) callRaw(ctx context.Context, method, fullPath string, in, out any) error {
-	return c.callWithPrefix(ctx, "", method, fullPath, in, out, false, envelopeRaw)
+	return c.callWithPrefixHeaders(ctx, "", method, fullPath, nil, in, out, false, envelopeRaw)
 }
 
-func (c *Client) callWithPrefix(ctx context.Context, prefix, method, path string, in, out any, sessionOnly bool, mode envelopeMode) error {
+func (c *Client) callWithPrefixHeaders(ctx context.Context, prefix, method, path string, headers map[string]string, in, out any, sessionOnly bool, mode envelopeMode) error {
 	if c.authMode == AuthModeAPIKey {
 		if sessionOnly {
 			return &Error{
@@ -503,7 +517,7 @@ func (c *Client) callWithPrefix(ctx context.Context, prefix, method, path string
 				Path:    path,
 			}
 		}
-		return c.doPrefix(ctx, prefix, method, path, in, out, mode)
+		return c.doPrefixWithHeaders(ctx, prefix, method, path, headers, in, out, mode)
 	}
 
 	c.mu.Lock()
@@ -518,7 +532,7 @@ func (c *Client) callWithPrefix(ctx context.Context, prefix, method, path string
 		c.mu.Unlock()
 	}
 
-	err := c.doPrefix(ctx, prefix, method, path, in, out, mode)
+	err := c.doPrefixWithHeaders(ctx, prefix, method, path, headers, in, out, mode)
 	if err == nil {
 		return nil
 	}
@@ -532,13 +546,13 @@ func (c *Client) callWithPrefix(ctx context.Context, prefix, method, path string
 			if err := c.loginIfStale(ctx, gen); err != nil {
 				return err
 			}
-			return c.doPrefix(ctx, prefix, method, path, in, out, mode)
+			return c.doPrefixWithHeaders(ctx, prefix, method, path, headers, in, out, mode)
 		}
 	}
 	return err
 }
 
-func (c *Client) doPrefix(ctx context.Context, prefix, method, path string, in, out any, mode envelopeMode) error {
+func (c *Client) doPrefixWithHeaders(ctx context.Context, prefix, method, path string, headers map[string]string, in, out any, mode envelopeMode) error {
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -554,6 +568,9 @@ func (c *Client) doPrefix(ctx context.Context, prefix, method, path string, in, 
 	req.Header.Set("Accept", "application/json")
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
 	}
 	if c.authMode == AuthModeSession {
 		if method == http.MethodGet || method == http.MethodHead {
@@ -692,6 +709,20 @@ func (c *Client) doPrefix(ctx context.Context, prefix, method, path string, in, 
 				Code:    "missing_data",
 				Message: "response envelope missing data field",
 				Path:    path,
+			}
+		}
+		if env.Type == "collection" && env.Total != nil {
+			var items []json.RawMessage
+			if err := json.Unmarshal(env.Data, &items); err == nil {
+				if *env.Total < 0 || *env.Total > len(items) {
+					return &Error{
+						Kind:    KindContractDrift,
+						Status:  resp.StatusCode,
+						Code:    "partial_collection",
+						Message: fmt.Sprintf("collection envelope returned incomplete page (%d of %d items): read rejected", len(items), *env.Total),
+						Path:    path,
+					}
+				}
 			}
 		}
 		if err := json.Unmarshal(env.Data, out); err != nil {
