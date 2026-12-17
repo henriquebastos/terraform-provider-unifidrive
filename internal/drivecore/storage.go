@@ -142,6 +142,7 @@ func (p StoragePool) ValidateRAIDGroups() error {
 			return &Violation{
 				Reason:  ReasonInvalidRAID,
 				ID:      p.ID,
+				Status:  "empty_rg_id",
 				Message: "storage pool RAID group entry has empty id: read rejected",
 			}
 		}
@@ -149,7 +150,9 @@ func (p StoragePool) ValidateRAIDGroups() error {
 			return &Violation{
 				Reason:  ReasonInvalidRAID,
 				ID:      p.ID,
-				Message: fmt.Sprintf("duplicate RAID group id %q in storage pool %q: read rejected", safeIdent(rg.ID), safeIdent(p.ID)),
+				IDs:     []string{rg.ID},
+				Status:  "duplicate_rg_id",
+				Message: fmt.Sprintf("duplicate RAID group id %q in storage pool %q: read rejected", rg.ID, p.ID),
 			}
 		}
 		seenRG[rg.ID] = true
@@ -165,15 +168,17 @@ func (p StoragePool) ValidateRAIDGroups() error {
 		return &Violation{
 			Reason:  ReasonInvalidRAID,
 			ID:      p.ID,
-			Message: fmt.Sprintf("storage pool %q activeRaidGroupId does not match any RAID group: read rejected", safeIdent(p.ID)),
+			Status:  "dangling_active_rg",
+			Message: fmt.Sprintf("storage pool %q activeRaidGroupId does not match any RAID group: read rejected", p.ID),
 		}
 	}
 	if activeID == "" && nonCacheCount > 1 {
 		return &Violation{
 			Reason:  ReasonInvalidRAID,
 			ID:      p.ID,
+			Status:  "ambiguous_rg",
 			Actual:  int64(nonCacheCount),
-			Message: fmt.Sprintf("storage pool %q has %d non-cache RAID groups without activeRaidGroupId: read rejected", safeIdent(p.ID), nonCacheCount),
+			Message: fmt.Sprintf("storage pool %q has %d non-cache RAID groups without activeRaidGroupId: read rejected", p.ID, nonCacheCount),
 		}
 	}
 	return nil

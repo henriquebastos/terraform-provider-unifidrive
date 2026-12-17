@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/parser"
 	"go/token"
 	"go/types"
@@ -17,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 )
 
 func repoRoot(t *testing.T) string {
@@ -142,8 +145,9 @@ func loadModulePackageNames(t *testing.T, root string) map[string]string {
 // *types.PkgName references from shadowing local variables/parameters and
 // resolving major-versioned paths like math/rand/v2 -> rand).
 type stubPackageImporter struct {
-	known map[string]string
-	cache map[string]*types.Package
+	known      map[string]string
+	cache      map[string]*types.Package
+	extraTypes map[string]func(*types.Package)
 }
 
 func (s *stubPackageImporter) Import(impPath string) (*types.Package, error) {
@@ -155,6 +159,9 @@ func (s *stubPackageImporter) Import(impPath string) (*types.Package, error) {
 		name = inferPackageName(impPath)
 	}
 	pkg := types.NewPackage(impPath, name)
+	if populate := s.extraTypes[impPath]; populate != nil {
+		populate(pkg)
+	}
 	pkg.MarkComplete()
 	s.cache[impPath] = pkg
 	return pkg, nil
@@ -483,20 +490,98 @@ func TestWalkProdGoFilesIncludesNestedToolsDirAndSkipsSubmodules(t *testing.T) {
 	}
 }
 
-func readModulePath(t *testing.T, root string) string {
-	t.Helper()
-	b, err := os.ReadFile(filepath.Join(root, "go.mod"))
-	if err != nil {
-		t.Fatalf("read go.mod: %v", err)
-	}
-	for _, line := range strings.Split(string(b), "\n") {
+func parseGoModModulePath(content string) (string, error) {
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := stripGoModComment(rawLine)
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "module ") {
-			return strings.TrimSpace(strings.TrimPrefix(line, "module "))
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "module") {
+			continue
+		}
+		rest := line[len("module"):]
+		if len(rest) == 0 || (rest[0] != ' ' && rest[0] != '\t') {
+			continue
+		}
+		rest = strings.TrimSpace(rest)
+		if rest == "" {
+			return "", fmt.Errorf("empty module directive")
+		}
+		if rest[0] == '"' || rest[0] == '`' {
+			unq, err := strconv.Unquote(rest)
+			if err != nil {
+				return "", fmt.Errorf("invalid quoted module path %q: %w", rest, err)
+			}
+			if unq == "" {
+				return "", fmt.Errorf("empty quoted module path")
+			}
+			return unq, nil
+		}
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			return "", fmt.Errorf("empty module path")
+		}
+		return fields[0], nil
+	}
+	return "", fmt.Errorf("go.mod missing module directive")
+}
+
+func stripGoModComment(line string) string {
+	inDouble := false
+	inBacktick := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inBacktick {
+			if c == '`' {
+				inBacktick = false
+			}
+			continue
+		}
+		if inDouble {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '`':
+			inBacktick = true
+		case '/':
+			if i+1 < len(line) && line[i+1] == '/' {
+				return line[:i]
+			}
 		}
 	}
-	t.Fatal("go.mod missing module directive")
-	return ""
+	return line
+}
+
+func readModulePath(t *testing.T, root string) string {
+	t.Helper()
+	cmd := exec.Command("go", "list", "-m", "-f", "{{.Path}}")
+	cmd.Dir = root
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("go list -m failed: %v: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	modPath := strings.TrimSpace(stdout.String())
+	if modPath == "" {
+		t.Fatal("go list -m returned empty module path")
+	}
+	return modPath
 }
 
 func walkAllGoFiles(dir string) ([]string, error) {
@@ -534,30 +619,33 @@ func checkPackageDAG(
 	prodAllowed, testAllowed map[string]map[string]bool,
 	stdlibOnlyProd map[string]bool,
 	stdlib map[string]string,
-) ([]string, error) {
+) ([]string, map[string]bool, error) {
 	files, err := walkAllGoFiles(root)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	fset := token.NewFileSet()
 	var violations []string
+	seenProd := make(map[string]bool)
 	for _, filePath := range files {
 		relDir, err := filepath.Rel(root, filepath.Dir(filePath))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		pkgRel := filepath.ToSlash(relDir)
 		isTest := strings.HasSuffix(filePath, "_test.go")
 
 		_, paths, dotViolations, err := parseFileAndCheckDotImports(fset, filePath)
 		if err != nil {
-			return nil, fmt.Errorf("parse %s: %w", filePath, err)
+			return nil, nil, fmt.Errorf("parse %s: %w", filePath, err)
 		}
 		violations = append(violations, dotViolations...)
 
 		rules := prodAllowed
 		if isTest {
 			rules = testAllowed
+		} else {
+			seenProd[pkgRel] = true
 		}
 		allowed, knownPkg := rules[pkgRel]
 		if !knownPkg {
@@ -587,7 +675,7 @@ func checkPackageDAG(
 			}
 		}
 	}
-	return violations, nil
+	return violations, seenProd, nil
 }
 
 // TestPackageDAG enforces the exact directed production and test-only package
@@ -630,9 +718,14 @@ func TestPackageDAG(t *testing.T) {
 		"internal/testnas":   true,
 	}
 
-	violations, err := checkPackageDAG(root, modPath, prodAllowed, testAllowed, stdlibOnlyProd, stdlib)
+	violations, seenProd, err := checkPackageDAG(root, modPath, prodAllowed, testAllowed, stdlibOnlyProd, stdlib)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for expectedPkg := range prodAllowed {
+		if !seenProd[expectedPkg] {
+			t.Errorf("expected production package %q was not discovered during DAG walk", expectedPkg)
+		}
 	}
 	for _, v := range violations {
 		t.Error(v)
@@ -692,20 +785,82 @@ func TestDriveCoreImports(t *testing.T) {
 	}
 }
 
-func isClientErrorSelector(expr ast.Expr, info *types.Info, clientPkgPath string) (string, bool) {
-	sel, ok := expr.(*ast.SelectorExpr)
-	if !ok || (sel.Sel.Name != "Error" && sel.Sel.Name != "APIError") {
+func populateClientErrorTypes(pkg *types.Package) {
+	errObj := types.NewTypeName(token.NoPos, pkg, "Error", nil)
+	errNamed := types.NewNamed(errObj, types.NewStruct(nil, nil), nil)
+	pkg.Scope().Insert(errObj)
+
+	apiErrObj := types.NewTypeName(token.NoPos, pkg, "APIError", nil)
+	_ = types.NewAlias(apiErrObj, errNamed)
+	pkg.Scope().Insert(apiErrObj)
+}
+
+func isClientErrorNamed(t types.Type, clientPkgPath string) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	named, ok := t.(*types.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
+		return false
+	}
+	return named.Obj().Pkg().Path() == clientPkgPath && named.Obj().Name() == "Error"
+}
+
+func isConstStringExpr(expr ast.Expr, info *types.Info) (string, bool) {
+	tv, ok := info.Types[expr]
+	if !ok || tv.Value == nil || tv.Value.Kind() != constant.String {
 		return "", false
 	}
-	ident, ok := sel.X.(*ast.Ident)
-	if !ok {
-		return "", false
+	return constant.StringVal(tv.Value), true
+}
+
+// visitTopLevelConstStrings invokes fn for each outermost constant string
+// expression in f (evaluating string literals AND constant concatenations via
+// go/types), skipping import paths and same-package const identifier uses to
+// avoid duplicate reporting.
+func visitTopLevelConstStrings(f *ast.File, pkg *types.Package, info *types.Info, fn func(ast.Expr, string)) {
+	importPaths := make(map[*ast.BasicLit]bool, len(f.Imports))
+	for _, imp := range f.Imports {
+		importPaths[imp.Path] = true
 	}
-	pkgName, ok := info.Uses[ident].(*types.PkgName)
-	if !ok || pkgName.Imported().Path() != clientPkgPath {
-		return "", false
-	}
-	return ident.Name + "." + sel.Sel.Name, true
+
+	var stack []ast.Node
+	ast.Inspect(f, func(n ast.Node) bool {
+		if n == nil {
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+			return false
+		}
+		var parent ast.Node
+		if len(stack) > 0 {
+			parent = stack[len(stack)-1]
+		}
+		stack = append(stack, n)
+
+		expr, ok := n.(ast.Expr)
+		if !ok {
+			return true
+		}
+		if lit, isLit := expr.(*ast.BasicLit); isLit && importPaths[lit] {
+			return true
+		}
+		if parentExpr, ok := parent.(ast.Expr); ok {
+			if _, parentIsConst := isConstStringExpr(parentExpr, info); parentIsConst {
+				return true
+			}
+		}
+		if ident, isIdent := expr.(*ast.Ident); isIdent {
+			if cObj, ok := info.Uses[ident].(*types.Const); ok && cObj.Pkg() == pkg {
+				return true
+			}
+		}
+		if val, ok := isConstStringExpr(expr, info); ok {
+			fn(expr, val)
+		}
+		return true
+	})
 }
 
 func checkProviderBoundaries(files []string, clientPkgPath string, knownNames map[string]string) ([]string, error) {
@@ -739,51 +894,63 @@ func checkProviderBoundaries(files []string, clientPkgPath string, knownNames ma
 		}
 
 		info := &types.Info{
-			Uses: make(map[*ast.Ident]types.Object),
+			Types: make(map[ast.Expr]types.TypeAndValue),
+			Uses:  make(map[*ast.Ident]types.Object),
 		}
 		conf := types.Config{
 			Importer: &stubPackageImporter{
 				known: knownNames,
 				cache: make(map[string]*types.Package),
+				extraTypes: map[string]func(*types.Package){
+					clientPkgPath: populateClientErrorTypes,
+				},
 			},
 			Error: func(error) {},
 		}
-		_, _ = conf.Check(dir, fset, parsed, info)
+		pkg, _ := conf.Check(dir, fset, parsed, info)
 
 		for _, f := range parsed {
-			importPaths := make(map[*ast.BasicLit]bool, len(f.Imports))
-			for _, imp := range f.Imports {
-				importPaths[imp.Path] = true
-			}
+			visitTopLevelConstStrings(f, pkg, info, func(expr ast.Expr, val string) {
+				if strings.Contains(val, "/proxy/") {
+					violations = append(violations, fmt.Sprintf("%s: raw NAS /proxy/ path constant %q is forbidden in internal/provider (use internal/client endpoint helpers)",
+						fset.Position(expr.Pos()), val))
+				}
+			})
 
 			ast.Inspect(f, func(n ast.Node) bool {
 				switch node := n.(type) {
-				case *ast.BasicLit:
-					if node.Kind == token.STRING && !importPaths[node] {
-						if val, err := strconv.Unquote(node.Value); err == nil && strings.Contains(val, "/proxy/") {
-							violations = append(violations, fmt.Sprintf("%s: raw NAS /proxy/ path literal %q is forbidden in internal/provider (use internal/client endpoint helpers)",
-								fset.Position(node.Pos()), val))
-						}
-					}
 				case *ast.CompositeLit:
-					if label, ok := isClientErrorSelector(node.Type, info, clientPkgPath); ok {
-						violations = append(violations, fmt.Sprintf("%s: constructing %s in internal/provider is forbidden",
-							fset.Position(node.Pos()), label))
+					if tv, ok := info.Types[node]; ok && tv.Type != nil {
+						t := tv.Type
+						if ptr, isPtr := types.Unalias(t).(*types.Pointer); isPtr {
+							t = ptr.Elem()
+						}
+						if isClientErrorNamed(t, clientPkgPath) {
+							violations = append(violations, fmt.Sprintf("%s: constructing client.Error (%s) in internal/provider is forbidden",
+								fset.Position(node.Pos()), tv.Type))
+						}
 					}
 				case *ast.CallExpr:
 					fnIdent, ok := node.Fun.(*ast.Ident)
 					if ok && fnIdent.Name == "new" && len(node.Args) == 1 {
 						if _, isBuiltin := info.Uses[fnIdent].(*types.Builtin); isBuiltin {
-							if label, ok := isClientErrorSelector(node.Args[0], info, clientPkgPath); ok {
-								violations = append(violations, fmt.Sprintf("%s: constructing new(%s) in internal/provider is forbidden",
-									fset.Position(node.Pos()), label))
+							if tv, ok := info.Types[node]; ok && tv.Type != nil {
+								if ptr, isPtr := types.Unalias(tv.Type).(*types.Pointer); isPtr && isClientErrorNamed(ptr.Elem(), clientPkgPath) {
+									violations = append(violations, fmt.Sprintf("%s: constructing new(client.Error) in internal/provider is forbidden",
+										fset.Position(node.Pos())))
+								}
 							}
 						}
 					}
 				case *ast.ValueSpec:
-					if label, ok := isClientErrorSelector(node.Type, info, clientPkgPath); ok {
-						violations = append(violations, fmt.Sprintf("%s: declaring value of %s in internal/provider is forbidden (use *client.Error with errors.As)",
-							fset.Position(node.Pos()), label))
+					// Flag zero-value construction (`var e client.Error` or alias `var e E`),
+					// while permitting explicitly initialized copies (`var copyErr client.Error = *ce`)
+					// and pointer declarations (`var ce *client.Error` for errors.As).
+					if len(node.Values) == 0 && node.Type != nil {
+						if tv, ok := info.Types[node.Type]; ok && isClientErrorNamed(tv.Type, clientPkgPath) {
+							violations = append(violations, fmt.Sprintf("%s: zero-value declaration of client.Error (%s) in internal/provider is forbidden (use *client.Error with errors.As)",
+								fset.Position(node.Pos()), tv.Type))
+						}
 					}
 				}
 				return true
@@ -793,9 +960,10 @@ func checkProviderBoundaries(files []string, clientPkgPath string, knownNames ma
 	return violations, nil
 }
 
-// TestProviderBoundaries bans reflect imports, raw /proxy/ path literals, and
-// provider-constructed client.Error/client.APIError values in non-test
-// internal/provider/*.go.
+// TestProviderBoundaries bans reflect imports, raw /proxy/ path constants, and
+// provider-constructed client.Error/client.APIError values (including through
+// type aliases, elided composite literals, new(), and zero-value vars) in
+// non-test internal/provider/*.go.
 func TestProviderBoundaries(t *testing.T) {
 	root := repoRoot(t)
 	modPath := readModulePath(t, root)
@@ -822,52 +990,106 @@ func TestProviderBoundaries(t *testing.T) {
 	}
 }
 
-func checkForbiddenStringLiterals(files []string, forbidden []string) ([]string, error) {
-	fset := token.NewFileSet()
-	var violations []string
-	for _, filePath := range files {
-		f, _, dotViolations, err := parseFileAndCheckDotImports(fset, filePath)
-		if err != nil {
-			return nil, fmt.Errorf("parse %s: %w", filePath, err)
-		}
-		violations = append(violations, dotViolations...)
+func isWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
+}
 
-		importPaths := make(map[*ast.BasicLit]bool, len(f.Imports))
-		for _, imp := range f.Imports {
-			importPaths[imp.Path] = true
+func containsWordFold(s, word string) bool {
+	lower := strings.ToLower(s)
+	target := strings.ToLower(word)
+	offset := 0
+	for {
+		idx := strings.Index(lower[offset:], target)
+		if idx < 0 {
+			return false
 		}
-
-		ast.Inspect(f, func(n ast.Node) bool {
-			lit, ok := n.(*ast.BasicLit)
-			if !ok || lit.Kind != token.STRING || importPaths[lit] {
-				return true
-			}
-			val, err := strconv.Unquote(lit.Value)
-			if err != nil {
-				return true
-			}
-			for _, term := range forbidden {
-				if strings.Contains(val, term) {
-					violations = append(violations, fmt.Sprintf("%s: forbidden Terraform/OpenTofu/env string %q in literal %q",
-						fset.Position(lit.Pos()), term, val))
-				}
-			}
+		start := offset + idx
+		end := start + len(target)
+		beforeOK := true
+		if start > 0 {
+			r, _ := utf8.DecodeLastRuneInString(lower[:start])
+			beforeOK = !isWordRune(r)
+		}
+		afterOK := true
+		if end < len(lower) {
+			r, _ := utf8.DecodeRuneInString(lower[end:])
+			afterOK = !isWordRune(r)
+		}
+		if beforeOK && afterOK {
 			return true
-		})
+		}
+		offset = start + len(target)
+	}
+}
+
+func findForbiddenTerraformTerms(val string) []string {
+	var hits []string
+	if containsWordFold(val, "tofu") {
+		hits = append(hits, "tofu")
+	}
+	if containsWordFold(val, "terraform") {
+		hits = append(hits, "terraform")
+	}
+	if strings.Contains(strings.ToLower(val), "unifidrive_") {
+		hits = append(hits, "unifidrive_")
+	}
+	return hits
+}
+
+func checkNoTerraformVocabulary(files []string, knownNames map[string]string) ([]string, error) {
+	byDir := make(map[string][]string)
+	for _, filePath := range files {
+		dir := filepath.Dir(filePath)
+		byDir[dir] = append(byDir[dir], filePath)
+	}
+	dirs := make([]string, 0, len(byDir))
+	for dir := range byDir {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+
+	var violations []string
+	for _, dir := range dirs {
+		fset := token.NewFileSet()
+		var parsed []*ast.File
+		for _, filePath := range byDir[dir] {
+			f, _, dotViolations, err := parseFileAndCheckDotImports(fset, filePath)
+			if err != nil {
+				return nil, fmt.Errorf("parse %s: %w", filePath, err)
+			}
+			violations = append(violations, dotViolations...)
+			parsed = append(parsed, f)
+		}
+
+		info := &types.Info{
+			Types: make(map[ast.Expr]types.TypeAndValue),
+			Uses:  make(map[*ast.Ident]types.Object),
+		}
+		conf := types.Config{
+			Importer: &stubPackageImporter{
+				known: knownNames,
+				cache: make(map[string]*types.Package),
+			},
+			Error: func(error) {},
+		}
+		pkg, _ := conf.Check(dir, fset, parsed, info)
+
+		for _, f := range parsed {
+			visitTopLevelConstStrings(f, pkg, info, func(expr ast.Expr, val string) {
+				for _, term := range findForbiddenTerraformTerms(val) {
+					violations = append(violations, fmt.Sprintf("%s: forbidden Terraform/OpenTofu/env vocabulary %q in constant %q",
+						fset.Position(expr.Pos()), term, val))
+				}
+			})
+		}
 	}
 	return violations, nil
 }
 
-var forbiddenTerraformVocabulary = []string{
-	"tofu ",
-	"terraform ",
-	"UNIFIDRIVE_",
-	"unifidrive_",
-}
-
-// TestNoTerraformVocabulary bans Terraform/OpenTofu/HCL/env strings ("tofu ",
-// "terraform ", "UNIFIDRIVE_", "unifidrive_") in non-test internal/drivecore
-// and internal/client production files.
+// TestNoTerraformVocabulary bans Terraform/OpenTofu/HCL/env vocabulary
+// (case-insensitive word-boundary "tofu"/"terraform" and "UNIFIDRIVE_"/
+// "unifidrive_", including evaluated constant concatenations) in non-test
+// internal/drivecore and internal/client production files.
 func TestNoTerraformVocabulary(t *testing.T) {
 	root := repoRoot(t)
 	var files []string
@@ -877,12 +1099,82 @@ func TestNoTerraformVocabulary(t *testing.T) {
 		t.Fatal("expected production Go files in internal/drivecore and internal/client")
 	}
 
-	violations, err := checkForbiddenStringLiterals(files, forbiddenTerraformVocabulary)
+	known := make(map[string]string)
+	for k, v := range loadStdlibPackages(t) {
+		known[k] = v
+	}
+	for k, v := range loadModulePackageNames(t, root) {
+		known[k] = v
+	}
+
+	violations, err := checkNoTerraformVocabulary(files, known)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, v := range violations {
 		t.Error(v)
+	}
+}
+
+func TestParseGoModModulePath(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    string
+		wantErr bool
+	}{
+		{
+			name:    "plain",
+			content: "module example.com/mod\n\ngo 1.26\n",
+			want:    "example.com/mod",
+		},
+		{
+			name:    "trailing_comment",
+			content: "module example.com/mod // primary module\n\ngo 1.26\n",
+			want:    "example.com/mod",
+		},
+		{
+			name:    "double_quoted",
+			content: "module \"example.com/mod\"\n\ngo 1.26\n",
+			want:    "example.com/mod",
+		},
+		{
+			name:    "double_quoted_with_comment",
+			content: "module \"example.com/mod\" // quoted path\n\ngo 1.26\n",
+			want:    "example.com/mod",
+		},
+		{
+			name:    "backtick_quoted_with_comment",
+			content: "module `example.com/mod` // raw path\n",
+			want:    "example.com/mod",
+		},
+		{
+			name:    "comment_before_module",
+			content: "// module fake.example/commented\nmodule real.example/mod\n",
+			want:    "real.example/mod",
+		},
+		{
+			name:    "missing_module",
+			content: "go 1.26\n",
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseGoModModulePath(tc.content)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("parseGoModModulePath = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -916,18 +1208,29 @@ func TestPackageDAGPositiveAndNegative(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		write("go.mod", "module "+mod+"\n\ngo 1.26\n")
+		write("go.mod", "module \""+mod+"\" // quoted with comment\n\ngo 1.26\n")
 		write("internal/drivecore/core.go", "package drivecore\nimport \"strings\"\nvar _ = strings.TrimSpace\n")
 		write("internal/client/client.go", "package client\nimport _ \""+mod+"/internal/drivecore\"\n")
 		write("internal/provider/provider.go", "package provider\nimport (\n\t_ \""+mod+"/internal/client\"\n\t_ \""+mod+"/internal/drivecore\"\n)\n")
 		write("internal/provider/provider_test.go", "package provider\nimport _ \""+mod+"/internal/testnas\"\n")
 
-		violations, err := checkPackageDAG(root, mod, prodAllowed, testAllowed, stdlibOnly, stdlib)
+		modBytes, err := os.ReadFile(filepath.Join(root, "go.mod"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsedMod, err := parseGoModModulePath(string(modBytes))
+		if err != nil {
+			t.Fatal(err)
+		}
+		violations, seenProd, err := checkPackageDAG(root, parsedMod, prodAllowed, testAllowed, stdlibOnly, stdlib)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(violations) != 0 {
 			t.Fatalf("expected 0 violations, got %v", violations)
+		}
+		if !seenProd["internal/drivecore"] || !seenProd["internal/client"] || !seenProd["internal/provider"] {
+			t.Fatalf("expected core packages in seenProd, got %v", seenProd)
 		}
 	})
 
@@ -948,7 +1251,7 @@ func TestPackageDAGPositiveAndNegative(t *testing.T) {
 		write("internal/client/bad.go", "package client\nimport _ \""+mod+"/internal/provider\"\n")
 		write("internal/provider/bad.go", "package provider\nimport _ \""+mod+"/internal/testnas\"\n")
 
-		violations, err := checkPackageDAG(root, mod, prodAllowed, testAllowed, stdlibOnly, stdlib)
+		violations, _, err := checkPackageDAG(root, mod, prodAllowed, testAllowed, stdlibOnly, stdlib)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1027,7 +1330,7 @@ func TestProviderBoundariesPositiveAndNegative(t *testing.T) {
 	}
 	known[clientPath] = "client"
 
-	t.Run("reading_client_error_pointer_and_shadowed_local_allowed", func(t *testing.T) {
+	t.Run("reading_client_error_pointer_typed_copy_and_shadowed_local_allowed", func(t *testing.T) {
 		dir := t.TempDir()
 		f := filepath.Join(dir, "good.go")
 		src := `package provider
@@ -1037,13 +1340,17 @@ import (
 	cli "example.com/mod/internal/client"
 )
 
-type local struct{}
 type Error struct{}
 
 func ok(err error) bool {
 	var ce *cli.Error
+	if errors.As(err, &ce) && ce != nil {
+		var copied cli.Error = *ce
+		_ = copied
+		return true
+	}
 	_ = Error{}
-	return errors.As(err, &ce)
+	return false
 }
 `
 		if err := os.WriteFile(f, []byte(src), 0o600); err != nil {
@@ -1058,7 +1365,7 @@ func ok(err error) bool {
 		}
 	})
 
-	t.Run("reflect_proxy_literal_and_aliased_client_error_construction_rejected", func(t *testing.T) {
+	t.Run("aliases_elided_lits_const_concat_proxy_and_construction_rejected", func(t *testing.T) {
 		dir := t.TempDir()
 		f := filepath.Join(dir, "bad.go")
 		src := `package provider
@@ -1068,14 +1375,22 @@ import (
 	cli "example.com/mod/internal/client"
 )
 
+type errAlias = cli.Error
+type nestedAlias = errAlias
+
+const pPrefix = "/pro"
+
 func bad() {
 	_ = reflect.TypeOf(0)
 	_ = "/proxy/drive/api/v1/shared"
-	_ = ` + "`GET /proxy/users/api/v2/users`" + `
+	_ = pPrefix + "xy/users/api/v2/users"
 	_ = &cli.Error{}
 	_ = cli.APIError{}
-	_ = new(cli.Error)
-	var v cli.Error
+	_ = &errAlias{}
+	_ = []*cli.Error{{}}
+	_ = []nestedAlias{{}}
+	_ = new(nestedAlias)
+	var v errAlias
 	_ = v
 }
 `
@@ -1086,14 +1401,27 @@ func bad() {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(violations) != 7 {
-			t.Fatalf("expected 7 violations (reflect + 2 /proxy/ + &Error{} + APIError{} + new(Error) + var Error), got %d: %v", len(violations), violations)
+		// Expected 10 violations:
+		// 1. reflect import
+		// 2. literal "/proxy/..."
+		// 3. const concat pPrefix + "xy/..."
+		// 4. &cli.Error{}
+		// 5. cli.APIError{}
+		// 6. &errAlias{}
+		// 7. []*cli.Error{{}} (elided inner {})
+		// 8. []nestedAlias{{}} (elided inner {})
+		// 9. new(nestedAlias)
+		// 10. var v errAlias
+		if len(violations) != 10 {
+			t.Fatalf("expected 10 violations, got %d: %v", len(violations), violations)
 		}
 	})
 }
 
 func TestNoTerraformVocabularyPositiveAndNegative(t *testing.T) {
-	t.Run("import_path_with_terraform_allowed_clean_literals_pass", func(t *testing.T) {
+	stdlib := loadStdlibPackages(t)
+
+	t.Run("import_path_with_terraform_allowed_clean_constants_pass", func(t *testing.T) {
 		dir := t.TempDir()
 		f := filepath.Join(dir, "good.go")
 		src := `package client
@@ -1105,7 +1433,7 @@ const msg = "unifidrive: missing URL"
 		if err := os.WriteFile(f, []byte(src), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		violations, err := checkForbiddenStringLiterals([]string{f}, forbiddenTerraformVocabulary)
+		violations, err := checkNoTerraformVocabulary([]string{f}, stdlib)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1114,27 +1442,30 @@ const msg = "unifidrive: missing URL"
 		}
 	})
 
-	t.Run("terraform_tofu_env_and_resource_strings_rejected", func(t *testing.T) {
+	t.Run("word_boundaries_case_variants_and_const_concat_rejected", func(t *testing.T) {
 		dir := t.TempDir()
 		f := filepath.Join(dir, "bad.go")
 		src := `package client
 
 const (
-	a = "run tofu state rm"
-	b = "or terraform import"
-	c = "set UNIFIDRIVE_URL"
-	d = "use unifidrive_shared_drive"
+	a       = "terraform"
+	b       = "tofu\tplan"
+	c       = "Terraform failed"
+	d       = "ter" + "raform"
+	envPref = "UNIFI"
+	e       = envPref + "DRIVE_URL"
+	f       = "use unifidrive_shared_drive"
 )
 `
 		if err := os.WriteFile(f, []byte(src), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		violations, err := checkForbiddenStringLiterals([]string{f}, forbiddenTerraformVocabulary)
+		violations, err := checkNoTerraformVocabulary([]string{f}, stdlib)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(violations) != 4 {
-			t.Fatalf("expected 4 vocabulary violations, got %d: %v", len(violations), violations)
+		if len(violations) != 6 {
+			t.Fatalf("expected 6 vocabulary violations, got %d: %v", len(violations), violations)
 		}
 	})
 }

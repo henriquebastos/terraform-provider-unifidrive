@@ -137,6 +137,15 @@ func (r *sharedDriveResource) planCreate(ctx context.Context, req resource.Modif
 			}
 			return
 		}
+		var v *drivecore.Violation
+		if errors.As(err, &v) && v.Reason == drivecore.ReasonPoolAmbiguous {
+			msg := fmt.Sprintf("unifidrive: %d storage pools found (%s): set storage_pool_id", len(v.IDs), strings.Join(v.IDs, ", "))
+			if v.Status == "operational" {
+				msg = fmt.Sprintf("unifidrive: %d operational storage pools found (%s): set storage_pool_id", len(v.IDs), strings.Join(v.IDs, ", "))
+			}
+			resp.Diagnostics.AddAttributeError(path.Root("name"), "Creation rejected", redactDiagText(msg, r.secrets...))
+			return
+		}
 		resp.Diagnostics.AddAttributeError(path.Root("name"), "Creation rejected", redactDiagText(err.Error(), r.secrets...))
 		return
 	}

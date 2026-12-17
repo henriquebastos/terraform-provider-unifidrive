@@ -42,7 +42,7 @@ func PlanCreateSharedDriveWithPools(ds []Drive, pools []StoragePool, name, pool 
 			return "", Drive{}, &Violation{
 				Reason:  ReasonNameCollision,
 				ID:      d.ID,
-				Message: fmt.Sprintf("a drive named %q already exists (id %s): import it instead of creating it", d.Name, d.ID),
+				Message: fmt.Sprintf("a drive named %q already exists (id %s)", d.Name, d.ID),
 			}
 		}
 		if d.Type == "shared" && d.StoragePoolID != "" {
@@ -64,7 +64,7 @@ func PlanCreateSharedDriveWithPools(ds []Drive, pools []StoragePool, name, pool 
 			return "", Drive{}, &Violation{
 				Reason:  ReasonPoolUnknown,
 				ID:      pool,
-				Message: fmt.Sprintf("unifidrive: storage pool %q not found in storage inventory: unknown pool", safeIdent(pool)),
+				Message: fmt.Sprintf("unifidrive: storage pool %q not found in storage inventory: unknown pool", pool),
 			}
 		}
 		byID := make(map[string]StoragePool, len(pools))
@@ -78,7 +78,7 @@ func PlanCreateSharedDriveWithPools(ds []Drive, pools []StoragePool, name, pool 
 				continue
 			}
 			byID[p.ID] = p
-			allIDs = append(allIDs, safeIdent(p.ID))
+			allIDs = append(allIDs, p.ID)
 			if p.IsOperational() {
 				operationalIDs = append(operationalIDs, p.ID)
 			}
@@ -94,15 +94,12 @@ func PlanCreateSharedDriveWithPools(ds []Drive, pools []StoragePool, name, pool 
 					Message: fmt.Sprintf("unifidrive: no operational storage pool found among [%s]: check pool health", strings.Join(allIDs, ", ")),
 				}
 			default:
-				sanitizedOp := make([]string, len(operationalIDs))
-				for i, id := range operationalIDs {
-					sanitizedOp[i] = safeIdent(id)
-				}
 				return "", Drive{}, &Violation{
 					Reason:  ReasonPoolAmbiguous,
 					IDs:     operationalIDs,
+					Status:  "operational",
 					Actual:  int64(len(operationalIDs)),
-					Message: fmt.Sprintf("unifidrive: %d operational storage pools found (%s): specify a storage pool ID", len(operationalIDs), strings.Join(sanitizedOp, ", ")),
+					Message: fmt.Sprintf("unifidrive: %d operational storage pools found (%s): specify a storage pool ID", len(operationalIDs), strings.Join(operationalIDs, ", ")),
 				}
 			}
 		}
@@ -111,7 +108,7 @@ func PlanCreateSharedDriveWithPools(ds []Drive, pools []StoragePool, name, pool 
 			return "", Drive{}, &Violation{
 				Reason:  ReasonPoolUnknown,
 				ID:      pool,
-				Message: fmt.Sprintf("unifidrive: storage pool %q not found in storage inventory: unknown pool", safeIdent(pool)),
+				Message: fmt.Sprintf("unifidrive: storage pool %q not found in storage inventory: unknown pool", pool),
 			}
 		}
 		if !selected.IsOperational() {
@@ -119,7 +116,7 @@ func PlanCreateSharedDriveWithPools(ds []Drive, pools []StoragePool, name, pool 
 				Reason:  ReasonPoolNotOperational,
 				ID:      pool,
 				Status:  selected.Status,
-				Message: fmt.Sprintf("storage pool %q is not operational (status %q): cannot create shared drive on a non-operational pool", safeIdent(pool), safeIdent(selected.Status)),
+				Message: fmt.Sprintf("storage pool %q is not operational (status %q): cannot create shared drive on a non-operational pool", pool, selected.Status),
 			}
 		}
 		return pool, Drive{}, nil
@@ -127,15 +124,11 @@ func PlanCreateSharedDriveWithPools(ds []Drive, pools []StoragePool, name, pool 
 
 	if pool == "" {
 		if len(order) != 1 {
-			sanitizedOrder := make([]string, len(order))
-			for i, id := range order {
-				sanitizedOrder[i] = safeIdent(id)
-			}
 			return "", Drive{}, &Violation{
 				Reason:  ReasonPoolAmbiguous,
 				IDs:     order,
 				Actual:  int64(len(order)),
-				Message: fmt.Sprintf("unifidrive: %d storage pools found (%s): specify a storage pool ID", len(order), strings.Join(sanitizedOrder, ", ")),
+				Message: fmt.Sprintf("unifidrive: %d storage pools found (%s): specify a storage pool ID", len(order), strings.Join(order, ", ")),
 			}
 		}
 		pool = order[0]
@@ -145,7 +138,7 @@ func PlanCreateSharedDriveWithPools(ds []Drive, pools []StoragePool, name, pool 
 		return "", Drive{}, &Violation{
 			Reason:  ReasonPoolUnknown,
 			ID:      pool,
-			Message: fmt.Sprintf("unifidrive: no shared drive on pool %q: unknown pool", safeIdent(pool)),
+			Message: fmt.Sprintf("unifidrive: no shared drive on pool %q: unknown pool", pool),
 		}
 	}
 	return pool, template, nil

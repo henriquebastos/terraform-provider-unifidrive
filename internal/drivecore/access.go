@@ -41,7 +41,7 @@ func ValidatePrincipalType(principalType string) error {
 	default:
 		return &Violation{
 			Reason:  ReasonInvalidPrincipalType,
-			Message: fmt.Sprintf("invalid principal_type %q (expected user or group)", principalType),
+			Message: fmt.Sprintf("invalid principal type %q (expected user or group)", principalType),
 		}
 	}
 }
@@ -137,7 +137,7 @@ func canonicalizeAssignments(in []roleAssignment, invalidReason, dupReason Viola
 			return nil, &Violation{
 				Reason:  dupReason,
 				ID:      item.ID,
-				Message: fmt.Sprintf("duplicate %s id %q", label, safeIdent(item.ID)),
+				Message: fmt.Sprintf("duplicate %s id %q", label, item.ID),
 			}
 		}
 		if err := ValidateDriveRole(item.Role); err != nil {

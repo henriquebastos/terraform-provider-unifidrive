@@ -11,6 +11,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strconv"
 	"time"
@@ -323,12 +324,28 @@ func (p *unifiDriveProvider) Configure(ctx context.Context, req provider.Configu
 
 	c, err := deps.newClient(cfg)
 	if err != nil {
-		r.Diagnostics.AddError("Incomplete UniFi Drive configuration", redactDiagText(err.Error(), secrets...))
+		r.Diagnostics.AddError("Incomplete UniFi Drive configuration", formatProviderConfigError(err, secrets))
 		return
 	}
 	pc := &providerClient{client: c, secrets: secrets}
 	r.DataSourceData = pc
 	r.ResourceData = pc
+}
+
+// formatProviderConfigError translates typed client configuration errors back
+// into Terraform/OpenTofu attribute and UNIFIDRIVE_* environment variable
+// guidance without leaking environment vocabulary into internal/client.
+func formatProviderConfigError(err error, secrets []string) string {
+	switch {
+	case errors.Is(err, client.ErrConfigMissingURL):
+		return "unifidrive: missing URL (url attribute or UNIFIDRIVE_URL)"
+	case errors.Is(err, client.ErrConfigMissingCredentials):
+		return "unifidrive: missing username or password (UNIFIDRIVE_USERNAME, UNIFIDRIVE_PASSWORD), or api_key"
+	case errors.Is(err, client.ErrConfigConflictingAuth):
+		return "unifidrive: username/password and api_key are mutually exclusive"
+	default:
+		return redactDiagText(err.Error(), secrets...)
+	}
 }
 
 // safeCAFileReadError classifies file read failures without echoing the raw

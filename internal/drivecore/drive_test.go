@@ -162,16 +162,14 @@ func TestPlanCreateSharedDrivePoolSemantics(t *testing.T) {
 		t.Fatalf("expected ReasonPoolAmbiguous, got %v", err)
 	}
 
-	// Degraded pool rejected + PII/token scrubbing in error string.
-	const emailID = "owner@private.example"
-	const tokenID = "Bearer_super_secret_token_abcdefghijklmnopqrstuvwxyz123456"
-	badPools := []StoragePool{{ID: emailID, Status: "degraded"}, {ID: tokenID, Status: "degraded"}}
+	// Degraded pools preserve structured IDs in Violation (redaction lives in client).
+	badPools := []StoragePool{{ID: "token-pool", Status: "degraded"}, {ID: "pool-2", Status: "degraded"}}
 	_, _, err = PlanCreateSharedDriveWithPools(nil, badPools, "Archive", "")
 	if !IsViolation(err, ReasonPoolNotOperational) {
 		t.Fatalf("expected ReasonPoolNotOperational, got %v", err)
 	}
-	if strings.Contains(err.Error(), emailID) || strings.Contains(err.Error(), tokenID) {
-		t.Fatalf("violation message leaked sensitive pool identifier: %v", err)
+	if !strings.Contains(err.Error(), "token-pool") {
+		t.Fatalf("ordinary opaque pool ID token-pool must not be mangled in drivecore: %v", err)
 	}
 }
 

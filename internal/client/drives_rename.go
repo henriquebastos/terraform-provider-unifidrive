@@ -65,7 +65,7 @@ func (c *Client) RenameSharedDriveWithOptions(ctx context.Context, id, newName, 
 					Code:    "precondition_failed",
 					Path:    "/shared/" + url.PathEscape(current.Name),
 					Message: fmt.Sprintf("drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", current.Name, id, expectedDigest, actual),
-					Detail:  "Re-run plan to refresh state before applying.",
+					Detail:  "Refresh the live NAS baseline before retrying.",
 				}
 			}
 		}

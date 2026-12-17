@@ -754,3 +754,59 @@ func TestNonNilPrivateStateHelpersHandleTypedNil(t *testing.T) {
 		t.Fatalf("unexpected result for typed-nil reader: got=%q present=%v diags=%v", got, present, diags)
 	}
 }
+
+func TestProviderConfigDiagnosticsExact5aead31(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "missing_url",
+			err:  client.ErrConfigMissingURL,
+			want: "unifidrive: missing URL (url attribute or UNIFIDRIVE_URL)",
+		},
+		{
+			name: "missing_credentials",
+			err:  client.ErrConfigMissingCredentials,
+			want: "unifidrive: missing username or password (UNIFIDRIVE_USERNAME, UNIFIDRIVE_PASSWORD), or api_key",
+		},
+		{
+			name: "conflicting_auth",
+			err:  client.ErrConfigConflictingAuth,
+			want: "unifidrive: username/password and api_key are mutually exclusive",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatProviderConfigError(tc.err, nil)
+			if got != tc.want {
+				t.Fatalf("formatProviderConfigError(%v):\n got: %q\nwant: %q", tc.err, got, tc.want)
+			}
+		})
+	}
+
+	// End-to-end provider Configure verification for missing URL and missing credentials.
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		Steps: []resource.TestStep{{
+			Config: `
+provider "unifidrive" {}
+data "unifidrive_drives" "all" {}
+`,
+			ExpectError: regexp.MustCompile(`unifidrive: missing URL \(url attribute or UNIFIDRIVE_URL\)`),
+		}},
+	})
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		Steps: []resource.TestStep{{
+			Config: `
+provider "unifidrive" {
+  url = "https://192.0.2.10"
+}
+data "unifidrive_drives" "all" {}
+`,
+			ExpectError: regexp.MustCompile(`unifidrive: missing username or password \(UNIFIDRIVE_USERNAME,\s+UNIFIDRIVE_PASSWORD\), or api_key`),
+		}},
+	})
+}

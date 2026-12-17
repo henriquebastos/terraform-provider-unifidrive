@@ -3,7 +3,6 @@ package drivecore
 import (
 	"errors"
 	"strings"
-	"unicode"
 )
 
 // ViolationReason classifies a pure domain rule violation so imperative shell
@@ -92,58 +91,4 @@ type NFSPlanError struct {
 
 func (e *NFSPlanError) Error() string {
 	return "unifidrive: NFS plan rejected:\n  - " + strings.Join(e.Problems, "\n  - ")
-}
-
-const maxSafeIdentLen = 64
-
-// safeIdent defensively scrubs external identifiers (such as pool or group IDs)
-// before embedding them in pure domain violation messages so synthetic emails,
-// bearer/high-entropy tokens, or control characters cannot leak out of core.
-func safeIdent(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return ""
-	}
-	if strings.Contains(s, "@") {
-		return "[REDACTED]"
-	}
-	lower := strings.ToLower(s)
-	if strings.Contains(lower, "bearer") || strings.Contains(lower, "token") || strings.Contains(lower, "secret") || strings.Contains(lower, "password") {
-		return "[REDACTED]"
-	}
-	if len(s) >= 24 && isTokenLike(s) {
-		return "[REDACTED]"
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if unicode.IsControl(r) {
-			b.WriteByte(' ')
-		} else {
-			b.WriteRune(r)
-		}
-	}
-	cleaned := strings.TrimSpace(b.String())
-	if len(cleaned) > maxSafeIdentLen {
-		return cleaned[:maxSafeIdentLen] + "..."
-	}
-	return cleaned
-}
-
-func isTokenLike(s string) bool {
-	hasUpper, hasLower, hasDigit := false, false, false
-	for _, r := range s {
-		if unicode.IsSpace(r) {
-			return false
-		}
-		switch {
-		case r >= 'A' && r <= 'Z':
-			hasUpper = true
-		case r >= 'a' && r <= 'z':
-			hasLower = true
-		case r >= '0' && r <= '9':
-			hasDigit = true
-		}
-	}
-	return hasUpper && hasLower && hasDigit
 }

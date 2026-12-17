@@ -109,34 +109,121 @@ func TestErrorKindsAndMatching(t *testing.T) {
 }
 
 func TestEndpointPredicates(t *testing.T) {
-	if got := EndpointPath(EndpointStorage); got != "/proxy/drive/api/v2/storage" {
-		t.Fatalf("EndpointPath(EndpointStorage) = %q", got)
+	wantPaths := map[EndpointID]string{
+		EndpointStorage:          "/proxy/drive/api/v2/storage",
+		EndpointShared:           "/proxy/drive/api/v1/shared",
+		EndpointBlacklist:        "/proxy/drive/api/v1/blacklist",
+		EndpointDrives:           "/proxy/drive/api/v1/drives",
+		EndpointUsers:            "/proxy/users/api/v2/users",
+		EndpointGroups:           "/proxy/drive/api/v1/groups",
+		EndpointUserGroups:       "/proxy/users/api/v2/user_groups",
+		EndpointMembers:          "/proxy/drive/api/v2/drives/:id/members",
+		EndpointGroupPermissions: "/proxy/drive/api/v2/drives/:id/group-permissions",
+		EndpointSnapshotSettings: "/proxy/drive/api/v1/snapshot-settings/shared/:name",
+		EndpointNFS:              "/proxy/drive/api/v1/services/nfs/advanced-settings",
 	}
-	if got := EndpointPath(EndpointBlacklist); got != "/proxy/drive/api/v1/blacklist" {
-		t.Fatalf("EndpointPath(EndpointBlacklist) = %q", got)
+	for ep, want := range wantPaths {
+		if got := EndpointPath(ep); got != want {
+			t.Errorf("EndpointPath(%q) = %q, want %q", ep, got, want)
+		}
 	}
 	if got := EndpointPath(EndpointID("unknown")); got != "" {
 		t.Fatalf("EndpointPath(unknown) = %q, want empty", got)
 	}
 
-	// IsMissingEndpoint matches 404/405 only for the matching logical endpoint.
-	storage404 := &Error{Kind: KindNotFound, Status: 404, Path: "/storage"}
-	if !IsMissingEndpoint(storage404, EndpointStorage) {
-		t.Fatal("expected IsMissingEndpoint(storage404, EndpointStorage) = true")
+	// Positive & negative IsMissingEndpoint coverage across EVERY declared EndpointID.
+	missingCases := []struct {
+		ep       EndpointID
+		positive []string
+		negative []string
+	}{
+		{
+			ep:       EndpointStorage,
+			positive: []string{"/storage", "/proxy/drive/api/v2/storage", "/storage?foo=1"},
+			negative: []string{"/shared", "/storage/extra", "/proxy/drive/api/v1/storage"},
+		},
+		{
+			ep:       EndpointShared,
+			positive: []string{"/shared", "/proxy/drive/api/v1/shared"},
+			negative: []string{"/shared/Media", "/proxy/drive/api/v2/shared"},
+		},
+		{
+			ep:       EndpointBlacklist,
+			positive: []string{"/blacklist", "/proxy/drive/api/v1/blacklist"},
+			negative: []string{"/blacklist/extra", "/drives"},
+		},
+		{
+			ep:       EndpointDrives,
+			positive: []string{"/drives", "/proxy/drive/api/v1/drives", "/proxy/drive/api/v2/drives"},
+			negative: []string{"/drives/d-1", "/shared"},
+		},
+		{
+			ep:       EndpointUsers,
+			positive: []string{"/users", "/proxy/users/api/v2/users", "/proxy/drive/api/v1/users", "/proxy/drive/api/v2/users"},
+			negative: []string{"/users/u-1", "/groups"},
+		},
+		{
+			ep:       EndpointGroups,
+			positive: []string{"/groups", "/proxy/drive/api/v1/groups", "/proxy/drive/api/v2/groups"},
+			negative: []string{"/groups/g-1", "/user_groups"},
+		},
+		{
+			ep:       EndpointUserGroups,
+			positive: []string{"/user_groups", "/proxy/users/api/v2/user_groups"},
+			negative: []string{"/groups", "/user_groups/g-1"},
+		},
+		{
+			ep:       EndpointMembers,
+			positive: []string{"/drives/d-1/members", "/proxy/drive/api/v2/drives/d-1/members", "/drives/d-1/members?x=1"},
+			negative: []string{"/drives//members", "/drives/d-1/extra/members", "/drives/d-1/group-permissions", "/proxy/drive/api/v1/drives/d-1/members"},
+		},
+		{
+			ep:       EndpointGroupPermissions,
+			positive: []string{"/drives/d-1/group-permissions", "/proxy/drive/api/v2/drives/d-1/group-permissions"},
+			negative: []string{"/drives//group-permissions", "/drives/d-1/extra/group-permissions", "/drives/d-1/members"},
+		},
+		{
+			ep:       EndpointSnapshotSettings,
+			positive: []string{"/snapshot-settings/shared", "/proxy/drive/api/v1/snapshot-settings/shared", "/snapshot-settings/shared/Media", "/proxy/drive/api/v1/snapshot-settings/shared/Media?force=0"},
+			negative: []string{"/snapshot-settings/shared/", "/snapshot-settings/shared/a/b", "/snapshot-settings/personal/Media"},
+		},
+		{
+			ep:       EndpointNFS,
+			positive: []string{"/services/nfs/advanced-settings", "/proxy/drive/api/v1/services/nfs/advanced-settings"},
+			negative: []string{"/services/nfs/settings", "/shared"},
+		},
 	}
-	if IsMissingEndpoint(storage404, EndpointShared) {
-		t.Fatal("expected IsMissingEndpoint(storage404, EndpointShared) = false")
+
+	for _, tc := range missingCases {
+		for _, p := range tc.positive {
+			if !IsMissingEndpoint(&Error{Kind: KindNotFound, Status: 404, Path: p}, tc.ep) {
+				t.Errorf("IsMissingEndpoint(404 %q, %q) = false, want true", p, tc.ep)
+			}
+			if !IsMissingEndpoint(&Error{Kind: KindUnsupported, Status: 405, Path: p}, tc.ep) {
+				t.Errorf("IsMissingEndpoint(405 %q, %q) = false, want true", p, tc.ep)
+			}
+			// Non-missing kinds/statuses must stay false even on a matching path.
+			if IsMissingEndpoint(&Error{Kind: KindUnavailable, Status: 404, Path: p}, tc.ep) {
+				t.Errorf("IsMissingEndpoint(unavailable 404 %q, %q) = true, want false", p, tc.ep)
+			}
+			if IsMissingEndpoint(&Error{Kind: KindContractDrift, Status: 404, Path: p}, tc.ep) {
+				t.Errorf("IsMissingEndpoint(contract_drift 404 %q, %q) = true, want false", p, tc.ep)
+			}
+			if IsMissingEndpoint(&Error{Kind: KindNotFound, Status: 500, Path: p}, tc.ep) {
+				t.Errorf("IsMissingEndpoint(500 %q, %q) = true, want false", p, tc.ep)
+			}
+		}
+		for _, p := range tc.negative {
+			if IsMissingEndpoint(&Error{Kind: KindNotFound, Status: 404, Path: p}, tc.ep) {
+				t.Errorf("IsMissingEndpoint(404 %q, %q) = true, want false", p, tc.ep)
+			}
+		}
 	}
-	if IsMissingEndpoint(storage404, EndpointID("unknown")) {
+	if IsMissingEndpoint(&Error{Kind: KindNotFound, Status: 404, Path: "/storage"}, EndpointID("unknown")) {
 		t.Fatal("expected unknown EndpointID to return false")
 	}
-	shared405 := &Error{Kind: KindUnsupported, Status: 405, Path: apiV1Prefix + "/shared"}
-	if !IsMissingEndpoint(shared405, EndpointShared) {
-		t.Fatal("expected IsMissingEndpoint(shared405, EndpointShared) = true")
-	}
-	blacklist404 := &Error{Kind: KindNotFound, Status: 404, Path: "/blacklist"}
-	if !IsMissingEndpoint(blacklist404, EndpointBlacklist) {
-		t.Fatal("expected IsMissingEndpoint(blacklist404, EndpointBlacklist) = true")
+	if IsMissingEndpoint(nil, EndpointStorage) {
+		t.Fatal("expected nil error to return false")
 	}
 
 	// IsIdentityError identifies UniFi Users and Drive identity/ACL routes.

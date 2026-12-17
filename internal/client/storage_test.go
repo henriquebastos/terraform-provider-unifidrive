@@ -206,3 +206,41 @@ func TestGetStorageFractionalDiskThroughputKBPS(t *testing.T) {
 		t.Fatalf("unexpected disk throughput: %+v", inv.Disks)
 	}
 }
+
+func TestGetStorageRAIDRedactsIPMACAndPreservesOpaquePoolID(t *testing.T) {
+	t.Run("redacts_ip_and_mac_in_raid_validation_error", func(t *testing.T) {
+		srv := testnas.New(t)
+		const ipID = "192.0.2.42"
+		const macID = "aa:bb:cc:dd:ee:ff"
+		srv.InjectRawBody("/proxy/drive/api/v2/storage", http.StatusOK,
+			`{"pools":[{"id":"`+ipID+`","status":"fullyOperational","activeRaidGroupId":"rg-missing","raidGroups":[{"id":"`+macID+`"},{"id":"`+macID+`"}]}],"disks":[]}`)
+		c, err := New(Config{URL: srv.URL(), APIKey: testnas.DefaultAPIKey, CAPEM: srv.CAPEM()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.GetStorage(context.Background())
+		if !IsKind(err, KindContractDrift) {
+			t.Fatalf("expected KindContractDrift, got %v", err)
+		}
+		if strings.Contains(err.Error(), ipID) || strings.Contains(err.Error(), macID) {
+			t.Fatalf("RAID validation diagnostic leaked IP or MAC: %v", err)
+		}
+		if !strings.Contains(err.Error(), "[REDACTED_IP]") || !strings.Contains(err.Error(), `"[REDACTED]"`) {
+			t.Fatalf("expected [REDACTED_IP] and [REDACTED] in RAID diagnostic, got %v", err)
+		}
+	})
+
+	t.Run("preserves_ordinary_opaque_pool_id_token_pool", func(t *testing.T) {
+		pools := []StoragePool{
+			{ID: "token-pool", Status: "fullyOperational"},
+			{ID: "archive-pool", Status: "fullyOperational"},
+		}
+		_, _, err := PlanCreateSharedDriveWithPools(nil, pools, "Media", "")
+		if err == nil {
+			t.Fatal("expected ambiguous pool error")
+		}
+		if !strings.Contains(err.Error(), "token-pool") || !strings.Contains(err.Error(), "archive-pool") {
+			t.Fatalf("ordinary opaque pool ID token-pool was mangled: %v", err)
+		}
+	})
+}

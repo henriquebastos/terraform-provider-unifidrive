@@ -64,7 +64,7 @@ func (c *Client) ReconcileDriveAccessPolicy(
 					Code:    "precondition_failed",
 					Path:    membersPath,
 					Message: fmt.Sprintf("access policy for drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", current.Name, driveID, expectedCurrentDigest, actual),
-					Detail:  "Re-run plan to refresh access policy state before applying.",
+					Detail:  "Refresh the live NAS baseline before retrying.",
 				}
 			}
 		}

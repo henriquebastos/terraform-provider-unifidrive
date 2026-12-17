@@ -145,7 +145,7 @@ func (c *Client) ApplyNFSWithOptions(ctx context.Context, declared []DeclaredCli
 					Code:    "precondition_failed",
 					Path:    nfsPath,
 					Message: fmt.Sprintf("NFS settings changed on the NAS since plan (expected digest %s, got %s)", opts.ExpectedDigest, actual),
-					Detail:  "Re-run plan to refresh state before applying.",
+					Detail:  "Refresh the live NAS baseline before retrying.",
 				}
 			}
 		}

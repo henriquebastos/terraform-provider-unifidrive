@@ -68,10 +68,17 @@ func PlanCreateSharedDriveWithPools(ds []Drive, pools []StoragePool, name, pool 
 		for i, id := range v.IDs {
 			sanitized[i] = sanitizeDiagIdent(id)
 		}
-		if pools != nil {
-			return "", Drive{}, fmt.Errorf("unifidrive: %d operational storage pools found (%s): specify a storage pool ID", len(v.IDs), strings.Join(sanitized, ", "))
+		msg := fmt.Sprintf("unifidrive: %d storage pools found (%s): specify a storage pool ID", len(sanitized), strings.Join(sanitized, ", "))
+		if v.Status == "operational" {
+			msg = fmt.Sprintf("unifidrive: %d operational storage pools found (%s): specify a storage pool ID", len(sanitized), strings.Join(sanitized, ", "))
 		}
-		return "", Drive{}, fmt.Errorf("unifidrive: %d storage pools found (%s): specify a storage pool ID", len(v.IDs), strings.Join(sanitized, ", "))
+		return "", Drive{}, &drivecore.Violation{
+			Reason:  drivecore.ReasonPoolAmbiguous,
+			IDs:     sanitized,
+			Status:  v.Status,
+			Actual:  int64(len(sanitized)),
+			Message: msg,
+		}
 	case drivecore.ReasonPoolUnknown:
 		if pools != nil {
 			return "", Drive{}, fmt.Errorf("unifidrive: storage pool %q not found in storage inventory: unknown pool", sanitizeDiagIdent(v.ID))

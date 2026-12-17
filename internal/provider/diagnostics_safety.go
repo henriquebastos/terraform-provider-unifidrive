@@ -1,12 +1,14 @@
 package provider
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
 )
 
 func formatTOCTOUPreconditionDiagnostic(msg string) (string, string) {
@@ -25,7 +27,10 @@ func appendPreconditionFailedError(diags *diag.Diagnostics, secrets []string, me
 	diags.AddError(summary, detail)
 }
 
-func formatPreconditionFailedDiagnostic(ce *client.Error, msg, detail string) (string, string) {
+func formatPreconditionFailedDiagnostic(dctx diagContext, ce *client.Error, msg, detail string) (string, string) {
+	var v *drivecore.Violation
+	hasViolation := errors.As(ce, &v) && v != nil
+
 	switch ce.Code {
 	case "pool_not_operational":
 		var b strings.Builder
@@ -38,10 +43,20 @@ func formatPreconditionFailedDiagnostic(ce *client.Error, msg, detail string) (s
 		b.WriteString("Inspect pool health via `data.unifidrive_storage_pools` or the UniFi Drive web UI and resolve any degraded or initializing pool state before creating a shared drive.")
 		return "Storage pool is not operational", b.String()
 	case "quota_below_usage":
+		if hasViolation && v.Reason == drivecore.ReasonQuotaBelowUsage {
+			return "Quota below current usage rejected", joinNonEmpty(msg, "Increase quota_gb above current usage or set allow_below_usage = true to explicitly allow shrinking quota below current usage.")
+		}
 		return "Quota below current usage rejected", joinNonEmpty(msg, detail)
 	case "usage_unknown":
+		if hasViolation && v.Reason == drivecore.ReasonUsageUnknown {
+			return "Quota reduction blocked (usage unknown)", joinNonEmpty(msg, "Ensure the NAS reports drive usage or set allow_below_usage = true to explicitly bypass the usage guard.")
+		}
 		return "Quota reduction blocked (usage unknown)", joinNonEmpty(msg, detail)
 	case "snapshot_prune_blocked":
+		if hasViolation && v.Reason == drivecore.ReasonSnapshotPruneRequired {
+			pruneMsg := fmt.Sprintf("requested max_snapshots (%d) is lower than existing snapshot count (%d) on shared drive %q", v.Limit, v.Actual, redactDiagText(v.ID, dctx.Secrets...))
+			return "Snapshot pruning blocked", joinNonEmpty(pruneMsg, "UniFi Drive immediately deletes the oldest unlocked snapshots when maxSnapshots is lowered below the existing count. Raise max_snapshots or set allow_prune_existing_snapshots = true to explicitly allow pruning.")
+		}
 		return "Snapshot pruning blocked", joinNonEmpty(msg, detail)
 	}
 	return formatTOCTOUPreconditionDiagnostic(msg)
@@ -100,6 +115,12 @@ func formatConflictDiagnostic(dctx diagContext, ce *client.Error, resType, msg s
 	case dctx.ResourceType == "unifidrive_group" && ce.Status == 0 && ce.Code == "ambiguous_group_name":
 		summary = "Ambiguous UniFi OS user group lookup"
 	}
+	var v *drivecore.Violation
+	if dctx.Action == "create shared drive" && errors.As(ce, &v) && v != nil && v.Reason == drivecore.ReasonNameCollision {
+		if msg != "" && !strings.Contains(msg, "import it instead") {
+			msg += ": import it instead of creating it"
+		}
+	}
 	var b strings.Builder
 	if msg != "" {
 		b.WriteString(msg)
@@ -115,6 +136,15 @@ func formatConflictDiagnostic(dctx diagContext, ce *client.Error, resType, msg s
 func formatUnsupportedDiagnostic(ce *client.Error, msg, detail string) (string, string) {
 	if ce.Code == "not_shared" {
 		return "Not a shared drive", joinNonEmpty(msg, detail)
+	}
+	var v *drivecore.Violation
+	if errors.As(ce, &v) && v != nil {
+		switch v.Reason {
+		case drivecore.ReasonInvalidMaxSnapshots:
+			msg = fmt.Sprintf("max_snapshots must be between %d and %d, got %d", drivecore.MinMaxSnapshotsShared, drivecore.MaxSnapshotsShared, v.Actual)
+		case drivecore.ReasonInvalidPrincipalType:
+			msg = strings.Replace(msg, "invalid principal type ", "invalid principal_type ", 1)
+		}
 	}
 	var b strings.Builder
 	if msg != "" {

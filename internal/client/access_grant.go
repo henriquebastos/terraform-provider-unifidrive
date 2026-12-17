@@ -62,7 +62,7 @@ func (c *Client) UpsertDriveAccessGrant(
 					Code:    "precondition_failed",
 					Path:    membersPath,
 					Message: fmt.Sprintf("access grant (%s %q) on drive %s changed on the NAS since plan (expected digest %s, got %s)", principalType, sanitizeDiagIdent(principalID), driveID, expectedGrantDigest, actual),
-					Detail:  "Re-run plan to refresh grant state before applying.",
+					Detail:  "Refresh the live NAS baseline before retrying.",
 				}
 			}
 		}
@@ -170,7 +170,7 @@ func (c *Client) RevokeDriveAccessGrant(
 					Code:    "precondition_failed",
 					Path:    membersPath,
 					Message: fmt.Sprintf("access grant (%s %q) on drive %s changed on the NAS since plan (expected digest %s, got %s)", principalType, sanitizeDiagIdent(principalID), driveID, expectedGrantDigest, actual),
-					Detail:  "Re-run plan to refresh grant state before revoking.",
+					Detail:  "Refresh the live NAS baseline before retrying.",
 				}
 			}
 		}

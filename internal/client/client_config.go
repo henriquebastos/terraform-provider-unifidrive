@@ -13,6 +13,14 @@ import (
 	"time"
 )
 
+// Typed configuration errors returned by New so callers (provider, CLI) can
+// render environment-specific guidance without parsing client error strings.
+var (
+	ErrConfigMissingURL         = errors.New("unifidrive: missing URL")
+	ErrConfigMissingCredentials = errors.New("unifidrive: missing username or password, or API key")
+	ErrConfigConflictingAuth    = errors.New("unifidrive: username/password and API key are mutually exclusive")
+)
+
 // Config describes how to connect to the NAS.
 type Config struct {
 	// Base URL, for example https://192.0.2.10 (origin only; no userinfo, path,
@@ -46,13 +54,13 @@ func New(cfg Config) (*Client, error) {
 	hasUserPass := cfg.Username != "" || cfg.Password != ""
 	hasAPIKey := cfg.APIKey != ""
 	if hasUserPass && hasAPIKey {
-		return nil, errors.New("unifidrive: username/password and API key are mutually exclusive")
+		return nil, ErrConfigConflictingAuth
 	}
 	authMode := AuthModeSession
 	if hasAPIKey {
 		authMode = AuthModeAPIKey
 	} else if cfg.Username == "" || cfg.Password == "" {
-		return nil, errors.New("unifidrive: missing username or password, or API key")
+		return nil, ErrConfigMissingCredentials
 	}
 
 	timeout := cfg.Timeout
@@ -110,7 +118,7 @@ func New(cfg Config) (*Client, error) {
 
 func validateBaseURL(raw string) (*url.URL, error) {
 	if raw == "" {
-		return nil, errors.New("unifidrive: missing URL")
+		return nil, ErrConfigMissingURL
 	}
 	if !strings.HasPrefix(strings.ToLower(raw), "https://") {
 		return nil, errors.New("unifidrive: the URL must start with https:// (credentials would otherwise travel in clear text)")

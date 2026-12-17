@@ -35,7 +35,7 @@ func ValidateSnapshotPolicy(policy SnapshotPolicy) error {
 			Reason:  ReasonInvalidMaxSnapshots,
 			Limit:   MaxSnapshotsShared,
 			Actual:  int64(policy.MaxSnapshots),
-			Message: fmt.Sprintf("max_snapshots must be between %d and %d, got %d", MinMaxSnapshotsShared, MaxSnapshotsShared, policy.MaxSnapshots),
+			Message: fmt.Sprintf("max snapshots must be between %d and %d, got %d", MinMaxSnapshotsShared, MaxSnapshotsShared, policy.MaxSnapshots),
 		}
 	}
 	return validateSnapshotSchedule(policy.Schedule)
@@ -147,6 +147,7 @@ func CheckSnapshotPruneGuard(driveName string, desiredMax, existingCount int, al
 	if desiredMax < existingCount && !allowPrune {
 		return &Violation{
 			Reason:  ReasonSnapshotPruneRequired,
+			ID:      driveName,
 			Limit:   int64(desiredMax),
 			Actual:  int64(existingCount),
 			Message: fmt.Sprintf("requested max snapshots (%d) is lower than existing snapshot count (%d) on shared drive %q", desiredMax, existingCount, driveName),

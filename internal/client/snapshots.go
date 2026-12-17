@@ -425,7 +425,7 @@ func (c *Client) PutSharedDriveSnapshotPolicy(
 					Code:    "precondition_failed",
 					Path:    settingPath,
 					Message: fmt.Sprintf("snapshot policy for drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", current.Name, driveID, opts.ExpectedDigest, actual),
-					Detail:  "Re-run plan to refresh snapshot policy state before applying.",
+					Detail:  "Refresh the live NAS baseline before retrying.",
 				}
 			}
 		}

@@ -158,7 +158,7 @@ func (c *Client) CreateSharedDriveWithOptions(ctx context.Context, opts CreateSh
 						Path:      "/shared",
 						CreatedID: created.ID,
 						Message:   fmt.Sprintf("shared drive %q was created (id %s) despite an ambiguous POST /shared error", created.Name, created.ID),
-						Detail:    fmt.Sprintf("Do not retry creation; import the created drive with id %q.", created.ID),
+						Detail:    fmt.Sprintf("Do not retry creation; reconcile against existing drive id %q.", created.ID),
 						Cause:     cause,
 					}
 				}

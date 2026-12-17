@@ -2,6 +2,7 @@ package client
 
 import (
 	"errors"
+	"net/http"
 	"strings"
 )
 
@@ -39,7 +40,7 @@ func EndpointPath(ep EndpointID) string {
 	case EndpointUsers:
 		return usersV2Prefix + "/users"
 	case EndpointGroups:
-		return apiV2Prefix + "/groups"
+		return apiV1Prefix + "/groups"
 	case EndpointUserGroups:
 		return usersV2Prefix + "/user_groups"
 	case EndpointMembers:
@@ -55,28 +56,65 @@ func EndpointPath(ep EndpointID) string {
 	}
 }
 
-func endpointRoutePaths(ep EndpointID) []string {
+func matchExactPath(path string, allowed ...string) bool {
+	for _, a := range allowed {
+		if path == a {
+			return true
+		}
+	}
+	return false
+}
+
+// matchSingleSegment reports whether path equals prefix + <seg> + suffix where
+// <seg> is a non-empty single path segment containing no '/'.
+func matchSingleSegment(path, prefix, suffix string) bool {
+	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, suffix) {
+		return false
+	}
+	if len(path) <= len(prefix)+len(suffix) {
+		return false
+	}
+	seg := path[len(prefix) : len(path)-len(suffix)]
+	return seg != "" && !strings.Contains(seg, "/")
+}
+
+func endpointMatchesPath(ep EndpointID, rawPath string) bool {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return false
+	}
+	if q := strings.IndexByte(p, '?'); q >= 0 {
+		p = p[:q]
+	}
 	switch ep {
 	case EndpointStorage:
-		return []string{"/storage", apiV2Prefix + "/storage"}
+		return matchExactPath(p, "/storage", apiV2Prefix+"/storage")
 	case EndpointShared:
-		return []string{"/shared", apiV1Prefix + "/shared"}
+		return matchExactPath(p, "/shared", apiV1Prefix+"/shared")
 	case EndpointBlacklist:
-		return []string{"/blacklist", apiV1Prefix + "/blacklist"}
+		return matchExactPath(p, "/blacklist", apiV1Prefix+"/blacklist")
 	case EndpointDrives:
-		return []string{"/drives", apiV1Prefix + "/drives", apiV2Prefix + "/drives"}
+		return matchExactPath(p, "/drives", apiV1Prefix+"/drives", apiV2Prefix+"/drives")
 	case EndpointUsers:
-		return []string{"/users", usersV2Prefix + "/users", apiV1Prefix + "/users", apiV2Prefix + "/users"}
+		return matchExactPath(p, "/users", usersV2Prefix+"/users", apiV1Prefix+"/users", apiV2Prefix+"/users")
 	case EndpointGroups:
-		return []string{"/groups", apiV1Prefix + "/groups", apiV2Prefix + "/groups"}
+		return matchExactPath(p, "/groups", apiV1Prefix+"/groups", apiV2Prefix+"/groups")
 	case EndpointUserGroups:
-		return []string{"/user_groups", usersV2Prefix + "/user_groups"}
+		return matchExactPath(p, "/user_groups", usersV2Prefix+"/user_groups")
+	case EndpointMembers:
+		return matchSingleSegment(p, "/drives/", "/members") ||
+			matchSingleSegment(p, apiV2Prefix+"/drives/", "/members")
+	case EndpointGroupPermissions:
+		return matchSingleSegment(p, "/drives/", "/group-permissions") ||
+			matchSingleSegment(p, apiV2Prefix+"/drives/", "/group-permissions")
 	case EndpointSnapshotSettings:
-		return []string{"/snapshot-settings/shared", apiV1Prefix + "/snapshot-settings/shared"}
+		return matchExactPath(p, "/snapshot-settings/shared", apiV1Prefix+"/snapshot-settings/shared") ||
+			matchSingleSegment(p, "/snapshot-settings/shared/", "") ||
+			matchSingleSegment(p, apiV1Prefix+"/snapshot-settings/shared/", "")
 	case EndpointNFS:
-		return []string{"/services/nfs/advanced-settings", apiV1Prefix + "/services/nfs/advanced-settings"}
+		return matchExactPath(p, "/services/nfs/advanced-settings", apiV1Prefix+"/services/nfs/advanced-settings")
 	default:
-		return nil
+		return false
 	}
 }
 
@@ -84,11 +122,19 @@ func endpointRoutePaths(ep EndpointID) []string {
 // (HTTP 404 with KindNotFound or HTTP 405 with KindUnsupported) originating
 // specifically from the logical endpoint ep.
 func IsMissingEndpoint(err error, ep EndpointID) bool {
-	paths := endpointRoutePaths(ep)
-	if len(paths) == 0 {
+	if err == nil {
 		return false
 	}
-	return IsMissingRouteError(err, paths...)
+	var ce *Error
+	if !errors.As(err, &ce) || ce == nil {
+		return false
+	}
+	validMissing := (ce.Status == http.StatusNotFound && ce.Kind == KindNotFound) ||
+		(ce.Status == http.StatusMethodNotAllowed && ce.Kind == KindUnsupported)
+	if !validMissing {
+		return false
+	}
+	return endpointMatchesPath(ep, ce.Path)
 }
 
 // IsIdentityError reports whether err originated from a UniFi Users or

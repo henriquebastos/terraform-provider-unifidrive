@@ -130,7 +130,7 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 		return "Unexpected UniFi Drive API response (contract drift)", b.String()
 
 	case client.KindPreconditionFailed:
-		return formatPreconditionFailedDiagnostic(ce, msg, detail)
+		return formatPreconditionFailedDiagnostic(dctx, ce, msg, detail)
 
 	case client.KindAmbiguousWrite:
 		return formatAmbiguousWriteDiagnostic(dctx, ce, resType, msg, detail)

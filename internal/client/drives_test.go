@@ -590,8 +590,8 @@ func TestCreateSharedDriveAmbiguousWriteReconciles(t *testing.T) {
 				if wantID == "" || ce.CreatedID != wantID {
 					t.Fatalf("CreatedID = %q, want %q", ce.CreatedID, wantID)
 				}
-				if !strings.Contains(ce.Detail, "import") {
-					t.Fatalf("expected import guidance in Detail, got %q", ce.Detail)
+				if !strings.Contains(ce.Detail, "reconcile") || !strings.Contains(ce.Detail, wantID) {
+					t.Fatalf("expected reconciliation guidance with drive id %q in Detail, got %q", wantID, ce.Detail)
 				}
 			} else if ce.CreatedID != "" {
 				t.Fatalf("expected empty CreatedID, got %q", ce.CreatedID)

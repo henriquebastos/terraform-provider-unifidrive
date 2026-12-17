@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -220,8 +221,13 @@ func (r *sharedDriveSnapshotPolicyResource) ValidateConfig(ctx context.Context, 
 		return
 	}
 	policy := snapshotPolicyFromModelWithDefaults(cfg)
-	if err := client.ValidateSnapshotPolicy(policy); err != nil {
-		resp.Diagnostics.AddError("Invalid snapshot policy", redactDiagText(err.Error(), r.secrets...))
+	if err := drivecore.ValidateSnapshotPolicy(policy); err != nil {
+		msg := err.Error()
+		var v *drivecore.Violation
+		if errors.As(err, &v) && v.Reason == drivecore.ReasonInvalidMaxSnapshots {
+			msg = fmt.Sprintf("max_snapshots must be between %d and %d, got %d", drivecore.MinMaxSnapshotsShared, drivecore.MaxSnapshotsShared, v.Actual)
+		}
+		resp.Diagnostics.AddError("Invalid snapshot policy", redactDiagText(msg, r.secrets...))
 	}
 }
 

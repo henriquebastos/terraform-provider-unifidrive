@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -100,7 +101,7 @@ func (c *Client) GetStorage(ctx context.Context) (StorageInventory, error) {
 				Kind:    KindContractDrift,
 				Status:  http.StatusOK,
 				Code:    "invalid_storage",
-				Message: err.Error(),
+				Message: formatRAIDValidationMessage(err),
 				Path:    storagePath,
 				Cause:   err,
 			}
@@ -161,4 +162,27 @@ func (c *Client) GetStorage(ctx context.Context) (StorageInventory, error) {
 		Disks:      disks,
 		CacheSlots: wire.CacheSlots,
 	}, nil
+}
+
+func formatRAIDValidationMessage(err error) string {
+	var v *drivecore.Violation
+	if !errors.As(err, &v) {
+		return sanitizeDiagIdent(err.Error())
+	}
+	switch v.Status {
+	case "empty_rg_id":
+		return "storage pool RAID group entry has empty id: read rejected"
+	case "duplicate_rg_id":
+		rgID := ""
+		if len(v.IDs) > 0 {
+			rgID = v.IDs[0]
+		}
+		return fmt.Sprintf("duplicate RAID group id %q in storage pool %q: read rejected", sanitizeDiagIdent(rgID), sanitizeDiagIdent(v.ID))
+	case "dangling_active_rg":
+		return fmt.Sprintf("storage pool %q activeRaidGroupId does not match any RAID group: read rejected", sanitizeDiagIdent(v.ID))
+	case "ambiguous_rg":
+		return fmt.Sprintf("storage pool %q has %d non-cache RAID groups without activeRaidGroupId: read rejected", sanitizeDiagIdent(v.ID), v.Actual)
+	default:
+		return sanitizeDiagIdent(v.Error())
+	}
 }

@@ -1,13 +1,18 @@
 package provider
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
+	"github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
 )
 
 func TestDiagnosticsMapEveryErrorKind(t *testing.T) {
@@ -251,4 +256,145 @@ func TestDiagnosticsMapEveryErrorKind(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRealClientApplyQuotaAndSnapshotDiagnosticsExact5aead31(t *testing.T) {
+	srv := startNAS(t)
+	c, err := client.New(client.Config{
+		URL:      srv.URL(),
+		Username: testnas.DefaultUsername,
+		Password: testnas.DefaultPassword,
+		CAPEM:    srv.CAPEM(),
+	})
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+
+	t.Run("quota_below_usage_real_client", func(t *testing.T) {
+		srv.MutateDrive("d-media", func(d *testnas.Drive) {
+			d.Usage = 80 * 1_000_000_000
+		})
+		q := int64(60)
+		_, err := c.UpdateSharedDrive(context.Background(), "d-media", client.UpdateSharedDriveOptions{QuotaGB: &q})
+		if err == nil {
+			t.Fatal("expected quota_below_usage error")
+		}
+		sum, det := formatClientDiagnostic(diagContext{Action: "update shared drive", ResourceType: "unifidrive_shared_drive"}, err)
+		if sum != "Quota below current usage rejected" {
+			t.Fatalf("summary = %q", sum)
+		}
+		wantDet := `requested quota 60 GB (60000000000 bytes) is below current drive usage (80000000000 bytes) on "Media" Increase quota_gb above current usage or set allow_below_usage = true to explicitly allow shrinking quota below current usage.`
+		if det != wantDet {
+			t.Fatalf("detail:\n got: %q\nwant: %q", det, wantDet)
+		}
+	})
+
+	t.Run("usage_unknown_real_client", func(t *testing.T) {
+		srv.InjectRawBody("/proxy/drive/api/v1/drives", http.StatusOK,
+			`{"type":"success","data":{"drives":[{"id":"d-media","name":"Media","type":"shared","status":"active","storagePoolId":"pool-1","quota":-1}]}}`)
+		srv.InjectRawBody("/proxy/drive/api/v1/shared", http.StatusOK,
+			`{"type":"success","data":[{"id":"d-media","name":"Media","type":"shared","status":"active","storagePoolId":"pool-1","quota":-1,"usage":null,"members":[],"groups":[]}]}`)
+		defer srv.ClearFaults()
+		q := int64(60)
+		_, err := c.UpdateSharedDrive(context.Background(), "d-media", client.UpdateSharedDriveOptions{QuotaGB: &q})
+		if err == nil {
+			t.Fatal("expected usage_unknown error")
+		}
+		sum, det := formatClientDiagnostic(diagContext{Action: "update shared drive", ResourceType: "unifidrive_shared_drive"}, err)
+		if sum != "Quota reduction blocked (usage unknown)" {
+			t.Fatalf("summary = %q", sum)
+		}
+		wantDet := `cannot verify finite quota 60 GB against current usage on "Media" because the NAS omitted usage Ensure the NAS reports drive usage or set allow_below_usage = true to explicitly bypass the usage guard.`
+		if det != wantDet {
+			t.Fatalf("detail:\n got: %q\nwant: %q", det, wantDet)
+		}
+	})
+
+	t.Run("snapshot_prune_blocked_real_client", func(t *testing.T) {
+		srv.MutateDrive("d-backups", func(d *testnas.Drive) {
+			d.Snapshot = &testnas.DriveSnapshotConfig{
+				SettingID:        "snap-1",
+				Enabled:          true,
+				MaxCount:         10,
+				LastSnapshotTime: "2026-12-15T00:00:00Z",
+				Schedule: testnas.SnapshotSchedule{
+					Enable:       true,
+					Weekdays:     "*",
+					FirstRunTime: "00:00",
+					LastRunTime:  "23:59",
+				},
+				Records: []testnas.SnapshotRecord{
+					{ID: "s1", CreatedAt: "2026-12-13T00:00:00Z"},
+					{ID: "s2", CreatedAt: "2026-12-14T00:00:00Z"},
+					{ID: "s3", CreatedAt: "2026-12-15T00:00:00Z", Locked: true},
+					{ID: "s4", CreatedAt: "2026-12-15T12:00:00Z"},
+				},
+			}
+		})
+		policy := client.SnapshotPolicy{
+			Enabled:      true,
+			MaxSnapshots: 1,
+			Schedule: client.SnapshotSchedule{
+				Enable:       false,
+				Weekdays:     "*",
+				FirstRunTime: "00:00",
+				LastRunTime:  "23:59",
+			},
+		}
+		_, err := c.PutSharedDriveSnapshotPolicy(context.Background(), "d-backups", policy, client.SnapshotApplyOptions{})
+		if err == nil {
+			t.Fatal("expected snapshot_prune_blocked error")
+		}
+		sum, det := formatClientDiagnostic(diagContext{Action: "update shared drive snapshot policy", ResourceType: "unifidrive_shared_drive_snapshot_policy"}, err)
+		if sum != "Snapshot pruning blocked" {
+			t.Fatalf("summary = %q", sum)
+		}
+		wantDet := `requested max_snapshots (1) is lower than existing snapshot count (4) on shared drive "backups" UniFi Drive immediately deletes the oldest unlocked snapshots when maxSnapshots is lowered below the existing count. Raise max_snapshots or set allow_prune_existing_snapshots = true to explicitly allow pruning.`
+		if det != wantDet {
+			t.Fatalf("detail:\n got: %q\nwant: %q", det, wantDet)
+		}
+	})
+}
+
+func TestSharedDrivePlanAmbiguousPoolDiagnosticsExact5aead31(t *testing.T) {
+	t.Run("authoritative_multi_pool", func(t *testing.T) {
+		srv := startNAS(t, testnas.WithStorageOverview(testnas.StorageOverview{
+			Pools: []testnas.StoragePool{
+				{ID: "pool-1", Number: 1, Status: "fullyOperational", DataStatus: "healthy"},
+				{ID: "pool-2", Number: 2, Status: "fullyOperational", DataStatus: "healthy"},
+			},
+		}))
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: providerFactories(),
+			Steps: []resource.TestStep{{
+				Config: providerConfig(srv) + `
+resource "unifidrive_shared_drive" "test" {
+  name = "Ambiguous"
+}
+`,
+				ExpectError: regexp.MustCompile(`unifidrive: 2 operational storage pools found \(pool-1, pool-2\): set\s+storage_pool_id`),
+			}},
+		})
+	})
+
+	t.Run("legacy_multi_pool", func(t *testing.T) {
+		srv := startNAS(t)
+		srv.InjectStatus("/proxy/drive/api/v2/storage", http.StatusNotFound)
+		srv.MutateDrive("d-backups", func(d *testnas.Drive) {
+			d.StoragePoolID = "pool-2"
+		})
+		defer srv.ClearFaults()
+
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: providerFactories(),
+			Steps: []resource.TestStep{{
+				Config: providerConfig(srv) + `
+resource "unifidrive_shared_drive" "test" {
+  name = "AmbiguousLegacy"
+}
+`,
+				ExpectError: regexp.MustCompile(`unifidrive: 2 storage pools found \(pool-1, pool-2\): set storage_pool_id`),
+			}},
+		})
+	})
 }

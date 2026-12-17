@@ -3,8 +3,6 @@ package client
 import "github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
 
 const (
-	siBytesPerGB int64 = drivecore.SIBytesPerGB
-
 	SecurityNone       = drivecore.SecurityNone
 	SecurityEncryption = drivecore.SecurityEncryption
 
