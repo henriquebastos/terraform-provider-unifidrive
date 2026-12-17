@@ -105,6 +105,9 @@ func RunProbe(ctx context.Context, c prober, opts RunOptions) (SummaryReport, er
 	if c == nil {
 		return SummaryReport{}, errors.New("unifidrive-probe: nil client")
 	}
+	if rc, ok := c.(*client.Client); ok && rc == nil {
+		return SummaryReport{}, errors.New("unifidrive-probe: nil client")
+	}
 	outDir := strings.TrimSpace(opts.OutDir)
 	if outDir == "" {
 		return SummaryReport{}, errors.New("unifidrive-probe: output directory (--out) is required")

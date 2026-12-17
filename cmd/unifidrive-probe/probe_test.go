@@ -616,8 +616,8 @@ func TestBuildClientConfigInjectedReadFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildClientConfig: %v", err)
 	}
-	if seenPath != "/virtual/ca.pem" {
-		t.Fatalf("readFile path = %q, want %q", seenPath, "/virtual/ca.pem")
+	if seenPath != filepath.FromSlash("/virtual/ca.pem") {
+		t.Fatalf("readFile path = %q, want %q", seenPath, filepath.FromSlash("/virtual/ca.pem"))
 	}
 	if string(cfg.CAPEM) != "FAKE-PEM" {
 		t.Fatalf("CAPEM = %q, want FAKE-PEM", string(cfg.CAPEM))
@@ -635,7 +635,23 @@ func TestBuildClientConfigInjectedReadFile(t *testing.T) {
 		0,
 		false,
 	)
-	if err == nil || !strings.Contains(err.Error(), envCACertFile) || strings.Contains(err.Error(), "/virtual/missing.pem") {
+	if err == nil ||
+		!strings.Contains(err.Error(), envCACertFile) ||
+		strings.Contains(err.Error(), "/virtual/missing.pem") ||
+		strings.Contains(err.Error(), filepath.FromSlash("/virtual/missing.pem")) ||
+		strings.Contains(err.Error(), "missing.pem") {
 		t.Fatalf("expected sanitized readFile error referencing %s without path, got: %v", envCACertFile, err)
+	}
+}
+
+func TestRunProbeRejectsTypedNilClientWithoutCreatingOutDir(t *testing.T) {
+	outDir := filepath.Join(t.TempDir(), "should-not-exist")
+	var nilClient *client.Client
+	_, err := RunProbe(context.Background(), nilClient, RunOptions{OutDir: outDir})
+	if err == nil || !strings.Contains(err.Error(), "nil client") {
+		t.Fatalf("expected nil client error, got: %v", err)
+	}
+	if _, statErr := os.Stat(outDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected OutDir not to be created on typed-nil client, stat err=%v", statErr)
 	}
 }
