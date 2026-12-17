@@ -14,7 +14,6 @@ import (
 )
 
 func TestSharedDriveQuotaPolicyRecycleBinAndUsageGuard(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 
 	resource.UnitTest(t, resource.TestCase{
@@ -130,7 +129,6 @@ resource "unifidrive_shared_drive" "datasets" {
 }
 
 func TestSharedDriveQuotaPolicyValidationAndUnknownUsageGuard(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 
 	resource.UnitTest(t, resource.TestCase{
@@ -162,7 +160,6 @@ resource "unifidrive_shared_drive" "bad" {
 }
 
 func TestSharedDriveWriteOnlyEncryptionAndImmutableToggle(t *testing.T) {
-	t.Parallel()
 	const poolPwd = "super-secret-pool-password-999"
 	srv := startNAS(t, testnas.WithPoolEncryptionPassword("pool-1", poolPwd))
 
@@ -258,7 +255,6 @@ resource "unifidrive_shared_drive" "vault" {
 }
 
 func TestSharedDriveAtomicInitialAccessAndCreationOnlyGuard(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	const (
 		aliceID    = "66666666-6666-4666-8666-666666666666"
@@ -337,7 +333,6 @@ resource "unifidrive_shared_drive" "priv" {
 }
 
 func TestSharedDriveImportAdoptionZeroDriftWithOmittedBlocks(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	srv.MutateDrive("d-backups", func(d *testnas.Drive) {
 		d.SambaRecycleEnabled = testnas.BoolPtr(true)

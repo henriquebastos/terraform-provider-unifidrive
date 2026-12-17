@@ -12,3 +12,7 @@ f2d17c02720482c28e1afaaa0f74a9410ecf8b16:cmd/unifidrive-probe/probe_test.go:gene
 f2d17c02720482c28e1afaaa0f74a9410ecf8b16:cmd/unifidrive-probe/probe_test.go:generic-api-key:31
 5adced6986e2da7ce66eef0f7ff62bbc84c620ec:cmd/unifidrive-probe/probe_test.go:jwt:26
 5adced6986e2da7ce66eef0f7ff62bbc84c620ec:cmd/unifidrive-probe/probe_test.go:generic-api-key:30
+769aa84157bd988f70c7e5e7ea38cfc504d9d0c4:internal/client/fuzz_test.go:generic-api-key:111
+769aa84157bd988f70c7e5e7ea38cfc504d9d0c4:internal/client/fuzz_test.go:generic-api-key:124
+769aa84157bd988f70c7e5e7ea38cfc504d9d0c4:internal/client/invariants_test.go:generic-api-key:101
+769aa84157bd988f70c7e5e7ea38cfc504d9d0c4:internal/client/invariants_test.go:generic-api-key:102

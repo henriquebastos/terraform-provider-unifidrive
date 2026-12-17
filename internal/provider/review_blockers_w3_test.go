@@ -18,7 +18,6 @@ import (
 // Blocker 4: require_exclusivity_proof = true MUST reject proposed groups whose
 // membership is unknown during ModifyPlan (both Create and Update) with zero writes.
 func TestAccessPolicyExclusivityProofChecksProposedGroups(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	srv.SetDrives(append(srv.Drives(), testnas.Drive{
 		ID:                  "d-clean",
@@ -97,7 +96,6 @@ resource "unifidrive_shared_drive_access_policy" "clean" {
 // Blocker 5: First-time Create on access_policy and access_grant MUST fail
 // closed (requiring import) when differing grants already exist on the NAS.
 func TestFirstCreateGuardsPreventSilentOverwrite(t *testing.T) {
-	t.Parallel()
 	const aliceID = "66666666-6666-4666-8666-666666666666"
 	srv := startNAS(t)
 	srv.MutateDrive("d-media", func(d *testnas.Drive) {
@@ -221,7 +219,6 @@ func TestAccessGrantDestroyRequiresPrivateDigestWhenParentExists(t *testing.T) {
 // any NAS mutation across shared_drive initial_access, access_policy,
 // access_grant, and snapshot_policy.
 func TestWhitespacePaddedIDsRejectedBeforeMutation(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	since := len(srv.Requests())
 
@@ -279,7 +276,6 @@ resource "unifidrive_shared_drive_snapshot_policy" "ws" {
 // identity-bearing Drive routes MUST be suppressed on access data sources and
 // access policy/grant resources.
 func TestAccessAnalysisSuppressesIdentityPIIInDiagnostics(t *testing.T) {
-	t.Parallel()
 	const leakedPII = "Jane Confidential DisplayName"
 	srv := startNAS(t)
 	srv.InjectRawBody("/proxy/users/api/v2/users", http.StatusInternalServerError,
@@ -420,7 +416,6 @@ func TestSharedDriveUnknownOptionalNestedObjectsHandledCleanly(t *testing.T) {
 // /v1/shared returns confirmed 404/405 for unmanaged configs, while failing
 // closed for managed v4.6.4 blocks or non-404/405 errors.
 func TestSharedDriveLegacyMissingSharedRouteFallbackAndFailClosed(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	srv.InjectStatus("/proxy/drive/api/v1/shared", http.StatusNotFound)
 
@@ -474,7 +469,6 @@ resource "unifidrive_shared_drive" "media" {
 // Blocker 11: data.unifidrive_drives rejects contradictory /drives vs /shared
 // inventories with KindContractDrift.
 func TestDrivesDataSourceRejectsContradictorySharedInventory(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	srv.InjectMethodRawBody(http.MethodGet, "/proxy/drive/api/v1/shared", http.StatusOK,
 		`{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-media","name":"WrongName","status":"active","quota":0,"usage":0,"nfsIsolated":false,"storagePoolId":"pool-1","security":"none","encryptionStatus":"unencrypted","members":[],"groups":[]}]}`)
@@ -493,7 +487,6 @@ func TestDrivesDataSourceRejectsContradictorySharedInventory(t *testing.T) {
 //   - Blocker 13: Applying a paused snapshot policy (schedule_enabled=false) when firmware retains a prior schedule
 //     window MUST NOT cause a Terraform plan-vs-apply consistency error.
 func TestSnapshotPolicyAbsentImportRejectedAndPausedScheduleConsistent(t *testing.T) {
-	t.Parallel()
 	// Blocker 12: d-media has no snapshot policy enabled (settingId=null, maxCount=0).
 	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{

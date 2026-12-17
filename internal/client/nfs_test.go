@@ -12,20 +12,24 @@ import (
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
 )
 
-var testDrives = []Drive{
-	{ID: "d-backups", Name: "backups", Type: "shared", NFSIsolated: ptr(false)},
-	{ID: "d-media", Name: "Media", Type: "shared", NFSIsolated: ptr(false)},
-	{ID: "d-isolated", Name: "Isolated", Type: "shared", NFSIsolated: ptr(true)},
+func newTestDrives() []Drive {
+	return []Drive{
+		{ID: "d-backups", Name: "backups", Type: "shared", NFSIsolated: ptr(false)},
+		{ID: "d-media", Name: "Media", Type: "shared", NFSIsolated: ptr(false)},
+		{ID: "d-isolated", Name: "Isolated", Type: "shared", NFSIsolated: ptr(true)},
+	}
 }
 
-var testCurrent = NFSSettings{Connections: []NFSConnection{
-	{Client: "192.0.2.20", SharedDrives: []NFSSharedDrive{{ID: "d-backups", Permission: "rw"}}},
-	{Client: "192.0.2.10", SharedDrives: []NFSSharedDrive{{ID: "d-media", Permission: "rw"}}},
-}}
+func newTestCurrent() NFSSettings {
+	return NFSSettings{Connections: []NFSConnection{
+		{Client: "192.0.2.20", SharedDrives: []NFSSharedDrive{{ID: "d-backups", Permission: "rw"}}},
+		{Client: "192.0.2.10", SharedDrives: []NFSSharedDrive{{ID: "d-media", Permission: "rw"}}},
+	}}
+}
 
 func TestPlanRejectsUndeclaredClient(t *testing.T) {
 	t.Parallel()
-	_, err := PlanNFS(testCurrent, testDrives, []DeclaredClient{
+	_, err := PlanNFS(newTestCurrent(), newTestDrives(), []DeclaredClient{
 		{Client: "192.0.2.20", SharedDrives: map[string]string{"d-backups": "rw"}},
 	})
 	var e *NFSPlanError
@@ -36,7 +40,7 @@ func TestPlanRejectsUndeclaredClient(t *testing.T) {
 
 func TestPlanRejectsUnknownDriveAndBadPermission(t *testing.T) {
 	t.Parallel()
-	_, err := PlanNFS(testCurrent, testDrives, []DeclaredClient{
+	_, err := PlanNFS(newTestCurrent(), newTestDrives(), []DeclaredClient{
 		{Client: "192.0.2.20", SharedDrives: map[string]string{"d-missing": "rw"}},
 		{Client: "192.0.2.10", SharedDrives: map[string]string{"d-media": "write"}},
 	})
@@ -47,7 +51,7 @@ func TestPlanRejectsUnknownDriveAndBadPermission(t *testing.T) {
 
 func TestPlanRejectsDuplicateAndEmptyClient(t *testing.T) {
 	t.Parallel()
-	_, err := PlanNFS(testCurrent, testDrives, []DeclaredClient{
+	_, err := PlanNFS(newTestCurrent(), newTestDrives(), []DeclaredClient{
 		{Client: "192.0.2.20", SharedDrives: map[string]string{"d-backups": "rw"}},
 		{Client: " 192.0.2.20 ", SharedDrives: map[string]string{"d-backups": "ro"}},
 		{Client: "192.0.2.10", SharedDrives: map[string]string{"d-media": "rw"}},
@@ -60,7 +64,7 @@ func TestPlanRejectsDuplicateAndEmptyClient(t *testing.T) {
 
 func TestPlanCopiesIsolationWithoutEverCreatingIt(t *testing.T) {
 	t.Parallel()
-	plan, err := PlanNFS(testCurrent, testDrives, []DeclaredClient{
+	plan, err := PlanNFS(newTestCurrent(), newTestDrives(), []DeclaredClient{
 		{Client: "192.0.2.20", SharedDrives: map[string]string{"d-backups": "rw", "d-isolated": "ro"}},
 		{Client: "192.0.2.10", SharedDrives: map[string]string{"d-media": "rw"}},
 	})
@@ -81,7 +85,7 @@ func TestIsolationLockBlocksForgedList(t *testing.T) {
 	forged := NFSSettings{Connections: []NFSConnection{
 		{Client: "192.0.2.20", SharedDrives: []NFSSharedDrive{{ID: "d-backups", Permission: "rw", NoRootSquash: true}}},
 	}}
-	err := CheckNoIsolation(NFSSettings{}, testDrives, forged)
+	err := CheckNoIsolation(NFSSettings{}, newTestDrives(), forged)
 	if err == nil || !strings.Contains(err.Error(), "PERMANENTLY") {
 		t.Fatalf("expected a rejection, got %v", err)
 	}
@@ -231,7 +235,7 @@ func TestPlanNFSWithOptionsAllowRemoveClientsAndRemovedExports(t *testing.T) {
 	}}
 
 	// Allowing removal of 192.0.2.10 (with whitespace) still rejects unlisted 192.0.2.30.
-	_, err := PlanNFSWithOptions(current, testDrives, []DeclaredClient{
+	_, err := PlanNFSWithOptions(current, newTestDrives(), []DeclaredClient{
 		{Client: "192.0.2.20", SharedDrives: map[string]string{"d-backups": "rw"}},
 	}, NFSApplyOptions{AllowRemoveClients: []string{" 192.0.2.10 "}})
 	var planErr *NFSPlanError
@@ -241,7 +245,7 @@ func TestPlanNFSWithOptionsAllowRemoveClientsAndRemovedExports(t *testing.T) {
 
 	// Allowing removal of both 192.0.2.10 and 192.0.2.30 succeeds and reports
 	// RemovedExports only for remaining client 192.0.2.20 (which dropped d-media).
-	res, err := PlanNFSWithOptions(current, testDrives, []DeclaredClient{
+	res, err := PlanNFSWithOptions(current, newTestDrives(), []DeclaredClient{
 		{Client: "192.0.2.20", SharedDrives: map[string]string{"d-backups": "rw"}},
 	}, NFSApplyOptions{AllowRemoveClients: []string{"192.0.2.10", "192.0.2.30"}})
 	if err != nil {
@@ -261,15 +265,15 @@ func TestPlanNFSWithOptionsAllowRemoveClientsAndRemovedExports(t *testing.T) {
 
 func TestCheckForgottenClients(t *testing.T) {
 	t.Parallel()
-	if err := CheckForgottenClients(testCurrent, []string{" 192.0.2.20 ", "192.0.2.10"}); err != nil {
+	if err := CheckForgottenClients(newTestCurrent(), []string{" 192.0.2.20 ", "192.0.2.10"}); err != nil {
 		t.Fatalf("expected all clients covered, got %v", err)
 	}
-	err := CheckForgottenClients(testCurrent, []string{"192.0.2.20"})
+	err := CheckForgottenClients(newTestCurrent(), []string{"192.0.2.20"})
 	var planErr *NFSPlanError
 	if !errors.As(err, &planErr) || !strings.Contains(err.Error(), "192.0.2.10") {
 		t.Fatalf("expected forgotten client error for 192.0.2.10, got %v", err)
 	}
-	if err := CheckForgottenClientsWithAllowed(testCurrent, []string{"192.0.2.20"}, []string{" 192.0.2.10 "}); err != nil {
+	if err := CheckForgottenClientsWithAllowed(newTestCurrent(), []string{"192.0.2.20"}, []string{" 192.0.2.10 "}); err != nil {
 		t.Fatalf("expected allowed removal to pass, got %v", err)
 	}
 }

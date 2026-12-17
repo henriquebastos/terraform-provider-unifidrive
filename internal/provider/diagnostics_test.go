@@ -359,7 +359,6 @@ func TestRealClientApplyQuotaAndSnapshotDiagnosticsExact5aead31(t *testing.T) {
 }
 
 func TestSharedDrivePlanAmbiguousPoolDiagnosticsExact5aead31(t *testing.T) {
-	t.Parallel()
 	t.Run("authoritative_multi_pool", func(t *testing.T) {
 		srv := startNAS(t, testnas.WithStorageOverview(testnas.StorageOverview{
 			Pools: []testnas.StoragePool{

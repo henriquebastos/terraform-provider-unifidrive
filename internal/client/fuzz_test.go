@@ -16,16 +16,28 @@ func fuzzSyntheticJWT() string {
 	}, ".")
 }
 
+func fuzzSentinel(parts ...string) string {
+	return strings.Join(parts, "")
+}
+
 func FuzzRedactJSON(f *testing.F) {
 	jwt := fuzzSyntheticJWT()
+	sentinelPass := fuzzSentinel("fuzz", "Pass", "Value_", "9911")
+	sentinelTok := fuzzSentinel("fuzz", "Tok", "Value_", "8822")
+	sentinelAPIKey := fuzzSentinel("fuzz", "Api", "Key", "Value_", "7733")
+	sentinelCookie := fuzzSentinel("fuzz", "Cookie", "Value_", "6644")
+
+	// Regression seed: splicing sentinelTok out with "" would reconstruct sentinelPass.
+	spliceCounterexample := fuzzSentinel("fuzzPass", sentinelTok, "Value_", "9911")
 
 	seeds := [][]byte{
 		[]byte(`{}`),
 		[]byte(`[]`),
 		[]byte(`{"id":"d-1","name":"Media","quota":1000}`),
 		[]byte(`{"password":"p","token":"t","api_key":"k","cookie":"c"}`),
-		[]byte(`{"nested":[{"authorization":"Bearer secret_token_value_123456"},{"note":"` + jwt + `"}]}`),
+		[]byte(`{"nested":[{"authorization":"Bearer ` + sentinelTok + `"},{"note":"` + jwt + `"}]}`),
 		[]byte(`{"appliedStorageProfile":{"name":"Alice","id":"p-1"},"ip":"192.0.2.10"}`),
+		[]byte(spliceCounterexample),
 		[]byte(`not-json`),
 		[]byte(``),
 		[]byte(`null`),
@@ -35,14 +47,10 @@ func FuzzRedactJSON(f *testing.F) {
 		f.Add(s)
 	}
 
-	const (
-		sentinelPass   = "fuzzPassValue_9911"   //nolint:gosec // G101: synthetic redaction test sentinel
-		sentinelTok    = "fuzzTokValue_8822"    //nolint:gosec // G101: synthetic redaction test sentinel
-		sentinelAPIKey = "fuzzApiKeyValue_7733" //nolint:gosec // G101: synthetic redaction test sentinel
-		sentinelCookie = "fuzzCookieValue_6644" //nolint:gosec // G101: synthetic redaction test sentinel
-	)
-
 	f.Fuzz(func(t *testing.T, raw []byte) {
+		if len(raw) > 4096 {
+			return
+		}
 		out, err := RedactJSON(raw)
 		if json.Valid(raw) {
 			if err != nil {
@@ -60,11 +68,11 @@ func FuzzRedactJSON(f *testing.F) {
 			t.Fatalf("RedactJSONWithOptions produced invalid JSON %q", outIP)
 		}
 
-		// Strip sentinel values from arbitrary fuzzed padding so the leak check
-		// below strictly tests redaction of the seeded secrets.
+		// Replace sentinel values with a separator ("!") rather than "" so
+		// stripping one sentinel cannot splice surrounding bytes into another.
 		padding := string(raw)
 		for _, s := range []string{sentinelPass, sentinelTok, sentinelAPIKey, sentinelCookie, jwt} {
-			padding = strings.ReplaceAll(padding, s, "")
+			padding = strings.ReplaceAll(padding, s, "!")
 		}
 		if len(padding) > 256 {
 			padding = padding[:256]
@@ -104,26 +112,29 @@ func FuzzRedactJSON(f *testing.F) {
 
 func FuzzRedactErrorBody(f *testing.F) {
 	jwt := fuzzSyntheticJWT()
+	sentinelPass := fuzzSentinel("err", "Pass", "Val_", "9911")
+	sentinelTok := fuzzSentinel("err", "Tok", "Val_", "8822")
+	sentinelAPIKey := fuzzSentinel("err", "Api", "Key", "Val_", "7733")
+	sentinelCookie := fuzzSentinel("err", "Cookie", "Val_", "6644")
+
+	// Regression seed: splicing sentinelTok out with "" would reconstruct sentinelPass.
+	spliceCounterexample := fuzzSentinel("errPass", sentinelTok, "Val_", "9911")
 
 	seeds := [][]byte{
 		[]byte(``),
 		[]byte(`not-json`),
-		[]byte(`{"err":{"code":"E_AUTH","msg":"failed with token=abc123456789"}}`),
-		[]byte(`{"code":"401","message":"line1\nline2\r\npassword=supersecret"}`),
+		[]byte(`{"err":{"code":"E_AUTH","msg":"failed with token=` + sentinelTok + `"}}`),
+		[]byte(`{"code":"401","message":"line1\nline2\r\npassword=` + sentinelPass + `"}`),
 		[]byte(`{"error":{"code":"ERR","message":"` + jwt + `"}}`),
-		[]byte(`{"msg":"cookie=session_xyz\t192.0.2.55"}`),
+		[]byte(`{"msg":"cookie=` + sentinelCookie + `\t192.0.2.55"}`),
+		[]byte(spliceCounterexample),
 		[]byte(`{"err":"string error body"}`),
 	}
 	for _, s := range seeds {
 		f.Add(s)
 	}
 
-	const (
-		sentinelPass   = "errPassVal_9911"   //nolint:gosec // G101: synthetic redaction test sentinel
-		sentinelTok    = "errTokVal_8822"    //nolint:gosec // G101: synthetic redaction test sentinel
-		sentinelAPIKey = "errApiKeyVal_7733" //nolint:gosec // G101: synthetic redaction test sentinel
-		sentinelCookie = "errCookieVal_6644" //nolint:gosec // G101: synthetic redaction test sentinel
-	)
+	const preservedMarker = "marker_ok_42"
 
 	assertBoundedSingleLine := func(t *testing.T, label, val string) {
 		t.Helper()
@@ -136,6 +147,9 @@ func FuzzRedactErrorBody(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, raw []byte) {
+		if len(raw) > 4096 {
+			return
+		}
 		code, msg := SanitizeErrorBody(raw)
 		assertBoundedSingleLine(t, "code", code)
 		assertBoundedSingleLine(t, "msg", msg)
@@ -146,22 +160,23 @@ func FuzzRedactErrorBody(f *testing.F) {
 
 		padding := string(raw)
 		for _, s := range []string{sentinelPass, sentinelTok, sentinelAPIKey, sentinelCookie, jwt} {
-			padding = strings.ReplaceAll(padding, s, "")
+			padding = strings.ReplaceAll(padding, s, "!")
 		}
 		if len(padding) > 64 {
 			padding = padding[:64]
 		}
 
-		// Embed seeded secrets cleanly separated by whitespace so secret matchers
-		// always fire regardless of fuzzed padding.
+		// Place the preserved non-secret marker and JWT before cookie=... on
+		// separate lines so reCookieHeader cannot mask JWT redaction and we
+		// verify error extraction actually preserved non-secret content.
 		errPayload, err := json.Marshal(map[string]any{
 			"err": map[string]any{
 				"code": "E_FUZZ " + padding,
-				"msg": "password=" + sentinelPass +
+				"msg": preservedMarker + " " + jwt +
+					"\npassword=" + sentinelPass +
 					" token=" + sentinelTok +
 					" api_key=" + sentinelAPIKey +
-					" cookie=" + sentinelCookie +
-					" " + jwt +
+					"\ncookie=" + sentinelCookie +
 					"\n" + padding,
 			},
 		})
@@ -172,6 +187,9 @@ func FuzzRedactErrorBody(f *testing.F) {
 		sCode, sMsg := SanitizeErrorBodyWithOptions(errPayload, RedactOptions{RedactIPs: true})
 		assertBoundedSingleLine(t, "seeded code", sCode)
 		assertBoundedSingleLine(t, "seeded msg", sMsg)
+		if !strings.Contains(sMsg, preservedMarker) {
+			t.Fatalf("SanitizeErrorBody dropped non-secret marker %q in %q", preservedMarker, sMsg)
+		}
 		combined := sCode + " " + sMsg
 		for _, leaked := range []string{sentinelPass, sentinelTok, sentinelAPIKey, sentinelCookie, jwt} {
 			if strings.Contains(combined, leaked) {

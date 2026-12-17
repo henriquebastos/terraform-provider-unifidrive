@@ -14,7 +14,6 @@ import (
 )
 
 func TestStoragePoolsDataSourceAPIKeyAndSession(t *testing.T) {
-	t.Parallel()
 	modes := []struct {
 		name  string
 		cfgFn func(*testnas.Server) string
@@ -101,7 +100,6 @@ func TestStoragePoolsDataSourceAPIKeyAndSession(t *testing.T) {
 }
 
 func TestStoragePoolsSortingNullActiveRAIDScrubbingAndDegraded(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	// Raw payload exercises:
 	// - pool-1: dataScrubbing.schedule omitted -> data_scrubbing_enabled null; currentLevel whitespace -> active_raid_level null
@@ -234,7 +232,6 @@ func TestStoragePoolsSortingNullActiveRAIDScrubbingAndDegraded(t *testing.T) {
 }
 
 func TestStoragePoolsContractDriftBadRAID(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	srv.InjectRawBody("/proxy/drive/api/v2/storage", http.StatusOK, `{
 		"pools": [{

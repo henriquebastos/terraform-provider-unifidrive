@@ -16,7 +16,7 @@
 - **Deactivate-before-delete enforcement**: `POST /proxy/drive/api/v1/systems/storage/shared/batch-operation` with `action: "delete"` rejects active drives with HTTP 500 `ErrInternal` and leaves state unchanged until `action: "deactivate"` succeeds.
 - **NFS isolation irreversibility lock**: `PATCH /proxy/drive/api/v1/services/nfs/advanced-settings` rejects `noRootSquash: true` on any non-isolated drive with HTTP 400 `ErrIsolation`, records a protocol violation, and leaves NFS state unchanged.
 - **Strict allow-list enforcement**: Write endpoints reject unexpected JSON fields and record protocol violations (failing `testing.TB` by default unless `WithStrictValidation(false)` is set).
-- **TLS 1.2+ with ephemeral test CA**: Serves HTTPS with an ephemeral self-signed certificate exposed via `CAPEM()` so tests verify TLS without `InsecureSkipVerify`.
+- **TLS 1.2+ with `httptest` localhost certificate**: Serves HTTPS using Go `httptest.Server`'s built-in localhost certificate (`srv.Certificate()`, exposed via `CAPEM()`) so tests verify TLS without `InsecureSkipVerify`.
 
 ## Side Effects
 

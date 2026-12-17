@@ -304,7 +304,6 @@ func checkStdlibOnlyImports(files []string, stdlib map[string]string) ([]string,
 // Post, PostForm) across all non-test production Go files, resolving selectors
 // via go/types and rejecting dot-imports.
 func TestHTTPBoundaries(t *testing.T) {
-	t.Parallel()
 	root := repoRoot(t)
 	files := walkProdGoFiles(t, root)
 	if len(files) == 0 {
@@ -331,7 +330,6 @@ func TestHTTPBoundaries(t *testing.T) {
 // TestSimulatorIndependence ensures internal/testnas production files depend
 // strictly on the Go standard library (`go list std`) with zero dot-imports.
 func TestSimulatorIndependence(t *testing.T) {
-	t.Parallel()
 	root := repoRoot(t)
 	dir := filepath.Join(root, "internal", "testnas")
 	files := walkProdGoFiles(t, dir)
@@ -351,7 +349,6 @@ func TestSimulatorIndependence(t *testing.T) {
 // TestNoReflectInProvider ensures non-test internal/provider production files
 // never import reflect.
 func TestNoReflectInProvider(t *testing.T) {
-	t.Parallel()
 	root := repoRoot(t)
 	dir := filepath.Join(root, "internal", "provider")
 	files := walkProdGoFiles(t, dir)
@@ -377,7 +374,6 @@ func TestNoReflectInProvider(t *testing.T) {
 }
 
 func TestHTTPBoundariesAliasCollisionAndShadowing(t *testing.T) {
-	t.Parallel()
 	stdlib := loadStdlibPackages(t)
 
 	t.Run("v2_alias_not_overwritten_by_math_rand_v2", func(t *testing.T) {
@@ -441,7 +437,6 @@ func bad(u string) {
 }
 
 func TestSimulatorIndependenceRejectsDotlessNonStdlib(t *testing.T) {
-	t.Parallel()
 	dir := t.TempDir()
 	src := `package sim
 
@@ -461,7 +456,6 @@ import _ "zz"
 }
 
 func TestWalkProdGoFilesIncludesNestedToolsDirAndSkipsSubmodules(t *testing.T) {
-	t.Parallel()
 	root := t.TempDir()
 	mustWrite := func(rel, content string) {
 		t.Helper()
@@ -624,6 +618,7 @@ func checkPackageDAG(
 	root, modPath string,
 	prodAllowed, testAllowed map[string]map[string]bool,
 	stdlibOnlyProd map[string]bool,
+	noExternalProd map[string]bool,
 	stdlib map[string]string,
 ) ([]string, map[string]bool, error) {
 	files, err := walkAllGoFiles(root)
@@ -678,6 +673,12 @@ func checkPackageDAG(
 					}
 					violations = append(violations, fmt.Sprintf("%s: forbidden %s DAG edge %q -> %q", filePath, kind, pkgRel, target))
 				}
+				continue
+			}
+			if !isTest && noExternalProd[pkgRel] {
+				if _, ok := stdlib[impPath]; !ok {
+					violations = append(violations, fmt.Sprintf("%s: package %q must not import external package %q", filePath, pkgRel, impPath))
+				}
 			}
 		}
 	}
@@ -690,15 +691,14 @@ func checkPackageDAG(
 //	Prod:
 //	  . (main)             -> internal/provider
 //	  internal/provider    -> {internal/client, internal/drivecore}
-//	  internal/client      -> internal/drivecore
-//	  cmd/unifidrive-probe -> internal/client
+//	  internal/client      -> stdlib + internal/drivecore only
+//	  cmd/unifidrive-probe -> stdlib + internal/client only
 //	  internal/drivecore   -> stdlib only
 //	  internal/testnas     -> stdlib only
 //
 //	Test:
 //	  {client, provider, probe} tests may additionally import internal/testnas.
 func TestPackageDAG(t *testing.T) {
-	t.Parallel()
 	root := repoRoot(t)
 	modPath := readModulePath(t, root)
 	stdlib := loadStdlibPackages(t)
@@ -724,8 +724,12 @@ func TestPackageDAG(t *testing.T) {
 		"internal/drivecore": true,
 		"internal/testnas":   true,
 	}
+	noExternalProd := map[string]bool{
+		"internal/client":      true,
+		"cmd/unifidrive-probe": true,
+	}
 
-	violations, seenProd, err := checkPackageDAG(root, modPath, prodAllowed, testAllowed, stdlibOnlyProd, stdlib)
+	violations, seenProd, err := checkPackageDAG(root, modPath, prodAllowed, testAllowed, stdlibOnlyProd, noExternalProd, stdlib)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -795,7 +799,6 @@ var pureFileStdlibAllowlist = map[string]bool{
 // non-test internal/drivecore/*.go (zero net/http, os, sync, time, reflect,
 // tfsdk, or sibling internal packages).
 func TestDriveCoreImports(t *testing.T) {
-	t.Parallel()
 	root := repoRoot(t)
 	dir := filepath.Join(root, "internal", "drivecore")
 	files := walkProdGoFiles(t, dir)
@@ -817,7 +820,6 @@ func TestDriveCoreImports(t *testing.T) {
 // I/O, networking, synchronization, clock, reflection, Terraform SDK, or
 // sibling internal dependencies.
 func TestPureFiles(t *testing.T) {
-	t.Parallel()
 	root := repoRoot(t)
 	redactFile := filepath.Join(root, "internal", "client", "redact.go")
 	if _, err := os.Stat(redactFile); err != nil {
@@ -1021,7 +1023,6 @@ func checkProviderBoundaries(files []string, clientPkgPath string, knownNames ma
 // type aliases, elided composite literals, new(), and zero-value vars) in
 // non-test internal/provider/*.go.
 func TestProviderBoundaries(t *testing.T) {
-	t.Parallel()
 	root := repoRoot(t)
 	modPath := readModulePath(t, root)
 	dir := filepath.Join(root, "internal", "provider")
@@ -1148,7 +1149,6 @@ func checkNoTerraformVocabulary(files []string, knownNames map[string]string) ([
 // "unifidrive_", including evaluated constant concatenations) in non-test
 // internal/drivecore and internal/client production files.
 func TestNoTerraformVocabulary(t *testing.T) {
-	t.Parallel()
 	root := repoRoot(t)
 	var files []string
 	files = append(files, walkProdGoFiles(t, filepath.Join(root, "internal", "drivecore"))...)
@@ -1175,7 +1175,6 @@ func TestNoTerraformVocabulary(t *testing.T) {
 }
 
 func TestParseGoModModulePath(t *testing.T) {
-	t.Parallel()
 	cases := []struct {
 		name    string
 		content string
@@ -1238,23 +1237,25 @@ func TestParseGoModModulePath(t *testing.T) {
 }
 
 func TestPackageDAGPositiveAndNegative(t *testing.T) {
-	t.Parallel()
 	stdlib := loadStdlibPackages(t)
 	const mod = "example.com/mod"
 	prodAllowed := map[string]map[string]bool{
-		".":                  {"internal/provider": true},
-		"internal/provider":  {"internal/client": true, "internal/drivecore": true},
-		"internal/client":    {"internal/drivecore": true},
-		"internal/drivecore": {},
-		"internal/testnas":   {},
+		".":                    {"internal/provider": true},
+		"internal/provider":    {"internal/client": true, "internal/drivecore": true},
+		"internal/client":      {"internal/drivecore": true},
+		"cmd/unifidrive-probe": {"internal/client": true},
+		"internal/drivecore":   {},
+		"internal/testnas":     {},
 	}
 	testAllowed := map[string]map[string]bool{
-		"internal/provider":  {"internal/provider": true, "internal/client": true, "internal/drivecore": true, "internal/testnas": true},
-		"internal/client":    {"internal/client": true, "internal/drivecore": true, "internal/testnas": true},
-		"internal/drivecore": {"internal/drivecore": true},
-		"internal/testnas":   {"internal/testnas": true},
+		"internal/provider":    {"internal/provider": true, "internal/client": true, "internal/drivecore": true, "internal/testnas": true},
+		"internal/client":      {"internal/client": true, "internal/drivecore": true, "internal/testnas": true},
+		"cmd/unifidrive-probe": {"cmd/unifidrive-probe": true, "internal/client": true, "internal/testnas": true},
+		"internal/drivecore":   {"internal/drivecore": true},
+		"internal/testnas":     {"internal/testnas": true},
 	}
 	stdlibOnly := map[string]bool{"internal/drivecore": true, "internal/testnas": true}
+	noExternal := map[string]bool{"internal/client": true, "cmd/unifidrive-probe": true}
 
 	t.Run("valid_dag_passes", func(t *testing.T) {
 		root := t.TempDir()
@@ -1271,6 +1272,7 @@ func TestPackageDAGPositiveAndNegative(t *testing.T) {
 		write("go.mod", "module \""+mod+"\" // quoted with comment\n\ngo 1.26\n")
 		write("internal/drivecore/core.go", "package drivecore\nimport \"strings\"\nvar _ = strings.TrimSpace\n")
 		write("internal/client/client.go", "package client\nimport _ \""+mod+"/internal/drivecore\"\n")
+		write("cmd/unifidrive-probe/main.go", "package main\nimport (\n\t\"fmt\"\n\t_ \""+mod+"/internal/client\"\n)\nvar _ = fmt.Println\n")
 		write("internal/provider/provider.go", "package provider\nimport (\n\t_ \""+mod+"/internal/client\"\n\t_ \""+mod+"/internal/drivecore\"\n)\n")
 		write("internal/provider/provider_test.go", "package provider\nimport _ \""+mod+"/internal/testnas\"\n")
 
@@ -1282,19 +1284,19 @@ func TestPackageDAGPositiveAndNegative(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		violations, seenProd, err := checkPackageDAG(root, parsedMod, prodAllowed, testAllowed, stdlibOnly, stdlib)
+		violations, seenProd, err := checkPackageDAG(root, parsedMod, prodAllowed, testAllowed, stdlibOnly, noExternal, stdlib)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(violations) != 0 {
 			t.Fatalf("expected 0 violations, got %v", violations)
 		}
-		if !seenProd["internal/drivecore"] || !seenProd["internal/client"] || !seenProd["internal/provider"] {
+		if !seenProd["internal/drivecore"] || !seenProd["internal/client"] || !seenProd["internal/provider"] || !seenProd["cmd/unifidrive-probe"] {
 			t.Fatalf("expected core packages in seenProd, got %v", seenProd)
 		}
 	})
 
-	t.Run("reverse_edges_and_prod_testnas_rejected", func(t *testing.T) {
+	t.Run("reverse_edges_prod_testnas_and_probe_external_import_rejected", func(t *testing.T) {
 		root := t.TempDir()
 		write := func(rel, src string) {
 			t.Helper()
@@ -1310,19 +1312,19 @@ func TestPackageDAGPositiveAndNegative(t *testing.T) {
 		write("internal/drivecore/bad.go", "package drivecore\nimport _ \""+mod+"/internal/client\"\n")
 		write("internal/client/bad.go", "package client\nimport _ \""+mod+"/internal/provider\"\n")
 		write("internal/provider/bad.go", "package provider\nimport _ \""+mod+"/internal/testnas\"\n")
+		write("cmd/unifidrive-probe/bad.go", "package main\nimport _ \"example.org/thirdparty/pkg\"\n")
 
-		violations, _, err := checkPackageDAG(root, mod, prodAllowed, testAllowed, stdlibOnly, stdlib)
+		violations, _, err := checkPackageDAG(root, mod, prodAllowed, testAllowed, stdlibOnly, noExternal, stdlib)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(violations) != 3 {
-			t.Fatalf("expected 3 DAG violations, got %d: %v", len(violations), violations)
+		if len(violations) != 4 {
+			t.Fatalf("expected 4 DAG violations, got %d: %v", len(violations), violations)
 		}
 	})
 }
 
 func TestDriveCoreImportsPositiveAndNegative(t *testing.T) {
-	t.Parallel()
 	t.Run("allowlisted_imports_pass", func(t *testing.T) {
 		dir := t.TempDir()
 		f := filepath.Join(dir, "good.go")
@@ -1384,7 +1386,6 @@ var _ = TrimSpace
 }
 
 func TestPureFilesPositiveAndNegative(t *testing.T) {
-	t.Parallel()
 	t.Run("pure_stdlib_imports_pass", func(t *testing.T) {
 		dir := t.TempDir()
 		f := filepath.Join(dir, "redact.go")
@@ -1446,7 +1447,6 @@ var _ = TrimSpace
 }
 
 func TestProviderBoundariesPositiveAndNegative(t *testing.T) {
-	t.Parallel()
 	const clientPath = "example.com/mod/internal/client"
 	known := make(map[string]string)
 	for k, v := range loadStdlibPackages(t) {
@@ -1543,7 +1543,6 @@ func bad() {
 }
 
 func TestNoTerraformVocabularyPositiveAndNegative(t *testing.T) {
-	t.Parallel()
 	stdlib := loadStdlibPackages(t)
 
 	t.Run("import_path_with_terraform_allowed_clean_constants_pass", func(t *testing.T) {

@@ -19,9 +19,9 @@
   - `runGuardedMutation` executes under an already-held domain lock and refreshes sessions via `loginIfStale(ctx, seenGen)` ONLY on confirmed pre-execution auth rejections (`401` or `403 ErrCSRF` under session auth).
   - Storage-pool encryption authentication uses `retryCSRFOnly` so HTTP `401` / non-CSRF `403` (wrong pool password) never triggers session refresh or blind retry.
   - Every auth retry unwinds and re-runs the full live read + precondition digest/invariant check; post-write errors are never blindly replayed.
-- **Zero-write fail-closed preflight**: Invalid names, blacklisted names, degraded storage pools, undeclared NFS clients, NFS isolation breaches, and blocked snapshot disables/prunes fail before any mutating HTTP request is sent.
+- **Zero-write fail-closed preflight**: Invalid names, reserved/blacklisted names, degraded storage pools, undeclared NFS clients (unless explicitly listed in `AllowRemoveClients`), NFS isolation breaches, and blocked snapshot disables/prunes fail before any mutating HTTP request is sent. On legacy firmware where `/v2/storage` or `/v1/blacklist` returns a confirmed missing-route `404`/`405`, create/rename gracefully falls back to legacy behavior without inventing storage or blacklist failures.
 - **Disposable delete lock**: `DeleteDisposableSharedDrive` requires BOTH a non-empty `expectedNamePrefix` AND an exact `expectedName` matching the prefix and the live drive name; it is never wired into Terraform resource `Delete`.
-- **Credential redaction**: Passwords, API keys, cookies, CSRF tokens, JWTs, and encryption pool passwords are never echoed in error strings, sanitized bodies, or redacted JSON.
+- **Pattern-based credential redaction**: `redact.go` strips sensitive JSON key values and matched secret patterns (`password=`, `token=`, `api_key=`, cookies, auth headers, JWTs, emails, MACs, opaque tokens) from sanitized error bodies and redacted JSON fixtures; exact scrubbing of arbitrary configured `password`, `api_key`, and `ca_cert_pem` literals in Terraform diagnostics is handled at the `internal/provider` edge (`redactDiagText`).
 
 ## Side Effects
 

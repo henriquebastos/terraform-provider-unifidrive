@@ -12,7 +12,6 @@ import (
 )
 
 func TestSystemDataSourceAPIKeyAndSession(t *testing.T) {
-	t.Parallel()
 	modes := []struct {
 		name             string
 		cfgFn            func(*testnas.Server) string
@@ -174,7 +173,6 @@ func TestSystemDataSourceAPIKeyAndSession(t *testing.T) {
 }
 
 func TestSystemDataSourceOSSystemUnavailableIsNull(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	srv.InjectStatus("/api/system", http.StatusNotFound)
 	defer srv.ClearFaults()
@@ -192,7 +190,6 @@ func TestSystemDataSourceOSSystemUnavailableIsNull(t *testing.T) {
 }
 
 func TestSystemDataSourceContractDriftAndMFAGuidance(t *testing.T) {
-	t.Parallel()
 	t.Run("contract_drift", func(t *testing.T) {
 		srv := startNAS(t)
 		srv.InjectRawBody("/proxy/drive/api/v2/systems/device-info", http.StatusOK, `{"name":"UNAS Pro"}`)

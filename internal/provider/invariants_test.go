@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
@@ -23,9 +24,23 @@ func protoResourceType(t *testing.T, ps tfprotov6.ProviderServer, typeName strin
 	return rs.Block.ValueType()
 }
 
+func assertNullNewState(t *testing.T, typ tftypes.Type, newState *tfprotov6.DynamicValue) {
+	t.Helper()
+	if newState == nil {
+		return
+	}
+	decoded, err := newState.Unmarshal(typ)
+	if err != nil {
+		t.Fatalf("unmarshal NewState: %v", err)
+	}
+	if !decoded.IsNull() {
+		t.Fatalf("expected null NewState after detach-only Delete, got %s", decoded.String())
+	}
+}
+
 // TestInvariantsNonDestructiveDeleteDetachOnly verifies that destroying any of
-// the 4 detach-only resources removes state without issuing a single mutating
-// HTTP request to the NAS.
+// the 4 detach-only resources removes state (null NewState) without issuing a
+// single mutating HTTP request to the NAS.
 func TestInvariantsNonDestructiveDeleteDetachOnly(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -52,6 +67,7 @@ func TestInvariantsNonDestructiveDeleteDetachOnly(t *testing.T) {
 		if diagHasErrorContaining(resp.Diagnostics, "") {
 			t.Fatalf("unexpected delete diagnostics: %+v", resp.Diagnostics)
 		}
+		assertNullNewState(t, typ, resp.NewState)
 		assertNoMutatingHTTPRequests(t, srv, start)
 	})
 
@@ -82,6 +98,7 @@ func TestInvariantsNonDestructiveDeleteDetachOnly(t *testing.T) {
 		if diagHasErrorContaining(resp.Diagnostics, "") {
 			t.Fatalf("unexpected delete diagnostics: %+v", resp.Diagnostics)
 		}
+		assertNullNewState(t, typ, resp.NewState)
 		assertNoMutatingHTTPRequests(t, srv, start)
 	})
 
@@ -122,6 +139,7 @@ func TestInvariantsNonDestructiveDeleteDetachOnly(t *testing.T) {
 		if diagHasErrorContaining(resp.Diagnostics, "") {
 			t.Fatalf("unexpected delete diagnostics: %+v", resp.Diagnostics)
 		}
+		assertNullNewState(t, typ, resp.NewState)
 		assertNoMutatingHTTPRequests(t, srv, start)
 	})
 
@@ -163,12 +181,14 @@ func TestInvariantsNonDestructiveDeleteDetachOnly(t *testing.T) {
 		if diagHasErrorContaining(resp.Diagnostics, "") {
 			t.Fatalf("unexpected delete diagnostics: %+v", resp.Diagnostics)
 		}
+		assertNullNewState(t, typ, resp.NewState)
 		assertNoMutatingHTTPRequests(t, srv, start)
 	})
 }
 
-// TestInvariantsFailClosedVanishedDriveReadPreservesState verifies Read never
-// silently removes state when a managed shared drive disappears from the NAS.
+// TestInvariantsFailClosedVanishedDriveReadPreservesState verifies Read emits
+// the vanished-drive recovery diagnostic and retains the tracked drive identity
+// in state (never removing the resource).
 func TestInvariantsFailClosedVanishedDriveReadPreservesState(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -185,8 +205,19 @@ func TestInvariantsFailClosedVanishedDriveReadPreservesState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadResource RPC error: %v", err)
 	}
-	if !diagHasErrorContaining(resp.Diagnostics, "") {
-		t.Fatal("expected fail-closed error diagnostic when drive vanished")
+	foundExpectedDiag := false
+	for _, d := range resp.Diagnostics {
+		if d.Severity == tfprotov6.DiagnosticSeverityError &&
+			d.Summary == "Shared drive not found on NAS" &&
+			strings.Contains(d.Detail, `"GhostShare"`) &&
+			strings.Contains(d.Detail, `"d-vanished"`) &&
+			strings.Contains(d.Detail, "keeps the resource in state and fails closed") {
+			foundExpectedDiag = true
+			break
+		}
+	}
+	if !foundExpectedDiag {
+		t.Fatalf("expected vanished-drive recovery diagnostic, got: %+v", resp.Diagnostics)
 	}
 	if resp.NewState == nil {
 		t.Fatal("expected state to remain present on vanished-drive Read")
@@ -198,10 +229,21 @@ func TestInvariantsFailClosedVanishedDriveReadPreservesState(t *testing.T) {
 	if decoded.IsNull() {
 		t.Fatal("vanished-drive Read must NEVER remove the resource from state")
 	}
+	var attrs map[string]tftypes.Value
+	if err := decoded.As(&attrs); err != nil {
+		t.Fatalf("decoded.As: %v", err)
+	}
+	if !attrs["id"].Equal(tftypes.NewValue(tftypes.String, "d-vanished")) {
+		t.Fatalf("retained id = %s, want \"d-vanished\"", attrs["id"])
+	}
+	if !attrs["name"].Equal(tftypes.NewValue(tftypes.String, "GhostShare")) {
+		t.Fatalf("retained name = %s, want \"GhostShare\"", attrs["name"])
+	}
 }
 
 // TestInvariantsSnapshotIndependentBackupAlwaysFalse verifies that snapshot
-// policy planning always sets independent_backup = false.
+// policy planning always sets independent_backup to a known boolean false
+// (never null, unknown, or true).
 func TestInvariantsSnapshotIndependentBackupAlwaysFalse(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -249,11 +291,8 @@ func TestInvariantsSnapshotIndependentBackupAlwaysFalse(t *testing.T) {
 	if err := planned.As(&attrs); err != nil {
 		t.Fatalf("planned.As: %v", err)
 	}
-	var indep bool
-	if err := attrs["independent_backup"].As(&indep); err != nil {
-		t.Fatalf("independent_backup must be known bool: %v", err)
-	}
-	if indep {
-		t.Fatal("independent_backup invariant violated: must always be false")
+	wantFalse := tftypes.NewValue(tftypes.Bool, false)
+	if !attrs["independent_backup"].Equal(wantFalse) {
+		t.Fatalf("independent_backup = %s, want %s", attrs["independent_backup"], wantFalse)
 	}
 }

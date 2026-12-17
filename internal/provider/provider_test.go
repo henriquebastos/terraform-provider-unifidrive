@@ -178,7 +178,6 @@ provider "unifidrive" {
 }
 
 func TestDataSourcesReadOnly(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
@@ -246,7 +245,6 @@ data "unifidrive_nfs_clients" "all" {}
 // Explicitly test absent, JSON null, explicit false, and explicit true for
 // drive protection flags and storage_pool_id.
 func TestDriveObservationPresenceNullVsFalseVsTrue(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	srv.InjectRawBody("/drives", http.StatusOK, `{"drives":[
 		{"id":"d-absent","name":"A_absent","type":"shared","status":"active","nfsIsolated":false,"protections":{"encryptionStatus":"unencrypted"}},
@@ -310,7 +308,6 @@ data "unifidrive_drives" "all" {}
 }
 
 func TestProviderCACertFileAndTimeout(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	caPath := filepath.Join(t.TempDir(), "ca.pem")
 	if err := os.WriteFile(caPath, srv.CAPEM(), 0o600); err != nil {
@@ -337,7 +334,6 @@ data "unifidrive_drives" "all" {}
 // API key authentication on Drive v1 endpoints must fail cleanly with an
 // AuthModeUnsupported diagnostic (never degrade to an empty drive list).
 func TestProviderAPIKeyAuthModeUnsupported(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	cfg := `
 provider "unifidrive" {
@@ -364,7 +360,6 @@ provider "unifidrive" {
 }
 
 func TestProviderConfigErrors(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	caPath := filepath.Join(t.TempDir(), "ca.pem")
 	if err := os.WriteFile(caPath, srv.CAPEM(), 0o600); err != nil {
@@ -689,7 +684,6 @@ func TestProviderInsecureSkipVerifyWarning(t *testing.T) {
 }
 
 func TestProviderDepsInjectionReadFileAndNewClient(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	preAuthClient, err := client.New(client.Config{
 		URL:      srv.URL(),
@@ -766,7 +760,6 @@ func TestNonNilPrivateStateHelpersHandleTypedNil(t *testing.T) {
 }
 
 func TestProviderConfigDiagnosticsExact5aead31(t *testing.T) {
-	t.Parallel()
 	cases := []struct {
 		name string
 		err  error

@@ -24,7 +24,7 @@ fmt:
 	gofmt -s -w -e .
 
 fmt-check:
-	@unformatted="$$(gofmt -s -l .)"; \
+	@unformatted="$$(gofmt -s -l .)" || exit $$?; \
 	if [ -n "$$unformatted" ]; then \
 		echo "Files not formatted with gofmt -s:" >&2; \
 		echo "$$unformatted" >&2; \

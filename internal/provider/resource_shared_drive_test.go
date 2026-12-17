@@ -62,7 +62,6 @@ func createsOnly(srv *testnas.Server, names ...string) resource.TestCheckFunc {
 }
 
 func TestSharedDriveImportEmptyPlanAndDeleteWithoutWrite(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	importChecked := false
 	resource.UnitTest(t, resource.TestCase{
@@ -111,7 +110,6 @@ func TestSharedDriveImportEmptyPlanAndDeleteWithoutWrite(t *testing.T) {
 }
 
 func TestSharedDriveRename(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
@@ -147,7 +145,6 @@ func TestSharedDriveRename(t *testing.T) {
 // Creation: a single POST, pool chosen automatically, empty plan afterwards,
 // and removing the resource writes nothing.
 func TestSharedDriveCreate(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
@@ -175,7 +172,6 @@ func TestSharedDriveCreate(t *testing.T) {
 }
 
 func TestSharedDriveCreateRejected(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	cases := []struct{ hcl, pattern string }{
 		// Name already taken, case-insensitively: import it, do not create it.
@@ -210,7 +206,6 @@ resource "unifidrive_shared_drive" "media" {
 }
 
 func TestSharedDrivePoolChangeRejected(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
@@ -240,7 +235,6 @@ resource "unifidrive_shared_drive" "media" {
 }
 
 func TestSharedDrivePersonalRejected(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
@@ -258,7 +252,6 @@ func TestSharedDrivePersonalRejected(t *testing.T) {
 }
 
 func TestSharedDriveInvalidName(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	for _, name := range []string{"..", " Media", "a?b"} {
 		resource.UnitTest(t, resource.TestCase{
@@ -277,7 +270,6 @@ func TestSharedDriveInvalidName(t *testing.T) {
 
 // allow_rename true -> false: in-place change without any write.
 func TestSharedDriveDisableAllowRenameWithoutWrite(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
@@ -306,7 +298,6 @@ func TestSharedDriveDisableAllowRenameWithoutWrite(t *testing.T) {
 // Fail-closed Read: a vanished drive stays in state and fails with multiline
 // removed/state rm/import recovery guidance instead of proposing empty recreate.
 func TestSharedDriveReadFailClosedVanished(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	initialDrives := srv.Drives()
 	resource.UnitTest(t, resource.TestCase{
@@ -376,7 +367,6 @@ func TestSharedDriveReadRoute404NoDetachGuidance(t *testing.T) {
 // Fail-closed Read: when another drive takes the same name under a new ID,
 // Read fails with IdentityMismatch naming the ConflictingID and refuses silent adoption.
 func TestSharedDriveReadFailClosedIdentityMismatch(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
@@ -416,7 +406,6 @@ func TestSharedDriveReadFailClosedIdentityMismatch(t *testing.T) {
 // AmbiguousWrite during POST /shared reconciles once, reports CreatedID and
 // exact import command, and never retries creation.
 func TestSharedDriveCreateAmbiguousWrite(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t)
 	srv.FailNextCreateAfterWrite(http.StatusBadGateway)
 	resource.UnitTest(t, resource.TestCase{
@@ -502,7 +491,6 @@ func TestSharedDriveRenameImpactWarning(t *testing.T) {
 // First shared drive creation on an empty NAS (0 existing shared drives)
 // resolves storage_pool_id via GET /proxy/drive/api/v2/storage.
 func TestSharedDriveCreateFirstShareOnEmptyNAS(t *testing.T) {
-	t.Parallel()
 	srv := startNAS(t, testnas.WithDrives([]testnas.Drive{}))
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
@@ -525,7 +513,6 @@ func TestSharedDriveCreateFirstShareOnEmptyNAS(t *testing.T) {
 // Degraded / non-operational pools are rejected at plan time (both explicit and
 // automatic pool selection) with zero writes to the NAS.
 func TestSharedDriveCreateDegradedPoolRejectedAtPlanTime(t *testing.T) {
-	t.Parallel()
 	degradedOverview := testnas.StorageOverview{
 		Pools: []testnas.StoragePool{
 			{
@@ -591,7 +578,6 @@ resource "unifidrive_shared_drive" "media" {
 
 // Legacy fallback only triggers on confirmed 404/405 for v2/storage; 5xx fails closed.
 func TestSharedDriveCreateStorageRouteFallbackAndFailClosed(t *testing.T) {
-	t.Parallel()
 	t.Run("fallback_on_storage_404", func(t *testing.T) {
 		srv := startNAS(t)
 		srv.InjectStatus("/proxy/drive/api/v2/storage", http.StatusNotFound)
@@ -631,7 +617,6 @@ func TestSharedDriveCreateStorageRouteFallbackAndFailClosed(t *testing.T) {
 // creation and rename, fails closed on unexpected errors, and skips best-effort
 // only when the blacklist route returns 404/405.
 func TestSharedDriveLiveBlacklistCreateAndRename(t *testing.T) {
-	t.Parallel()
 	t.Run("create_rejected_by_live_blacklist", func(t *testing.T) {
 		srv := startNAS(t, testnas.WithBlacklist([]string{"custom_reserved_share"}))
 		for _, name := range []string{"custom_reserved_share", "CUSTOM_RESERVED_SHARE"} {

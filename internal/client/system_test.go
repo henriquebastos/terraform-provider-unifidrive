@@ -325,7 +325,6 @@ func TestProbeCapabilitiesDoesNotCacheErrors(t *testing.T) {
 }
 
 func TestProbeCapabilitiesSingleFlightContextDecouplingAndTimeoutSharing(t *testing.T) {
-	t.Parallel()
 	fixture := loadGoldenFixture(t, "v2_device_info.json")
 
 	// 1. Leader cancel (both normal cancel and custom cancel cause) does NOT abort

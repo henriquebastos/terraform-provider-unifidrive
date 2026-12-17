@@ -24,7 +24,7 @@
 
 ## Side Effects
 
-None. Every exported function is pure, deterministic, and safe for unrestricted parallel execution.
+No external I/O, network calls, filesystem access, clock reads, or global state mutations. Value-taking planning, analysis, validation, and digest functions are pure and safe for concurrent calls on shared read-only inputs; pointer-receiver decoding methods (such as `Drive.UnmarshalJSON`) mutate their receiver and require exclusive ownership of the target value.
 
 ## Verification
 
