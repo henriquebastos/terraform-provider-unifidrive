@@ -6,16 +6,9 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
-)
-
-const (
-	errNotConfigured       = "Provider not configured"
-	errNotConfiguredDetail = "The UniFi Drive client is missing."
-	nfsExportPathPrefix    = "/var/nfs/shared/"
 )
 
 var _ datasource.DataSourceWithConfigure = (*nfsClientsDataSource)(nil)
@@ -130,28 +123,4 @@ func (d *nfsClientsDataSource) Read(ctx context.Context, _ datasource.ReadReques
 		m.Clients = append(m.Clients, mc)
 	}
 	r.Diagnostics.Append(r.State.Set(ctx, &m)...)
-}
-
-// clientFrom returns the client and configured secret scrub list set by the
-// provider's Configure.
-func clientFrom(data any, diags *diag.Diagnostics) (*client.Client, []string) {
-	if data == nil {
-		return nil, nil // Terraform may call Configure before the provider's.
-	}
-	switch v := data.(type) {
-	case *providerClient:
-		if v == nil {
-			return nil, nil
-		}
-		return v.client, v.secrets
-	case *client.Client:
-		return v, nil
-	default:
-		diags.AddError("Unexpected provider data", "Expected *providerClient.")
-		return nil, nil
-	}
-}
-
-func sortDrives(ds []client.Drive) {
-	sort.Slice(ds, func(i, j int) bool { return ds[i].Name < ds[j].Name })
 }
