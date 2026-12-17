@@ -3,7 +3,6 @@ package client
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strings"
 )
@@ -40,16 +39,9 @@ func (c *Client) ProbeGET(ctx context.Context, fullPath string) (ProbeResult, er
 	}
 
 	if c.authMode == AuthModeSession {
-		c.mu.Lock()
-		loggedIn, gen := c.loggedIn, c.sessionGen
-		c.mu.Unlock()
-		if !loggedIn {
-			if err := c.loginIfStale(ctx, gen); err != nil {
-				return ProbeResult{Path: fullPath}, err
-			}
-			c.mu.Lock()
-			gen = c.sessionGen
-			c.mu.Unlock()
+		gen, err := c.ensureSession(ctx)
+		if err != nil {
+			return ProbeResult{Path: fullPath}, err
 		}
 		res, err := c.doProbeGET(ctx, fullPath)
 		if err != nil {
@@ -68,78 +60,33 @@ func (c *Client) ProbeGET(ctx context.Context, fullPath string) (ProbeResult, er
 }
 
 func (c *Client) doProbeGET(ctx context.Context, fullPath string) (ProbeResult, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url+fullPath, nil)
+	req, err := c.buildRequest(ctx, "", http.MethodGet, fullPath, nil, nil)
 	if err != nil {
 		return ProbeResult{Path: fullPath}, err
 	}
-	req.Header.Set("Accept", "application/json")
-	if c.authMode == AuthModeSession {
-		c.csrfMu.RLock()
-		defer c.csrfMu.RUnlock()
-	}
-	sentGen := c.attachAuthHeaders(req)
-
-	resp, err := c.http.Do(req)
+	status, hdr, raw, err := c.doHTTPWithCSRF(req, fullPath, "GET probe request failed", "failed to read probe response body")
 	if err != nil {
-		return ProbeResult{Path: fullPath}, &Error{
-			Kind:    KindUnavailable,
-			Code:    "network",
-			Message: "GET probe request failed",
-			Path:    fullPath,
-			Cause:   err,
-		}
-	}
-	defer func() { _ = resp.Body.Close() }()
-	c.captureCSRF(resp.Header, sentGen)
-
-	raw, err := readBoundedBody(resp.Body, maxResponseBytes)
-	if err != nil {
-		if errors.Is(err, errResponseTooLarge) {
-			return ProbeResult{Path: fullPath, Status: resp.StatusCode}, &Error{
-				Kind:    KindContractDrift,
-				Status:  resp.StatusCode,
-				Code:    "response_too_large",
-				Message: "response exceeded 32 MiB limit",
-				Path:    fullPath,
-			}
-		}
-		return ProbeResult{Path: fullPath, Status: resp.StatusCode}, &Error{
-			Kind:    KindUnavailable,
-			Status:  resp.StatusCode,
-			Code:    "read_body",
-			Message: "failed to read probe response body",
-			Path:    fullPath,
-			Cause:   err,
-		}
+		return ProbeResult{Path: fullPath, Status: status}, err
 	}
 
 	res := ProbeResult{
 		Path:        fullPath,
-		Status:      resp.StatusCode,
-		ContentType: resp.Header.Get("Content-Type"),
+		Status:      status,
+		ContentType: hdr.Get("Content-Type"),
 		RawSize:     len(raw),
 	}
 
-	if len(raw) > 0 && json.Valid(raw) {
+	parsed := parseResponseBody(raw, envelopeDrive)
+	if len(raw) > 0 && !parsed.invalidJSON {
 		res.IsJSON = true
 		res.Body = append(json.RawMessage(nil), raw...)
-
-		var keys map[string]json.RawMessage
-		if json.Unmarshal(raw, &keys) == nil {
-			_, d := keys["data"]
-			_, e := keys["err"]
-			_, ty := keys["type"]
-			res.HasEnvelope = d || e || ty
-			res.EnvelopeHasError = hasNonNullJSONValue(keys["err"]) || hasNonNullJSONValue(keys["error"])
-			if res.HasEnvelope {
-				var env envelope
-				if json.Unmarshal(raw, &env) == nil {
-					res.EnvelopeType = env.Type
-				}
-			}
-			if res.EnvelopeHasError {
-				res.EnvelopeErrCode, res.EnvelopeErrMsg = SanitizeErrorBody(raw)
-			}
+		res.HasEnvelope = parsed.hasEnvelope
+		res.EnvelopeHasError = parsed.bodyHasErr
+		if parsed.hasEnvelope && parsed.envErr == nil {
+			res.EnvelopeType = parsed.env.Type
+		}
+		if res.EnvelopeHasError {
+			res.EnvelopeErrCode, res.EnvelopeErrMsg = SanitizeErrorBody(raw)
 		}
 	}
 

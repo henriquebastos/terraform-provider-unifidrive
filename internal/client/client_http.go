@@ -81,19 +81,12 @@ func (c *Client) callWithPrefixHeaders(ctx context.Context, prefix, method, path
 		return c.doPrefixWithHeaders(ctx, prefix, method, path, headers, in, out, mode)
 	}
 
-	c.mu.Lock()
-	loggedIn, gen := c.loggedIn, c.sessionGen
-	c.mu.Unlock()
-	if !loggedIn {
-		if err := c.loginIfStale(ctx, gen); err != nil {
-			return err
-		}
-		c.mu.Lock()
-		gen = c.sessionGen
-		c.mu.Unlock()
+	gen, err := c.ensureSession(ctx)
+	if err != nil {
+		return err
 	}
 
-	err := c.doPrefixWithHeaders(ctx, prefix, method, path, headers, in, out, mode)
+	err = c.doPrefixWithHeaders(ctx, prefix, method, path, headers, in, out, mode)
 	if err == nil {
 		return nil
 	}
@@ -114,17 +107,33 @@ func (c *Client) callWithPrefixHeaders(ctx context.Context, prefix, method, path
 }
 
 func (c *Client) doPrefixWithHeaders(ctx context.Context, prefix, method, path string, headers map[string]string, in, out any, mode envelopeMode) error {
+	req, err := c.buildRequest(ctx, prefix, method, path, headers, in)
+	if err != nil {
+		return err
+	}
+	status, _, raw, err := c.doHTTPWithCSRF(req, path, fmt.Sprintf("%s request failed", method), "failed to read response body")
+	if err != nil {
+		return err
+	}
+	parsed := parseResponseBody(raw, mode)
+	if err := classifyResponseError(c.authMode, status, path, raw, parsed); err != nil {
+		return err
+	}
+	return decodeResponsePayload(status, path, raw, parsed, out)
+}
+
+func (c *Client) buildRequest(ctx context.Context, prefix, method, path string, headers map[string]string, in any) (*http.Request, error) {
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		body = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.url+prefix+path, body)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	if in != nil {
@@ -133,8 +142,15 @@ func (c *Client) doPrefixWithHeaders(ctx context.Context, prefix, method, path s
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	return req, nil
+}
+
+// doHTTPWithCSRF executes req under csrfMu (RLock for GET/HEAD, Lock for
+// mutations in session mode), captures any renewed CSRF token matching the sent
+// session generation, and reads the bounded response body.
+func (c *Client) doHTTPWithCSRF(req *http.Request, path, networkErrMsg, readErrMsg string) (int, http.Header, []byte, error) {
 	if c.authMode == AuthModeSession {
-		if method == http.MethodGet || method == http.MethodHead {
+		if req.Method == http.MethodGet || req.Method == http.MethodHead {
 			c.csrfMu.RLock()
 			defer c.csrfMu.RUnlock()
 		} else {
@@ -146,10 +162,10 @@ func (c *Client) doPrefixWithHeaders(ctx context.Context, prefix, method, path s
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return &Error{
+		return 0, nil, nil, &Error{
 			Kind:    KindUnavailable,
 			Code:    "network",
-			Message: fmt.Sprintf("%s request failed", method),
+			Message: networkErrMsg,
 			Path:    path,
 			Cause:   err,
 		}
@@ -157,182 +173,9 @@ func (c *Client) doPrefixWithHeaders(ctx context.Context, prefix, method, path s
 	defer func() { _ = resp.Body.Close() }()
 	c.captureCSRF(resp.Header, sentGen)
 
-	raw, err := readBoundedBody(resp.Body, maxResponseBytes)
+	raw, err := readBoundedResponseBody(resp.Body, resp.StatusCode, path, readErrMsg)
 	if err != nil {
-		if errors.Is(err, errResponseTooLarge) {
-			return &Error{
-				Kind:    KindContractDrift,
-				Status:  resp.StatusCode,
-				Code:    "response_too_large",
-				Message: "response exceeded 32 MiB limit",
-				Path:    path,
-			}
-		}
-		return &Error{
-			Kind:    KindUnavailable,
-			Status:  resp.StatusCode,
-			Code:    "read_body",
-			Message: "failed to read response body",
-			Path:    path,
-			Cause:   err,
-		}
+		return resp.StatusCode, resp.Header, nil, err
 	}
-
-	var (
-		env         envelope
-		envErr      error
-		noEnvelope  bool
-		bodyHasErr  bool
-		invalidJSON bool
-	)
-	if len(raw) > 0 {
-		if !json.Valid(raw) {
-			invalidJSON = true
-		} else {
-			var keys map[string]json.RawMessage
-			if json.Unmarshal(raw, &keys) == nil {
-				bodyHasErr = hasNonNullJSONValue(keys["err"]) || hasNonNullJSONValue(keys["error"])
-				if mode == envelopeRaw {
-					noEnvelope = true
-				} else {
-					_, hasData := keys["data"]
-					_, hasErrKey := keys["err"]
-					_, hasType := keys["type"]
-					noEnvelope = !hasData && !hasErrKey && !hasType
-					if !noEnvelope {
-						envErr = json.Unmarshal(raw, &env)
-					}
-				}
-			} else {
-				// Valid non-object JSON (e.g. array/primitive).
-				noEnvelope = true
-			}
-		}
-	}
-
-	if invalidJSON {
-		kind := classifyHTTPStatus(c.authMode, resp.StatusCode, "json", "unreadable response")
-		code, msg := "json", "unreadable response"
-		if resp.StatusCode >= 300 {
-			code, msg = defaultStatusCodeMsg(resp.StatusCode)
-		}
-		return &Error{
-			Kind:    kind,
-			Status:  resp.StatusCode,
-			Code:    code,
-			Message: msg,
-			Path:    path,
-		}
-	}
-
-	if resp.StatusCode >= 300 || bodyHasErr {
-		code, msg := SanitizeErrorBody(raw)
-		kind := classifyHTTPStatus(c.authMode, resp.StatusCode, code, msg)
-		if bodyHasErr && msg == "" && code == "" {
-			code = "api_error"
-			msg = "NAS returned a non-null error field"
-		}
-		return &Error{
-			Kind:    kind,
-			Status:  resp.StatusCode,
-			Code:    code,
-			Message: msg,
-			Path:    path,
-		}
-	}
-
-	if out != nil {
-		if len(raw) == 0 {
-			return &Error{
-				Kind:    KindContractDrift,
-				Status:  resp.StatusCode,
-				Code:    "empty_body",
-				Message: "empty response body",
-				Path:    path,
-			}
-		}
-		if noEnvelope {
-			if err := json.Unmarshal(raw, out); err != nil {
-				return &Error{
-					Kind:    KindContractDrift,
-					Status:  resp.StatusCode,
-					Code:    "json",
-					Message: "unreadable response",
-					Path:    path,
-					Cause:   err,
-				}
-			}
-			return nil
-		}
-		if envErr != nil {
-			return &Error{
-				Kind:    KindContractDrift,
-				Status:  resp.StatusCode,
-				Code:    "invalid_envelope",
-				Message: "unreadable response envelope",
-				Path:    path,
-				Cause:   envErr,
-			}
-		}
-		if !hasNonNullJSONValue(env.Data) {
-			return &Error{
-				Kind:    KindContractDrift,
-				Status:  resp.StatusCode,
-				Code:    "missing_data",
-				Message: "response envelope missing data field",
-				Path:    path,
-			}
-		}
-		if env.Type == "collection" {
-			if env.Total == nil || *env.Total < 0 {
-				return &Error{
-					Kind:    KindContractDrift,
-					Status:  resp.StatusCode,
-					Code:    "invalid_collection_metadata",
-					Message: "collection envelope missing or negative total field: read rejected",
-					Path:    path,
-				}
-			}
-			if env.Offset != nil && *env.Offset != 0 {
-				return &Error{
-					Kind:    KindContractDrift,
-					Status:  resp.StatusCode,
-					Code:    "partial_collection",
-					Message: fmt.Sprintf("collection envelope returned non-zero offset %d: read rejected", *env.Offset),
-					Path:    path,
-				}
-			}
-			var items []json.RawMessage
-			if err := json.Unmarshal(env.Data, &items); err != nil || items == nil {
-				return &Error{
-					Kind:    KindContractDrift,
-					Status:  resp.StatusCode,
-					Code:    "invalid_collection_data",
-					Message: "collection envelope data is not a JSON array: read rejected",
-					Path:    path,
-					Cause:   err,
-				}
-			}
-			if *env.Total != len(items) {
-				return &Error{
-					Kind:    KindContractDrift,
-					Status:  resp.StatusCode,
-					Code:    "partial_collection",
-					Message: fmt.Sprintf("collection envelope item count (%d) does not match total (%d): read rejected", len(items), *env.Total),
-					Path:    path,
-				}
-			}
-		}
-		if err := json.Unmarshal(env.Data, out); err != nil {
-			return &Error{
-				Kind:    KindContractDrift,
-				Status:  resp.StatusCode,
-				Code:    "json",
-				Message: "unreadable data",
-				Path:    path,
-				Cause:   err,
-			}
-		}
-	}
-	return nil
+	return resp.StatusCode, resp.Header, raw, nil
 }

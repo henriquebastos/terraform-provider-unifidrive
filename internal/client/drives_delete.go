@@ -46,8 +46,7 @@ func (c *Client) DeleteDisposableSharedDrive(ctx context.Context, id, expectedNa
 	mu.Lock()
 	defer mu.Unlock()
 
-	const maxGuardedAuthAttempts = 4
-	for attempt := 0; attempt < maxGuardedAuthAttempts; attempt++ {
+	return runGuardedMutationVoid(ctx, c, func(g *authGuard) error {
 		ds, err := c.ListDrives(ctx)
 		if err != nil {
 			return err
@@ -105,34 +104,24 @@ func (c *Client) DeleteDisposableSharedDrive(ctx context.Context, id, expectedNa
 		}
 
 		if !strings.EqualFold(current.Status, "deactivated") {
-			seenGen := c.currentSessionGen()
 			deactivatePayload := map[string]any{
 				"action": "deactivate",
 				"names":  []string{current.Name},
 			}
-			if err := c.callV1(ctx, http.MethodPost, batchOperationPath, deactivatePayload, nil); err != nil {
-				if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(err) {
-					if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
-						return loginErr
-					}
-					continue
-				}
+			if err := g.runPreExec(func() error {
+				return c.callV1(ctx, http.MethodPost, batchOperationPath, deactivatePayload, nil)
+			}); err != nil {
 				return err
 			}
 		}
 
-		seenGen := c.currentSessionGen()
 		payload := map[string]any{
 			"action": "delete",
 			"names":  []string{current.Name},
 		}
-		if err := c.callV1(ctx, http.MethodPost, batchOperationPath, payload, nil); err != nil {
-			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(err) {
-				if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
-					return loginErr
-				}
-				continue
-			}
+		if err := g.runPreExec(func() error {
+			return c.callV1(ctx, http.MethodPost, batchOperationPath, payload, nil)
+		}); err != nil {
 			return err
 		}
 
@@ -157,6 +146,5 @@ func (c *Client) DeleteDisposableSharedDrive(ctx context.Context, id, expectedNa
 			}
 		}
 		return nil
-	}
-	return nil
+	})
 }

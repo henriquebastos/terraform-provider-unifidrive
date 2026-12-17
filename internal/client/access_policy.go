@@ -49,9 +49,8 @@ func (c *Client) ReconcileDriveAccessPolicy(
 	mu.Lock()
 	defer mu.Unlock()
 
-	const maxGuardedAuthAttempts = 4
 	expectedCurrentDigest := expectedDigest
-	for attempt := 0; attempt < maxGuardedAuthAttempts; attempt++ {
+	return runGuardedMutation(ctx, c, func(g *authGuard) (DriveAccessState, error) {
 		current, err := c.LookupSharedDriveByID(ctx, driveID, "")
 		if err != nil {
 			return DriveAccessState{}, err
@@ -83,14 +82,9 @@ func (c *Client) ReconcileDriveAccessPolicy(
 		expectedGroups := append([]DriveGroup{}, current.Groups...)
 
 		if len(membersUpsert) > 0 {
-			seenGen := c.currentSessionGen()
-			if err := c.callV2Session(ctx, http.MethodPost, membersPath, map[string]any{"members": membersUpsert}, nil); err != nil {
-				if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(err) {
-					if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
-						return DriveAccessState{}, loginErr
-					}
-					continue
-				}
+			if err := g.runPreExec(func() error {
+				return c.callV2Session(ctx, http.MethodPost, membersPath, map[string]any{"members": membersUpsert}, nil)
+			}); err != nil {
 				return DriveAccessState{}, err
 			}
 			expectedMembers = applyMemberUpserts(expectedMembers, membersUpsert)
@@ -98,14 +92,9 @@ func (c *Client) ReconcileDriveAccessPolicy(
 		}
 
 		if len(membersRevoke) > 0 {
-			seenGen := c.currentSessionGen()
-			if err := c.callV2Session(ctx, http.MethodPost, membersPath, map[string]any{"revokeMemberIds": membersRevoke}, nil); err != nil {
-				if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(err) {
-					if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
-						return DriveAccessState{}, loginErr
-					}
-					continue
-				}
+			if err := g.runPreExec(func() error {
+				return c.callV2Session(ctx, http.MethodPost, membersPath, map[string]any{"revokeMemberIds": membersRevoke}, nil)
+			}); err != nil {
 				return DriveAccessState{}, err
 			}
 			expectedMembers = applyMemberRevokes(expectedMembers, membersRevoke)
@@ -113,18 +102,13 @@ func (c *Client) ReconcileDriveAccessPolicy(
 		}
 
 		if len(groupsUpsert) > 0 || len(groupsRevoke) > 0 {
-			seenGen := c.currentSessionGen()
 			payload := map[string]any{
 				"groupPermissions": nonNilDriveGroups(groupsUpsert),
 				"revokeGroupIds":   nonNilStrings(groupsRevoke),
 			}
-			if err := c.callV2Session(ctx, http.MethodPost, groupsPath, payload, nil); err != nil {
-				if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(err) {
-					if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
-						return DriveAccessState{}, loginErr
-					}
-					continue
-				}
+			if err := g.runPreExec(func() error {
+				return c.callV2Session(ctx, http.MethodPost, groupsPath, payload, nil)
+			}); err != nil {
 				return DriveAccessState{}, err
 			}
 		}
@@ -149,6 +133,5 @@ func (c *Client) ReconcileDriveAccessPolicy(
 			}
 		}
 		return state, nil
-	}
-	return DriveAccessState{}, nil
+	})
 }

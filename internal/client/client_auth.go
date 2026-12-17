@@ -16,6 +16,17 @@ func (c *Client) currentSessionGen() uint64 {
 	return gen
 }
 
+func (c *Client) isPreExecCSRFRejection(err error) bool {
+	if c.authMode != AuthModeSession || err == nil {
+		return false
+	}
+	var e *Error
+	if !errors.As(err, &e) {
+		return false
+	}
+	return e.Status == http.StatusForbidden && strings.EqualFold(e.Code, "ErrCSRF")
+}
+
 func (c *Client) isPreExecAuthRejection(err error) bool {
 	if c.authMode != AuthModeSession || err == nil {
 		return false
@@ -28,6 +39,23 @@ func (c *Client) isPreExecAuthRejection(err error) bool {
 		return true
 	}
 	return e.Status == http.StatusForbidden && strings.EqualFold(e.Code, "ErrCSRF")
+}
+
+// ensureSession ensures at least one session login has completed and returns
+// the active session generation. Never holds c.mu across network I/O.
+func (c *Client) ensureSession(ctx context.Context) (uint64, error) {
+	c.mu.Lock()
+	loggedIn, gen := c.loggedIn, c.sessionGen
+	c.mu.Unlock()
+	if !loggedIn {
+		if err := c.loginIfStale(ctx, gen); err != nil {
+			return 0, err
+		}
+		c.mu.Lock()
+		gen = c.sessionGen
+		c.mu.Unlock()
+	}
+	return gen, nil
 }
 
 // Login opens a new session unconditionally. It returns KindAuthModeUnsupported

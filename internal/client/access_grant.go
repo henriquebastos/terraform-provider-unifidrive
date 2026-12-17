@@ -47,8 +47,7 @@ func (c *Client) UpsertDriveAccessGrant(
 	membersPath := "/drives/" + url.PathEscape(driveID) + "/members"
 	groupsPath := "/drives/" + url.PathEscape(driveID) + "/group-permissions"
 
-	const maxGuardedAuthAttempts = 4
-	for attempt := 0; attempt < maxGuardedAuthAttempts; attempt++ {
+	return runGuardedMutation(ctx, c, func(g *authGuard) (DriveAccessState, error) {
 		current, err := c.LookupSharedDriveByID(ctx, driveID, "")
 		if err != nil {
 			return DriveAccessState{}, err
@@ -70,29 +69,21 @@ func (c *Client) UpsertDriveAccessGrant(
 			return canonicalAccessState(current), nil
 		}
 
-		seenGen := c.currentSessionGen()
 		var writePath string
-		var writeErr error
-		if principalType == PrincipalTypeUser {
-			writePath = membersPath
-			writeErr = c.callV2Session(ctx, http.MethodPost, membersPath, map[string]any{
-				"members": []DriveMember{{ID: principalID, Role: role}},
-			}, nil)
-		} else {
+		if err := g.runPreExec(func() error {
+			if principalType == PrincipalTypeUser {
+				writePath = membersPath
+				return c.callV2Session(ctx, http.MethodPost, membersPath, map[string]any{
+					"members": []DriveMember{{ID: principalID, Role: role}},
+				}, nil)
+			}
 			writePath = groupsPath
-			writeErr = c.callV2Session(ctx, http.MethodPost, groupsPath, map[string]any{
+			return c.callV2Session(ctx, http.MethodPost, groupsPath, map[string]any{
 				"groupPermissions": []DriveGroup{{ID: principalID, Role: role}},
 				"revokeGroupIds":   []string{},
 			}, nil)
-		}
-		if writeErr != nil {
-			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(writeErr) {
-				if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
-					return DriveAccessState{}, loginErr
-				}
-				continue
-			}
-			return DriveAccessState{}, writeErr
+		}); err != nil {
+			return DriveAccessState{}, err
 		}
 
 		after, err := c.LookupSharedDriveByID(ctx, driveID, "")
@@ -115,8 +106,7 @@ func (c *Client) UpsertDriveAccessGrant(
 			}
 		}
 		return canonicalAccessState(after), nil
-	}
-	return DriveAccessState{}, nil
+	})
 }
 
 // RevokeDriveAccessGrant surgically revokes one user or group's RBAC grant on
@@ -155,8 +145,7 @@ func (c *Client) RevokeDriveAccessGrant(
 	membersPath := "/drives/" + url.PathEscape(driveID) + "/members"
 	groupsPath := "/drives/" + url.PathEscape(driveID) + "/group-permissions"
 
-	const maxGuardedAuthAttempts = 4
-	for attempt := 0; attempt < maxGuardedAuthAttempts; attempt++ {
+	return runGuardedMutationVoid(ctx, c, func(g *authGuard) error {
 		current, err := c.LookupSharedDriveByID(ctx, driveID, "")
 		if err != nil {
 			return err
@@ -178,7 +167,7 @@ func (c *Client) RevokeDriveAccessGrant(
 			return nil
 		}
 
-		seenGen := c.currentSessionGen()
+		seenGen := g.sessionGen()
 		var writePath string
 		var writeErr error
 		if principalType == PrincipalTypeUser {
@@ -194,11 +183,8 @@ func (c *Client) RevokeDriveAccessGrant(
 			}, nil)
 		}
 		if writeErr != nil {
-			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(writeErr) {
-				if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
-					return loginErr
-				}
-				continue
+			if retryErr, ok := g.authRetry(writeErr, seenGen); ok {
+				return retryErr
 			}
 			// If the drive disappeared between the pre-read and the revoke POST,
 			// confirm absence in live inventory and return ErrDriveNotFound so
@@ -230,6 +216,5 @@ func (c *Client) RevokeDriveAccessGrant(
 			}
 		}
 		return nil
-	}
-	return nil
+	})
 }

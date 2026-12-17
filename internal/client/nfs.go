@@ -131,8 +131,7 @@ func (c *Client) ApplyNFSWithOptions(ctx context.Context, declared []DeclaredCli
 	c.nfsMu.Lock()
 	defer c.nfsMu.Unlock()
 
-	const maxGuardedAuthAttempts = 4
-	for attempt := 0; attempt < maxGuardedAuthAttempts; attempt++ {
+	return runGuardedMutation(ctx, c, func(g *authGuard) (NFSPlanResult, error) {
 		current, err := c.ReadNFS(ctx)
 		if err != nil {
 			return NFSPlanResult{}, err
@@ -160,19 +159,13 @@ func (c *Client) ApplyNFSWithOptions(ctx context.Context, declared []DeclaredCli
 		if err := CheckNoIsolation(current, drives, res.Payload); err != nil {
 			return NFSPlanResult{}, err
 		}
-		seenGen := c.currentSessionGen()
-		if err := c.call(ctx, http.MethodPatch, nfsPath, res.Payload, nil); err != nil {
-			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(err) {
-				if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
-					return NFSPlanResult{}, loginErr
-				}
-				continue
-			}
+		if err := g.runPreExec(func() error {
+			return c.call(ctx, http.MethodPatch, nfsPath, res.Payload, nil)
+		}); err != nil {
 			return NFSPlanResult{}, err
 		}
 		return res, nil
-	}
-	return NFSPlanResult{}, nil
+	})
 }
 
 // CheckForgottenClients checks that every NFS client currently present on the

@@ -41,8 +41,7 @@ func (c *Client) UpdateSharedDrive(ctx context.Context, id string, opts UpdateSh
 	mu.Lock()
 	defer mu.Unlock()
 
-	const maxGuardedAuthAttempts = 4
-	for attempt := 0; attempt < maxGuardedAuthAttempts; attempt++ {
+	return runGuardedMutation(ctx, c, func(g *authGuard) (Drive, error) {
 		current, allDrives, err := c.lookupSharedDriveWithInventory(ctx, id, "")
 		if err != nil {
 			return Drive{}, err
@@ -137,27 +136,18 @@ func (c *Client) UpdateSharedDrive(ctx context.Context, id string, opts UpdateSh
 			}
 		}
 
-		seenGen := c.currentSessionGen()
 		if renaming {
-			if blErr := c.checkLiveBlacklist(ctx, *opts.Name, "/shared"); blErr != nil {
-				if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(blErr) {
-					if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
-						return Drive{}, loginErr
-					}
-					continue
-				}
-				return Drive{}, blErr
+			if err := g.runPreExec(func() error {
+				return c.checkLiveBlacklist(ctx, *opts.Name, "/shared")
+			}); err != nil {
+				return Drive{}, err
 			}
 		}
 
 		patchPath := "/shared/" + url.PathEscape(current.Name)
-		if err := c.callV1(ctx, http.MethodPatch, patchPath, patch, nil); err != nil {
-			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(err) {
-				if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
-					return Drive{}, loginErr
-				}
-				continue
-			}
+		if err := g.runPreExec(func() error {
+			return c.callV1(ctx, http.MethodPatch, patchPath, patch, nil)
+		}); err != nil {
 			return Drive{}, err
 		}
 
@@ -205,6 +195,5 @@ func (c *Client) UpdateSharedDrive(ctx context.Context, id string, opts UpdateSh
 			}
 		}
 		return after, nil
-	}
-	return Drive{}, nil
+	})
 }

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/drivecore"
@@ -44,8 +43,7 @@ func (c *Client) CreateSharedDriveWithOptions(ctx context.Context, opts CreateSh
 	c.createDriveMu.Lock()
 	defer c.createDriveMu.Unlock()
 
-	const maxGuardedAuthAttempts = 4
-	for attempt := 0; attempt < maxGuardedAuthAttempts; attempt++ {
+	return runGuardedMutation(ctx, c, func(g *authGuard) (Drive, error) {
 		ds, err := c.ListDrives(ctx)
 		if err != nil {
 			return Drive{}, err
@@ -66,29 +64,21 @@ func (c *Client) CreateSharedDriveWithOptions(ctx context.Context, opts CreateSh
 		if err != nil {
 			return Drive{}, err
 		}
-		seenGen := c.currentSessionGen()
-		if blErr := c.checkLiveBlacklist(ctx, opts.Name, "/shared"); blErr != nil {
-			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(blErr) {
-				if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
-					return Drive{}, loginErr
-				}
-				continue
-			}
-			return Drive{}, blErr
+		if err := g.runPreExec(func() error {
+			return c.checkLiveBlacklist(ctx, opts.Name, "/shared")
+		}); err != nil {
+			return Drive{}, err
 		}
 
 		var headers map[string]string
 		if security == SecurityEncryption {
-			accessToken, encErr := c.authenticateEncryptionPool(ctx, chosenPool, opts.EncryptionPoolPassword)
-			if encErr != nil {
-				var ce *Error
-				if attempt+1 < maxGuardedAuthAttempts && errors.As(encErr, &ce) && ce.Status == http.StatusForbidden && strings.EqualFold(ce.Code, "ErrCSRF") {
-					if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
-						return Drive{}, loginErr
-					}
-					continue
-				}
-				return Drive{}, encErr
+			var accessToken string
+			if err := g.runCSRFOnly(func() error {
+				var encErr error
+				accessToken, encErr = c.authenticateEncryptionPool(ctx, chosenPool, opts.EncryptionPoolPassword)
+				return encErr
+			}); err != nil {
+				return Drive{}, err
 			}
 			headers = map[string]string{"Authorization": "Bearer " + accessToken}
 		}
@@ -106,20 +96,17 @@ func (c *Client) CreateSharedDriveWithOptions(ctx context.Context, opts CreateSh
 			Deduplication:       template.Deduplication,
 			SambaRecycleEnabled: opts.SambaRecycleEnabled,
 		}
+		seenGen := g.sessionGen()
 		postErr := c.callV1WithHeaders(ctx, http.MethodPost, "/shared", headers, body, nil)
 		headers = nil
 		if postErr != nil {
 			ambiguous := isAmbiguousWriteError(postErr)
-			preExecAuth := c.isPreExecAuthRejection(postErr)
 			safePostErr := postErr
 			if security == SecurityEncryption {
 				safePostErr = sanitizeEncryptionError(postErr, "/shared", "encrypted_create_failed", "encrypted shared drive creation failed")
 			}
-			if attempt+1 < maxGuardedAuthAttempts && preExecAuth {
-				if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
-					return Drive{}, loginErr
-				}
-				continue
+			if retryErr, ok := g.authRetry(postErr, seenGen); ok {
+				return Drive{}, retryErr
 			}
 			if ambiguous {
 				checkCtx := ctx
@@ -232,8 +219,7 @@ func (c *Client) CreateSharedDriveWithOptions(ctx context.Context, opts CreateSh
 			}
 		}
 		return created, nil
-	}
-	return Drive{}, nil
+	})
 }
 
 func verifyCreatedDriveConvergence(created Drive, wantSecurity string, wantQuota int64, wantRecycle bool, wantMembers []DriveMember, wantGroups []DriveGroup) error {

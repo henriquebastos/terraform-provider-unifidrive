@@ -369,8 +369,7 @@ func (c *Client) PutSharedDriveSnapshotPolicy(
 	mu.Lock()
 	defer mu.Unlock()
 
-	const maxGuardedAuthAttempts = 4
-	for attempt := 0; attempt < maxGuardedAuthAttempts; attempt++ {
+	return runGuardedMutation(ctx, c, func(g *authGuard) (SharedDriveSnapshotState, error) {
 		ds, err := c.ListDrives(ctx)
 		if err != nil {
 			return SharedDriveSnapshotState{}, err
@@ -453,14 +452,9 @@ func (c *Client) PutSharedDriveSnapshotPolicy(
 			Schedule:     desired.Schedule,
 		}
 
-		seenGen := c.currentSessionGen()
-		if err := c.callV1(ctx, http.MethodPut, settingPath, payload, nil); err != nil {
-			if attempt+1 < maxGuardedAuthAttempts && c.isPreExecAuthRejection(err) {
-				if loginErr := c.loginIfStale(ctx, seenGen); loginErr != nil {
-					return SharedDriveSnapshotState{}, loginErr
-				}
-				continue
-			}
+		if err := g.runPreExec(func() error {
+			return c.callV1(ctx, http.MethodPut, settingPath, payload, nil)
+		}); err != nil {
 			return SharedDriveSnapshotState{}, err
 		}
 
@@ -531,8 +525,7 @@ func (c *Client) PutSharedDriveSnapshotPolicy(
 			}
 		}
 		return after, nil
-	}
-	return SharedDriveSnapshotState{}, nil
+	})
 }
 
 func snapshotPolicyConverged(actual, desired SnapshotPolicy) bool {
