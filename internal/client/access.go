@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -105,16 +106,26 @@ func canonicalAccessState(drive Drive) DriveAccessState {
 // (which includes Drive-managed default groups such as "Drive Manager" that may
 // not appear in /proxy/users/api/v2/user_groups).
 type DriveGroupInventory struct {
-	ID      string   `json:"id"`
-	Name    string   `json:"name"`
-	Type    string   `json:"type,omitempty"`
-	UserIDs []string `json:"userIds"`
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Type            string   `json:"type,omitempty"`
+	UserIDs         []string `json:"userIds"`
+	MembershipKnown bool     `json:"-"`
+}
+
+type driveGroupInventoryWire struct {
+	ID      string    `json:"id"`
+	Name    string    `json:"name"`
+	Type    string    `json:"type,omitempty"`
+	UserIDs []*string `json:"userIds"`
 }
 
 // ListDriveGroups fetches Drive-scoped user groups from
 // GET /proxy/drive/api/v1/groups (enveloped collection; session-only).
+// Distinguishes an explicit userIds array (even empty []) from an omitted/null
+// userIds field via MembershipKnown.
 func (c *Client) ListDriveGroups(ctx context.Context) ([]DriveGroupInventory, error) {
-	var raw []*DriveGroupInventory
+	var raw []*driveGroupInventoryWire
 	if err := c.callV1(ctx, http.MethodGet, driveGroupsPath, nil, &raw); err != nil {
 		return nil, err
 	}
@@ -139,8 +150,7 @@ func (c *Client) ListDriveGroups(ctx context.Context) ([]DriveGroupInventory, er
 				Path:    driveGroupsPath,
 			}
 		}
-		g := *gp
-		if strings.TrimSpace(g.ID) == "" {
+		if strings.TrimSpace(gp.ID) == "" {
 			return nil, &Error{
 				Kind:    KindContractDrift,
 				Status:  http.StatusOK,
@@ -149,18 +159,36 @@ func (c *Client) ListDriveGroups(ctx context.Context) ([]DriveGroupInventory, er
 				Path:    driveGroupsPath,
 			}
 		}
-		if seen[g.ID] {
+		if seen[gp.ID] {
 			return nil, &Error{
 				Kind:    KindContractDrift,
 				Status:  http.StatusOK,
 				Code:    "invalid_drive_groups",
-				Message: fmt.Sprintf("duplicate Drive group id %q: read rejected", sanitizeDiagIdent(g.ID)),
+				Message: fmt.Sprintf("duplicate Drive group id %q: read rejected", sanitizeDiagIdent(gp.ID)),
 				Path:    driveGroupsPath,
 			}
 		}
-		seen[g.ID] = true
-		if g.UserIDs == nil {
-			g.UserIDs = []string{}
+		seen[gp.ID] = true
+		g := DriveGroupInventory{
+			ID:      gp.ID,
+			Name:    gp.Name,
+			Type:    gp.Type,
+			UserIDs: []string{},
+		}
+		if gp.UserIDs != nil {
+			g.MembershipKnown = true
+			for _, up := range gp.UserIDs {
+				if up == nil || strings.TrimSpace(*up) == "" {
+					return nil, &Error{
+						Kind:    KindContractDrift,
+						Status:  http.StatusOK,
+						Code:    "invalid_drive_groups",
+						Message: fmt.Sprintf("Drive group %q contains null or blank userId: read rejected", sanitizeDiagIdent(gp.ID)),
+						Path:    driveGroupsPath,
+					}
+				}
+				g.UserIDs = append(g.UserIDs, *up)
+			}
 		}
 		out = append(out, g)
 	}
@@ -209,20 +237,20 @@ func (c *Client) ReconcileDriveAccessPolicy(
 	defer mu.Unlock()
 
 	const maxGuardedAuthAttempts = 4
-	mutated := false
+	expectedCurrentDigest := expectedDigest
 	for attempt := 0; attempt < maxGuardedAuthAttempts; attempt++ {
 		current, err := c.LookupSharedDriveByID(ctx, driveID, "")
 		if err != nil {
 			return DriveAccessState{}, err
 		}
-		if !mutated && expectedDigest != "" {
+		if expectedCurrentDigest != "" {
 			actual := AccessPolicyDigest(driveID, current.Members, current.Groups)
-			if actual != expectedDigest {
+			if actual != expectedCurrentDigest {
 				return DriveAccessState{}, &Error{
 					Kind:    KindPreconditionFailed,
 					Code:    "precondition_failed",
 					Path:    membersPath,
-					Message: fmt.Sprintf("access policy for drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", current.Name, driveID, expectedDigest, actual),
+					Message: fmt.Sprintf("access policy for drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", current.Name, driveID, expectedCurrentDigest, actual),
 					Detail:  "Re-run plan to refresh access policy state before applying.",
 				}
 			}
@@ -235,6 +263,12 @@ func (c *Client) ReconcileDriveAccessPolicy(
 			return canonicalAccessState(current), nil
 		}
 
+		// Track the exact expected intermediate state after each sub-POST so
+		// an auth retry between sub-POSTs verifies no concurrent external grant
+		// was added mid-flight before revoking anything.
+		expectedMembers := append([]DriveMember{}, current.Members...)
+		expectedGroups := append([]DriveGroup{}, current.Groups...)
+
 		if len(membersUpsert) > 0 {
 			seenGen := c.currentSessionGen()
 			if err := c.callV2Session(ctx, http.MethodPost, membersPath, map[string]any{"members": membersUpsert}, nil); err != nil {
@@ -246,7 +280,8 @@ func (c *Client) ReconcileDriveAccessPolicy(
 				}
 				return DriveAccessState{}, err
 			}
-			mutated = true
+			expectedMembers = applyMemberUpserts(expectedMembers, membersUpsert)
+			expectedCurrentDigest = AccessPolicyDigest(driveID, expectedMembers, expectedGroups)
 		}
 
 		if len(membersRevoke) > 0 {
@@ -260,7 +295,8 @@ func (c *Client) ReconcileDriveAccessPolicy(
 				}
 				return DriveAccessState{}, err
 			}
-			mutated = true
+			expectedMembers = applyMemberRevokes(expectedMembers, membersRevoke)
+			expectedCurrentDigest = AccessPolicyDigest(driveID, expectedMembers, expectedGroups)
 		}
 
 		if len(groupsUpsert) > 0 || len(groupsRevoke) > 0 {
@@ -278,7 +314,8 @@ func (c *Client) ReconcileDriveAccessPolicy(
 				}
 				return DriveAccessState{}, err
 			}
-			mutated = true
+			expectedGroups = applyGroupChanges(expectedGroups, groupsUpsert, groupsRevoke)
+			expectedCurrentDigest = AccessPolicyDigest(driveID, expectedMembers, expectedGroups)
 		}
 
 		after, err := c.LookupSharedDriveByID(ctx, driveID, "")
@@ -496,6 +533,14 @@ func (c *Client) RevokeDriveAccessGrant(
 				}
 				continue
 			}
+			// If the drive disappeared between the pre-read and the revoke POST,
+			// confirm absence in live inventory and return ErrDriveNotFound so
+			// provider Delete can detach cleanly.
+			if IsKind(writeErr, KindNotFound) {
+				if _, checkErr := c.LookupSharedDriveByID(ctx, driveID, ""); errors.Is(checkErr, ErrDriveNotFound) {
+					return checkErr
+				}
+			}
 			return writeErr
 		}
 
@@ -557,6 +602,7 @@ type SharedDriveAccessAnalysis struct {
 	PublicLinks           []FileSharingLink     `json:"public_links"`
 	SMBEnabled            bool                  `json:"smb_enabled"`
 	TimeMachineEnabled    bool                  `json:"time_machine_enabled"`
+	NFSEnabled            bool                  `json:"nfs_enabled"`
 	FileSharingEnabled    bool                  `json:"file_sharing_enabled"`
 	AdvancedACLEnabled    bool                  `json:"advanced_acl_enabled"`
 	ExclusivityVerifiable bool                  `json:"exclusivity_verifiable"`
@@ -588,10 +634,13 @@ func (c *Client) GetSharedDriveAccessAnalysis(ctx context.Context, driveID strin
 	if err != nil {
 		return SharedDriveAccessAnalysis{}, err
 	}
+
+	unverifiableSet := make(map[string]bool)
+
 	var driveGroups []DriveGroupInventory
 	if dg, dgErr := c.ListDriveGroups(ctx); dgErr == nil {
 		driveGroups = dg
-	} else if !IsMissingRouteError(dgErr, driveGroupsPath, apiV1Prefix+driveGroupsPath) {
+	} else if !IsMissingRouteError(dgErr, driveGroupsPath, apiV1Prefix+driveGroupsPath) && !IsKind(dgErr, KindAuthFailed) {
 		return SharedDriveAccessAnalysis{}, dgErr
 	}
 
@@ -608,21 +657,41 @@ func (c *Client) GetSharedDriveAccessAnalysis(ctx context.Context, driveID strin
 	if err != nil {
 		return SharedDriveAccessAnalysis{}, err
 	}
-	fs, err := c.GetFileSharingSettings(ctx)
-	if err != nil {
-		return SharedDriveAccessAnalysis{}, err
-	}
-	aclSettings, err := c.GetACLSettings(ctx)
-	if err != nil {
-		return SharedDriveAccessAnalysis{}, err
+
+	var nfsSvc NFSServiceSettings
+	if ns, nsErr := c.GetNFSServiceSettings(ctx); nsErr == nil {
+		nfsSvc = ns
+	} else if IsMissingRouteError(nsErr, nfsServiceSettingsPath, apiV1Prefix+nfsServiceSettingsPath) || IsKind(nsErr, KindAuthFailed) {
+		unverifiableSet["nfs:service_settings_unreadable"] = true
+	} else {
+		return SharedDriveAccessAnalysis{}, nsErr
 	}
 
-	linksReadable := true
+	var fs FileSharingSettings
+	if fss, fsErr := c.GetFileSharingSettings(ctx); fsErr == nil {
+		fs = fss
+	} else if IsMissingRouteError(fsErr, fileSharingInfoPath, apiV1Prefix+fileSharingInfoPath, fileSharingSettingsPath, apiV1Prefix+fileSharingSettingsPath) || IsKind(fsErr, KindAuthFailed) {
+		unverifiableSet["file_sharing:settings_unreadable"] = true
+	} else {
+		return SharedDriveAccessAnalysis{}, fsErr
+	}
+
+	var aclSettings ACLSettings
+	if as, asErr := c.GetACLSettings(ctx); asErr == nil {
+		aclSettings = as
+	} else if IsMissingRouteError(asErr, aclSettingsPath, apiV2Prefix+aclSettingsPath) || IsKind(asErr, KindAuthFailed) {
+		unverifiableSet["acl:settings_unreadable"] = true
+	} else {
+		return SharedDriveAccessAnalysis{}, asErr
+	}
+
 	var allLinks []FileSharingLink
 	if links, linkErr := c.ListFileSharingLinks(ctx); linkErr == nil {
 		allLinks = links
 	} else if IsMissingRouteError(linkErr, fileSharingLinksPath, apiV1Prefix+fileSharingLinksPath) || IsKind(linkErr, KindAuthFailed) {
-		linksReadable = false
+		// Any unreadable required channel unconditionally makes exclusivity
+		// unverifiable, independent of global file-sharing enablement flags.
+		unverifiableSet["file_sharing:links_unreadable"] = true
 	} else {
 		return SharedDriveAccessAnalysis{}, linkErr
 	}
@@ -632,7 +701,6 @@ func (c *Client) GetSharedDriveAccessAnalysis(ctx context.Context, driveID strin
 	knownGroupIDs := make(map[string]bool)
 
 	addGroupMember := func(gid, uid string) {
-		knownGroupIDs[gid] = true
 		if groupMembers[gid] == nil {
 			groupMembers[gid] = make(map[string]bool)
 		}
@@ -648,9 +716,11 @@ func (c *Client) GetSharedDriveAccessAnalysis(ctx context.Context, driveID strin
 		}
 	}
 	for _, g := range driveGroups {
-		knownGroupIDs[g.ID] = true
-		for _, uid := range g.UserIDs {
-			addGroupMember(g.ID, uid)
+		if g.MembershipKnown {
+			knownGroupIDs[g.ID] = true
+			for _, uid := range g.UserIDs {
+				addGroupMember(g.ID, uid)
+			}
 		}
 	}
 
@@ -697,7 +767,6 @@ func (c *Client) GetSharedDriveAccessAnalysis(ctx context.Context, driveID strin
 		acc.sources["direct"] = true
 	}
 
-	unverifiableSet := make(map[string]bool)
 	for _, g := range accessState.Groups {
 		if !knownGroupIDs[g.ID] {
 			unverifiableSet["group:"+g.ID+":membership_unresolvable"] = true
@@ -771,9 +840,6 @@ func (c *Client) GetSharedDriveAccessAnalysis(ctx context.Context, driveID strin
 	}
 
 	fileSharingEnabled := fs.Enabled || fs.InfoEnabled
-	if fileSharingEnabled && !linksReadable {
-		unverifiableSet["file_sharing:links_unreadable"] = true
-	}
 
 	publicLinks := []FileSharingLink{}
 	for _, link := range allLinks {
@@ -813,6 +879,7 @@ func (c *Client) GetSharedDriveAccessAnalysis(ctx context.Context, driveID strin
 		PublicLinks:           publicLinks,
 		SMBEnabled:            smb.Enabled,
 		TimeMachineEnabled:    tm.Enabled,
+		NFSEnabled:            nfsSvc.Enabled,
 		FileSharingEnabled:    fileSharingEnabled,
 		AdvancedACLEnabled:    aclSettings.Enabled,
 		ExclusivityVerifiable: len(unverifiable) == 0,
@@ -942,4 +1009,54 @@ func nonNilStrings(in []string) []string {
 		return []string{}
 	}
 	return in
+}
+
+func applyMemberUpserts(current, upserts []DriveMember) []DriveMember {
+	byID := make(map[string]string, len(current)+len(upserts))
+	for _, m := range current {
+		byID[m.ID] = m.Role
+	}
+	for _, m := range upserts {
+		byID[m.ID] = m.Role
+	}
+	out := make([]DriveMember, 0, len(byID))
+	for id, role := range byID {
+		out = append(out, DriveMember{ID: id, Role: role})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func applyMemberRevokes(current []DriveMember, revokes []string) []DriveMember {
+	drop := make(map[string]bool, len(revokes))
+	for _, id := range revokes {
+		drop[id] = true
+	}
+	out := make([]DriveMember, 0, len(current))
+	for _, m := range current {
+		if !drop[m.ID] {
+			out = append(out, m)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func applyGroupChanges(current, upserts []DriveGroup, revokes []string) []DriveGroup {
+	byID := make(map[string]string, len(current)+len(upserts))
+	for _, g := range current {
+		byID[g.ID] = g.Role
+	}
+	for _, g := range upserts {
+		byID[g.ID] = g.Role
+	}
+	for _, id := range revokes {
+		delete(byID, id)
+	}
+	out := make([]DriveGroup, 0, len(byID))
+	for id, role := range byID {
+		out = append(out, DriveGroup{ID: id, Role: role})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
 }

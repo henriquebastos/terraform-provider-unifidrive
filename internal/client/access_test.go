@@ -2,10 +2,13 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
@@ -320,4 +323,175 @@ func TestConcurrentDriveAccessAndSnapshotAppliesDoNotSelfSabotage(t *testing.T) 
 	if finalDrive.Quota != 200 || len(finalDrive.Members) != 2 {
 		t.Fatalf("expected quota=200 and 2 members after concurrent ops, got quota=%d members=%+v", finalDrive.Quota, finalDrive.Members)
 	}
+}
+
+func TestAccessControlBlockers3_10_11_12(t *testing.T) {
+	ctx := context.Background()
+
+	// Blocker 3: partial mutation followed by auth retry + concurrent external grant aborts with KindPreconditionFailed
+	// instead of revoking the concurrently added grant.
+	t.Run("partial_mutation_retry_preserves_concurrent_grant", func(t *testing.T) {
+		var mu sync.Mutex
+		members := []DriveMember{{ID: "u-old", Role: RoleViewer}}
+		groups := []DriveGroup{}
+		postCount := 0
+		revokeCalled := false
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/api/auth/login":
+				http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "sess-1", Path: "/"})
+				w.Header().Set("X-CSRF-Token", "csrf-1")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"username":"terraform"}`))
+			case r.URL.Path == "/proxy/drive/api/v1/drives":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"drives":[{"id":"d-1","name":"Media","type":"shared","status":"active","quota":-1,"usage":0,"nfsIsolated":false,"storagePoolId":"pool-1","protections":{"encryptionStatus":"unencrypted"}}]}`))
+			case r.URL.Path == "/proxy/drive/api/v1/shared":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"type": "collection", "err": nil, "total": 1, "offset": 0,
+					"data": []map[string]any{{
+						"id": "d-1", "name": "Media", "status": "active", "quota": -1, "usage": 0,
+						"nfsIsolated": false, "storagePoolId": "pool-1", "security": "none", "encryptionStatus": "unencrypted",
+						"members": members, "groups": groups,
+					}},
+				})
+			case r.URL.Path == "/proxy/drive/api/v2/drives/d-1/members" && r.Method == http.MethodPost:
+				postCount++
+				var body struct {
+					Members         []DriveMember `json:"members"`
+					RevokeMemberIDs []string      `json:"revokeMemberIds"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if postCount == 1 {
+					// Step 1 (upsert u-new) succeeds, AND an external actor concurrently adds u-concurrent!
+					members = append(members, body.Members...)
+					members = append(members, DriveMember{ID: "u-concurrent", Role: RoleEditor})
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"type":"single","data":null,"err":null}`))
+					return
+				}
+				if postCount == 2 {
+					// Step 2 (revoke u-old) hits pre-exec 401 session expiry!
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = w.Write([]byte(`{"err":{"code":"UNAUTHORIZED","msg":"expired"}}`))
+					return
+				}
+				if len(body.RevokeMemberIDs) > 0 {
+					revokeCalled = true
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"type":"single","data":null,"err":null}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{URL: srv.URL, Username: "terraform", Password: "secret", InsecureSkipVerify: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d0 := AccessPolicyDigest("d-1", []DriveMember{{ID: "u-old", Role: RoleViewer}}, nil)
+		_, err = c.ReconcileDriveAccessPolicy(ctx, "d-1", []DriveMember{{ID: "u-new", Role: RoleEditor}}, nil, d0)
+		if !IsKind(err, KindPreconditionFailed) {
+			t.Fatalf("expected KindPreconditionFailed when concurrent grant arrived before auth retry, got %v", err)
+		}
+		if revokeCalled {
+			t.Fatal("must NOT revoke concurrently added grant after partial mutation auth retry")
+		}
+	})
+
+	// Blocker 10: Drive-native group with missing/null userIds marks ExclusivityVerifiable=false.
+	t.Run("drive_group_missing_userIds_is_unverifiable", func(t *testing.T) {
+		srv := testnas.New(t)
+		srv.MutateDrive("d-media", func(d *testnas.Drive) {
+			d.Groups = []testnas.DriveGroup{{ID: "g-null-members", Role: RoleViewer}}
+		})
+		srv.InjectMethodRawBody(http.MethodGet, "/proxy/drive/api/v1/groups", http.StatusOK,
+			`{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"g-null-members","name":"Opaque Group","type":"default","userIds":null}]}`)
+		c := newTestClient(t, srv, testnas.DefaultPassword)
+		analysis, err := c.GetSharedDriveAccessAnalysis(ctx, "d-media")
+		if err != nil {
+			t.Fatalf("GetSharedDriveAccessAnalysis: %v", err)
+		}
+		if analysis.ExclusivityVerifiable || !slices.Contains(analysis.UnverifiableChannels, "group:g-null-members:membership_unresolvable") {
+			t.Fatalf("expected unverifiable group with null userIds, got verifiable=%t channels=%v", analysis.ExclusivityVerifiable, analysis.UnverifiableChannels)
+		}
+	})
+
+	// Blocker 11: Unreadable file-sharing/links marks ExclusivityVerifiable=false EVEN WHEN fileSharingEnabled==false,
+	// and global NFSEnabled is populated from GET /v1/services/nfs/settings.
+	t.Run("unreadable_links_when_file_sharing_disabled_and_global_nfs_flag", func(t *testing.T) {
+		srv := testnas.New(t)
+		srv.MutateServices(func(svc *testnas.ServicesState) {
+			svc.FileSharingInfoEnabled = false
+			svc.FileSharingEnabled = false
+			svc.NFSEnabled = true
+		})
+		srv.InjectStatus("/proxy/drive/api/v1/file-sharing/links", http.StatusForbidden)
+		c := newTestClient(t, srv, testnas.DefaultPassword)
+		analysis, err := c.GetSharedDriveAccessAnalysis(ctx, "d-media")
+		if err != nil {
+			t.Fatalf("GetSharedDriveAccessAnalysis: %v", err)
+		}
+		if !analysis.NFSEnabled {
+			t.Fatal("expected NFSEnabled=true from GET /v1/services/nfs/settings")
+		}
+		if analysis.FileSharingEnabled {
+			t.Fatal("expected FileSharingEnabled=false")
+		}
+		if analysis.ExclusivityVerifiable || !slices.Contains(analysis.UnverifiableChannels, "file_sharing:links_unreadable") {
+			t.Fatalf("expected unreadable links to mark unverifiable even when file sharing disabled, got verifiable=%t channels=%v", analysis.ExclusivityVerifiable, analysis.UnverifiableChannels)
+		}
+	})
+
+	// Blocker 12: Drive vanishes between initial lookup and revoke POST (404) -> returns ErrDriveNotFound.
+	t.Run("revoke_drive_vanished_mid_write_returns_ErrDriveNotFound", func(t *testing.T) {
+		var vanished atomic.Bool
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/api/auth/login":
+				http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "sess-1", Path: "/"})
+				w.Header().Set("X-CSRF-Token", "csrf-1")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"username":"terraform"}`))
+			case r.URL.Path == "/proxy/drive/api/v1/drives":
+				w.WriteHeader(http.StatusOK)
+				if vanished.Load() {
+					_, _ = w.Write([]byte(`{"drives":[]}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"drives":[{"id":"d-vanish","name":"Vanish","type":"shared","status":"active","quota":-1,"usage":0,"nfsIsolated":false,"storagePoolId":"pool-1","protections":{"encryptionStatus":"unencrypted"}}]}`))
+			case r.URL.Path == "/proxy/drive/api/v1/shared":
+				w.WriteHeader(http.StatusOK)
+				if vanished.Load() {
+					_, _ = w.Write([]byte(`{"type":"collection","err":null,"total":0,"offset":0,"data":[]}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-vanish","name":"Vanish","status":"active","quota":-1,"usage":0,"nfsIsolated":false,"storagePoolId":"pool-1","security":"none","encryptionStatus":"unencrypted","members":[{"id":"u-1","role":"editor"}],"groups":[]}]}`))
+			case r.URL.Path == "/proxy/drive/api/v2/drives/d-vanish/members" && r.Method == http.MethodPost:
+				// Drive vanished externally right before the revoke POST landed!
+				vanished.Store(true)
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"err":{"code":"ErrNotFound","msg":"drive not found"}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{URL: srv.URL, Username: "terraform", Password: "secret", InsecureSkipVerify: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = c.RevokeDriveAccessGrant(ctx, "d-vanish", PrincipalTypeUser, "u-1", "")
+		if !errors.Is(err, ErrDriveNotFound) || !IsKind(err, KindNotFound) {
+			t.Fatalf("expected KindNotFound wrapping ErrDriveNotFound when drive vanishes mid-revoke, got %v", err)
+		}
+	})
 }

@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/testnas"
@@ -306,8 +308,261 @@ func TestPartialCollectionAndNegativeUsageFailClosed(t *testing.T) {
 
 	// Negative usage in /v1/shared fails closed with KindContractDrift.
 	srv.InjectRawBody("/proxy/drive/api/v1/shared", http.StatusOK,
-		`{"type":"collection","err":null,"limit":0,"offset":0,"total":1,"data":[{"id":"d-1","name":"One","quota":-1,"usage":-10}]}`)
+		`{"type":"collection","err":null,"limit":0,"offset":0,"total":1,"data":[{"id":"d-1","name":"One","quota":-1,"usage":-10,"members":[],"groups":[]}]}`)
 	if _, err := c.ListSharedDrives(ctx); !IsKind(err, KindContractDrift) {
 		t.Fatalf("expected KindContractDrift for negative usage, got %v", err)
+	}
+
+	// Blocker 7: collection envelope metadata checks (malformed total, missing total, total < len, non-zero offset).
+	badEnvelopes := []struct {
+		name string
+		body string
+	}{
+		{"malformed_total", `{"type":"collection","err":null,"total":"bad","offset":0,"data":[]}`},
+		{"missing_total", `{"type":"collection","err":null,"offset":0,"data":[]}`},
+		{"negative_total", `{"type":"collection","err":null,"total":-1,"offset":0,"data":[]}`},
+		{"total_lt_len", `{"type":"collection","err":null,"total":0,"offset":0,"data":[{"id":"d-1","name":"One","quota":-1,"usage":0,"members":[],"groups":[]}]}`},
+		{"nonzero_offset", `{"type":"collection","err":null,"total":0,"offset":10,"data":[]}`},
+	}
+	for _, tc := range badEnvelopes {
+		t.Run(tc.name, func(t *testing.T) {
+			srv.InjectRawBody("/proxy/drive/api/v1/shared", http.StatusOK, tc.body)
+			if _, err := c.ListSharedDrives(ctx); !IsKind(err, KindContractDrift) {
+				t.Fatalf("%s: expected KindContractDrift, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestEncryptionErrorsNeverLeakCredentialsAcrossStatuses(t *testing.T) {
+	const (
+		secretPass  = "pool-pw-echo-98765"
+		shortBearer = "tok999"
+	)
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError} {
+		t.Run("pool_auth_"+http.StatusText(status), func(t *testing.T) {
+			srv := testnas.New(t, testnas.WithDrives([]testnas.Drive{}))
+			srv.InjectMethodRawBody(http.MethodPost, "/proxy/drive/api/v1/encryption/storage/pools/pool-1/auth", status,
+				`{"err":{"code":"ECHO_`+secretPass+`","msg":"rejected password `+secretPass+`"}}`)
+			c := newTestClient(t, srv, testnas.DefaultPassword)
+			_, err := c.CreateSharedDriveWithOptions(context.Background(), CreateSharedDriveOptions{
+				Name:                   "enc_leak_auth",
+				QuotaGB:                100,
+				Security:               SecurityEncryption,
+				EncryptionPoolPassword: secretPass,
+			})
+			if err == nil {
+				t.Fatalf("status %d: expected error", status)
+			}
+			if strings.Contains(err.Error(), secretPass) {
+				t.Fatalf("status %d: pool password leaked in error: %v", status, err)
+			}
+		})
+
+		t.Run("encrypted_post_shared_"+http.StatusText(status), func(t *testing.T) {
+			srv := testnas.New(t, testnas.WithDrives([]testnas.Drive{}))
+			srv.InjectMethodRawBody(http.MethodPost, "/proxy/drive/api/v1/encryption/storage/pools/pool-1/auth", http.StatusOK,
+				`{"type":"single","err":null,"data":{"accessToken":"`+shortBearer+`"}}`)
+			srv.InjectMethodRawBody(http.MethodPost, "/proxy/drive/api/v1/shared", status,
+				`{"err":{"code":"BAD_`+shortBearer+`","msg":"failed with token `+shortBearer+` and pass `+secretPass+`"}}`)
+			c := newTestClient(t, srv, testnas.DefaultPassword)
+			_, err := c.CreateSharedDriveWithOptions(context.Background(), CreateSharedDriveOptions{
+				Name:                   "enc_leak_post",
+				QuotaGB:                100,
+				Security:               SecurityEncryption,
+				EncryptionPoolPassword: secretPass,
+			})
+			if err == nil {
+				t.Fatalf("status %d: expected error", status)
+			}
+			if strings.Contains(err.Error(), shortBearer) || strings.Contains(err.Error(), secretPass) {
+				t.Fatalf("status %d: credential leaked in encrypted POST /shared error: %v", status, err)
+			}
+		})
+	}
+}
+
+func TestSharedInventoryStrictValidationAndConflictRejection(t *testing.T) {
+	ctx := context.Background()
+
+	// Blocker 4: missing/null members/groups, duplicate principals, and invalid roles fail closed.
+	badSharedBodies := []struct {
+		name string
+		body string
+	}{
+		{"missing_members", `{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-media","name":"Media","quota":-1,"usage":0,"groups":[]}]}`},
+		{"null_members", `{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-media","name":"Media","quota":-1,"usage":0,"members":null,"groups":[]}]}`},
+		{"missing_groups", `{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-media","name":"Media","quota":-1,"usage":0,"members":[]}]}`},
+		{"null_groups", `{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-media","name":"Media","quota":-1,"usage":0,"members":[],"groups":null}]}`},
+		{"dup_member", `{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-media","name":"Media","quota":-1,"usage":0,"members":[{"id":"u1","role":"editor"},{"id":"u1","role":"viewer"}],"groups":[]}]}`},
+		{"invalid_role", `{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-media","name":"Media","quota":-1,"usage":0,"members":[{"id":"u1","role":"bogus"}],"groups":[]}]}`},
+	}
+	for _, tc := range badSharedBodies {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := testnas.New(t)
+			srv.InjectRawBody("/proxy/drive/api/v1/shared", http.StatusOK, tc.body)
+			c := newTestClient(t, srv, testnas.DefaultPassword)
+			if _, err := c.ListSharedDrives(ctx); !IsKind(err, KindContractDrift) {
+				t.Fatalf("%s: expected KindContractDrift, got %v", tc.name, err)
+			}
+		})
+	}
+
+	// Blocker 5: contradictory /drives vs /shared inventories (type, name, storagePoolId, or shared-only) fail closed.
+	conflictCases := []struct {
+		name   string
+		id     string
+		shared string
+	}{
+		{
+			"personal_in_drives_but_in_shared",
+			"d-personal",
+			`{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-personal","name":"jdoe","quota":-1,"usage":0,"members":[],"groups":[]}]}`,
+		},
+		{
+			"name_mismatch",
+			"d-media",
+			`{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-media","name":"OtherName","storagePoolId":"pool-1","quota":-1,"usage":0,"members":[],"groups":[]}]}`,
+		},
+		{
+			"pool_mismatch",
+			"d-media",
+			`{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-media","name":"Media","storagePoolId":"pool-other","quota":-1,"usage":0,"members":[],"groups":[]}]}`,
+		},
+		{
+			"shared_only_missing_from_drives",
+			"d-ghost",
+			`{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-ghost","name":"Ghost","storagePoolId":"pool-1","quota":-1,"usage":0,"members":[],"groups":[]}]}`,
+		},
+	}
+	for _, tc := range conflictCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := testnas.New(t)
+			srv.InjectRawBody("/proxy/drive/api/v1/shared", http.StatusOK, tc.shared)
+			c := newTestClient(t, srv, testnas.DefaultPassword)
+			if _, err := c.SharedDriveByID(ctx, tc.id); !IsKind(err, KindContractDrift) {
+				t.Fatalf("%s: expected KindContractDrift, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestUpdateSharedDriveUnknownUsageBlockedAndExplicitZeroAllowed(t *testing.T) {
+	ctx := context.Background()
+
+	// Missing usage on both /drives and /shared -> UsageKnown == false -> finite quota rejected unless AllowBelowUsage.
+	srv := testnas.New(t)
+	srv.InjectMethodRawBody(http.MethodGet, "/proxy/drive/api/v1/drives", http.StatusOK,
+		`{"drives":[{"id":"d-1","name":"Share1","type":"shared","status":"active","quota":-1,"nfsIsolated":false,"storagePoolId":"pool-1","protections":{"encryptionStatus":"unencrypted"}}]}`)
+	srv.InjectMethodRawBody(http.MethodGet, "/proxy/drive/api/v1/shared", http.StatusOK,
+		`{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-1","name":"Share1","status":"active","quota":-1,"nfsIsolated":false,"storagePoolId":"pool-1","security":"none","encryptionStatus":"unencrypted","members":[],"groups":[]}]}`)
+	c := newTestClient(t, srv, testnas.DefaultPassword)
+
+	q := int64(100)
+	_, err := c.UpdateSharedDrive(ctx, "d-1", UpdateSharedDriveOptions{QuotaGB: &q})
+	if !IsKind(err, KindPreconditionFailed) {
+		t.Fatalf("expected KindPreconditionFailed when usage is omitted, got %v", err)
+	}
+
+	// Explicit usage: 0 -> UsageKnown == true -> finite quota allowed without AllowBelowUsage.
+	srvZero := testnas.New(t, testnas.WithDrives([]testnas.Drive{
+		{
+			ID:                  "d-zero",
+			Name:                "ZeroShare",
+			Type:                "shared",
+			Status:              "active",
+			Quota:               -1,
+			Usage:               0,
+			NFSIsolated:         testnas.BoolPtr(false),
+			StoragePoolID:       "pool-1",
+			Protections:         testnas.Protections{EncryptionStatus: "unencrypted"},
+			SambaRecycleEnabled: testnas.BoolPtr(false),
+			Security:            "none",
+			ACL:                 &testnas.DriveACLInfo{State: "rbac", Status: "idle"},
+		},
+	}))
+	cZero := newTestClient(t, srvZero, testnas.DefaultPassword)
+	updated, err := cZero.UpdateSharedDrive(ctx, "d-zero", UpdateSharedDriveOptions{QuotaGB: &q})
+	if err != nil {
+		t.Fatalf("expected explicit usage=0 to allow finite quota, got %v", err)
+	}
+	if !updated.UsageKnown || updated.Usage != 0 || updated.Quota != 100 {
+		t.Fatalf("unexpected updated drive: %+v", updated)
+	}
+}
+
+func TestCreateAndUpdateConvergenceChecksEncryptionAndGrants(t *testing.T) {
+	ctx := context.Background()
+
+	// Blocker 8a: encrypted create readback reports security="none" -> KindContractDrift with CreatedID preserved.
+	srv := testnas.New(t, testnas.WithDrives([]testnas.Drive{}))
+	srv.InjectMethodRawBody(http.MethodGet, "/proxy/drive/api/v1/shared", http.StatusOK,
+		`{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-new-1","name":"vault_drift","status":"active","quota":100,"usage":0,"nfsIsolated":false,"storagePoolId":"pool-1","security":"none","encryptionStatus":"unencrypted","members":[],"groups":[]}]}`)
+	c := newTestClient(t, srv, testnas.DefaultPassword)
+	_, err := c.CreateSharedDriveWithOptions(ctx, CreateSharedDriveOptions{
+		Name:                   "vault_drift",
+		QuotaGB:                100,
+		Security:               SecurityEncryption,
+		EncryptionPoolPassword: testnas.DefaultPoolEncryptionPassword,
+	})
+	var ce *Error
+	if !errors.As(err, &ce) || ce.Kind != KindContractDrift || ce.CreatedID != "d-new-1" {
+		t.Fatalf("expected KindContractDrift with CreatedID=d-new-1 on security mismatch, got %v", err)
+	}
+
+	// Blocker 8b: PATCH readback reports unexpected implicit encryption change -> KindContractDrift.
+	var patched atomic.Bool
+	encFlipSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/auth/login":
+			http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "sess-1", Path: "/"})
+			w.Header().Set("X-CSRF-Token", "csrf-1")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"username":"terraform"}`))
+		case r.URL.Path == "/proxy/drive/api/v1/drives":
+			enc, quotaStr := "unencrypted", "-1"
+			if patched.Load() {
+				enc, quotaStr = "encrypted", "200"
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"drives":[{"id":"d-1","name":"Media","type":"shared","status":"active","quota":` + quotaStr + `,"usage":0,"nfsIsolated":false,"storagePoolId":"pool-1","protections":{"encryptionStatus":"` + enc + `"}}]}`))
+		case r.URL.Path == "/proxy/drive/api/v1/shared":
+			sec, enc, quotaStr := "none", "unencrypted", "-1"
+			if patched.Load() {
+				sec, enc, quotaStr = "encryption", "encrypted", "200"
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-1","name":"Media","status":"active","quota":` + quotaStr + `,"usage":0,"nfsIsolated":false,"storagePoolId":"pool-1","security":"` + sec + `","encryptionStatus":"` + enc + `","members":[],"groups":[]}]}`))
+		case r.URL.Path == "/proxy/drive/api/v1/shared/Media" && r.Method == http.MethodPatch:
+			patched.Store(true)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"type":"single","data":null,"err":null}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer encFlipSrv.Close()
+	cFlip, err := New(Config{URL: encFlipSrv.URL, Username: "terraform", Password: "secret", InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q200 := int64(200)
+	if _, err := cFlip.UpdateSharedDrive(ctx, "d-1", UpdateSharedDriveOptions{QuotaGB: &q200}); !IsKind(err, KindContractDrift) {
+		t.Fatalf("expected KindContractDrift when PATCH readback shows unexpected encryption transition, got %v", err)
+	}
+	// Verify create with dropped atomic members fails with KindContractDrift + CreatedID.
+	srv3 := testnas.New(t, testnas.WithDrives([]testnas.Drive{}))
+	srv3.InjectMethodRawBody(http.MethodGet, "/proxy/drive/api/v1/shared", http.StatusOK,
+		`{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-new-1","name":"priv_dropped","status":"active","quota":-1,"usage":0,"nfsIsolated":false,"storagePoolId":"pool-1","security":"none","encryptionStatus":"unencrypted","members":[],"groups":[]}]}`)
+	c3 := newTestClient(t, srv3, testnas.DefaultPassword)
+	_, err = c3.CreateSharedDriveWithOptions(ctx, CreateSharedDriveOptions{
+		Name:     "priv_dropped",
+		QuotaGB:  -1,
+		Security: SecurityNone,
+		Members:  []DriveMember{{ID: "u-1", Role: RoleEditor}},
+	})
+	if !errors.As(err, &ce) || ce.Kind != KindContractDrift || ce.CreatedID != "d-new-1" {
+		t.Fatalf("expected KindContractDrift with CreatedID=d-new-1 when NAS dropped initial members, got %v", err)
 	}
 }

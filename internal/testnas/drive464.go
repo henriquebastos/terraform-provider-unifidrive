@@ -138,6 +138,65 @@ func (s *Server) PoolAuthRequests() []string {
 	return slices.Clone(s.poolAuthRequests)
 }
 
+func (s *Server) driveListViewLocked(expandGroups bool) []map[string]any {
+	out := make([]map[string]any, 0, len(s.drives))
+	for _, d := range s.drives {
+		out = append(out, s.driveListItemViewLocked(d, expandGroups))
+	}
+	return out
+}
+
+func (s *Server) driveListItemViewLocked(d Drive, expandGroups bool) map[string]any {
+	item := map[string]any{
+		"compressionLevel":         d.CompressionLevel,
+		"dataSync":                 d.DataSync,
+		"deduplication":            d.Deduplication,
+		"deduplicationEverEnabled": false,
+		"id":                       d.ID,
+		"memberCount":              d.MemberCount,
+		"name":                     d.Name,
+		"protections":              d.Protections,
+		"quota":                    d.Quota,
+		"recordSize":               d.RecordSize,
+		"role":                     d.Role,
+		"status":                   d.Status,
+		"storagePoolId":            d.StoragePoolID,
+		"type":                     d.Type,
+		"usage":                    d.Usage,
+	}
+	if d.ACL != nil {
+		item["acl"] = map[string]any{
+			"aces":   nil,
+			"state":  d.ACL.State,
+			"status": d.ACL.Status,
+		}
+	}
+	if d.NFSIsolated != nil {
+		item["nfsIsolated"] = *d.NFSIsolated
+	}
+	if d.SambaRecycleEnabled != nil {
+		item["sambaRecycleEnabled"] = *d.SambaRecycleEnabled
+		item["sambaRecycleStatus"] = d.SambaRecycleStatus
+	}
+	if expandGroups {
+		groups := d.Groups
+		if groups == nil {
+			groups = []DriveGroup{}
+		}
+		item["groups"] = groups
+	}
+	return item
+}
+
+func hasExpandToken(rawExpand, token string) bool {
+	for _, part := range strings.Split(rawExpand, ",") {
+		if strings.TrimSpace(part) == token {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleListSharedDrivesLocked(w http.ResponseWriter) {
 	items := make([]map[string]any, 0, len(s.drives))
 	for _, d := range s.drives {
@@ -191,7 +250,7 @@ func (s *Server) sharedDriveViewLocked(d Drive) map[string]any {
 		"remoteBackupTasks":   []any{},
 		"sambaRecycleStatus":  d.SambaRecycleStatus,
 		"security":            sec,
-		"snapshot":            snapshotSummaryView(d.Snapshot),
+		"snapshot":            snapshotSummaryView(d.Snapshot, false),
 		"status":              d.Status,
 		"storagePoolId":       d.StoragePoolID,
 		"usage":               d.Usage,
@@ -202,13 +261,12 @@ func (s *Server) sharedDriveViewLocked(d Drive) map[string]any {
 	return m
 }
 
-func snapshotSummaryView(sc *DriveSnapshotConfig) map[string]any {
+func snapshotSummaryView(sc *DriveSnapshotConfig, includeLockedCount bool) map[string]any {
 	if sc == nil {
-		return map[string]any{
+		view := map[string]any{
 			"coverageSize":           0,
 			"deletionCount":          0,
 			"lastSnapshotTime":       nil,
-			"lockedCount":            0,
 			"maxCount":               0,
 			"nextSnapshotTime":       nil,
 			"paused":                 false,
@@ -225,6 +283,10 @@ func snapshotSummaryView(sc *DriveSnapshotConfig) map[string]any {
 			"settingId":  nil,
 			"totalCount": 0,
 		}
+		if includeLockedCount {
+			view["lockedCount"] = 0
+		}
+		return view
 	}
 	var settingID any
 	if sc.Enabled {
@@ -242,17 +304,10 @@ func snapshotSummaryView(sc *DriveSnapshotConfig) map[string]any {
 	if sc.NextSnapshotTime != "" {
 		nextTS = sc.NextSnapshotTime
 	}
-	locked := 0
-	for _, r := range sc.Records {
-		if r.Locked {
-			locked++
-		}
-	}
-	return map[string]any{
+	view := map[string]any{
 		"coverageSize":           sc.CoverageSize,
 		"deletionCount":          0,
 		"lastSnapshotTime":       lastTS,
-		"lockedCount":            locked,
 		"maxCount":               sc.MaxCount,
 		"nextSnapshotTime":       nextTS,
 		"paused":                 sc.Paused,
@@ -262,13 +317,22 @@ func snapshotSummaryView(sc *DriveSnapshotConfig) map[string]any {
 		"settingId":              settingID,
 		"totalCount":             len(sc.Records),
 	}
+	if includeLockedCount {
+		locked := 0
+		for _, r := range sc.Records {
+			if r.Locked {
+				locked++
+			}
+		}
+		view["lockedCount"] = locked
+	}
+	return view
 }
 
 func (s *Server) handleV2DriveByIDLocked(w http.ResponseWriter, id string) {
 	for _, d := range s.drives {
 		if d.ID == id {
 			view := map[string]any{
-				"acl":                      d.ACL,
 				"capabilities":             map[string]bool{"canManagePermissions": true},
 				"compressionLevel":         d.CompressionLevel,
 				"dataSync":                 d.DataSync,
@@ -276,16 +340,27 @@ func (s *Server) handleV2DriveByIDLocked(w http.ResponseWriter, id string) {
 				"deduplicationEverEnabled": false,
 				"id":                       d.ID,
 				"name":                     d.Name,
-				"nfsIsolated":              d.NFSIsolated,
 				"quota":                    d.Quota,
 				"recordSize":               d.RecordSize,
 				"role":                     d.Role,
-				"sambaRecycleEnabled":      d.SambaRecycleEnabled,
-				"sambaRecycleStatus":       d.SambaRecycleStatus,
 				"status":                   d.Status,
 				"storagePoolId":            d.StoragePoolID,
 				"type":                     d.Type,
 				"usage":                    d.Usage,
+			}
+			if d.ACL != nil {
+				view["acl"] = map[string]any{
+					"aces":   nil,
+					"state":  d.ACL.State,
+					"status": d.ACL.Status,
+				}
+			}
+			if d.NFSIsolated != nil {
+				view["nfsIsolated"] = *d.NFSIsolated
+			}
+			if d.SambaRecycleEnabled != nil {
+				view["sambaRecycleEnabled"] = *d.SambaRecycleEnabled
+				view["sambaRecycleStatus"] = d.SambaRecycleStatus
 			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
@@ -434,7 +509,7 @@ func (s *Server) handleSystemsSnapshotLocked(w http.ResponseWriter) {
 		if d.Type != "shared" {
 			continue
 		}
-		entry := snapshotSummaryView(d.Snapshot)
+		entry := snapshotSummaryView(d.Snapshot, true)
 		entry["sharedDrive"] = map[string]any{
 			"id":     d.ID,
 			"name":   d.Name,

@@ -81,7 +81,7 @@ type Drive struct {
 	Type                string               `json:"type,omitempty"`
 	Status              string               `json:"status,omitempty"`
 	Quota               int64                `json:"quota,omitempty"`
-	Usage               int64                `json:"usage,omitempty"`
+	Usage               int64                `json:"usage"`
 	NFSIsolated         *bool                `json:"nfsIsolated,omitempty"`
 	Protections         Protections          `json:"protections"`
 	StoragePoolID       string               `json:"storagePoolId,omitempty"`
@@ -90,13 +90,13 @@ type Drive struct {
 	CompressionLevel    string               `json:"compressionLevel,omitempty"`
 	Deduplication       string               `json:"deduplication,omitempty"`
 	Members             []DriveMember        `json:"-"`
-	Groups              []DriveGroup         `json:"groups,omitempty"`
+	Groups              []DriveGroup         `json:"-"`
 	MemberCount         int                  `json:"memberCount,omitempty"`
 	Role                string               `json:"role,omitempty"`
 	SambaRecycleEnabled *bool                `json:"sambaRecycleEnabled,omitempty"`
 	SambaRecycleStatus  string               `json:"sambaRecycleStatus,omitempty"`
-	Security            string               `json:"security,omitempty"`
-	EncryptionMigrating *bool                `json:"encryptionMigrating,omitempty"`
+	Security            string               `json:"-"`
+	EncryptionMigrating *bool                `json:"-"`
 	ACL                 *DriveACLInfo        `json:"acl,omitempty"`
 	Snapshot            *DriveSnapshotConfig `json:"-"`
 }

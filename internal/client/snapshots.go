@@ -60,19 +60,28 @@ type SnapshotApplyOptions struct {
 	AllowPruneExistingSnapshots bool
 }
 
+type snapshotScheduleWire struct {
+	Enable       *bool  `json:"enable"`
+	Weekdays     string `json:"weekdays"`
+	Monthdays    string `json:"monthdays"`
+	FirstRunTime string `json:"firstRunTime"`
+	LastRunTime  string `json:"lastRunTime"`
+	Interval     int    `json:"interval"`
+}
+
 type systemsSnapshotSharedEntry struct {
-	SettingID              *string          `json:"settingId"`
-	TotalCount             int              `json:"totalCount"`
-	LockedCount            int              `json:"lockedCount"`
-	MaxCount               int              `json:"maxCount"`
-	DeletionCount          int              `json:"deletionCount"`
-	CoverageSize           int64            `json:"coverageSize"`
-	LastSnapshotTime       *string          `json:"lastSnapshotTime"`
-	NextSnapshotTime       *string          `json:"nextSnapshotTime"`
-	Paused                 bool             `json:"paused"`
-	RestoreTriggerDisabled bool             `json:"restoreTriggerDisabled"`
-	RestoringDrive         bool             `json:"restoringDrive"`
-	Schedule               SnapshotSchedule `json:"schedule"`
+	SettingID              *string               `json:"settingId"`
+	TotalCount             int                   `json:"totalCount"`
+	LockedCount            int                   `json:"lockedCount"`
+	MaxCount               int                   `json:"maxCount"`
+	DeletionCount          int                   `json:"deletionCount"`
+	CoverageSize           int64                 `json:"coverageSize"`
+	LastSnapshotTime       *string               `json:"lastSnapshotTime"`
+	NextSnapshotTime       *string               `json:"nextSnapshotTime"`
+	Paused                 bool                  `json:"paused"`
+	RestoreTriggerDisabled bool                  `json:"restoreTriggerDisabled"`
+	RestoringDrive         bool                  `json:"restoringDrive"`
+	Schedule               *snapshotScheduleWire `json:"schedule"`
 	SharedDrive            struct {
 		ID     string `json:"id"`
 		Name   string `json:"name"`
@@ -293,7 +302,27 @@ func (c *Client) readSharedDriveSnapshotState(ctx context.Context, drive Drive) 
 					Path:    systemsSnapshotPath,
 				}
 			}
+			if item.SharedDrive.Name != drive.Name {
+				return SharedDriveSnapshotState{}, &Error{
+					Kind:    KindContractDrift,
+					Status:  http.StatusOK,
+					Code:    "snapshot_drive_name_mismatch",
+					Message: fmt.Sprintf("shared drive %q name mismatch between /drives (%q) and /systems/snapshot (%q): read rejected", drive.ID, drive.Name, item.SharedDrive.Name),
+					Path:    systemsSnapshotPath,
+				}
+			}
 			entry = item
+			continue
+		}
+		if strings.EqualFold(item.SharedDrive.Name, drive.Name) {
+			return SharedDriveSnapshotState{}, &Error{
+				Kind:          KindContractDrift,
+				Status:        http.StatusOK,
+				Code:          "snapshot_drive_name_conflict",
+				ConflictingID: item.SharedDrive.ID,
+				Message:       fmt.Sprintf("another shared drive (%s) owns name %q in /systems/snapshot (expected drive %s): read rejected", item.SharedDrive.ID, item.SharedDrive.Name, drive.ID),
+				Path:          systemsSnapshotPath,
+			}
 		}
 	}
 	if entry == nil {
@@ -312,6 +341,33 @@ func (c *Client) readSharedDriveSnapshotState(ctx context.Context, drive Drive) 
 			Code:    "invalid_snapshot_inventory",
 			Message: fmt.Sprintf("shared drive %q (%s) reported negative snapshot count: read rejected", drive.Name, drive.ID),
 			Path:    systemsSnapshotPath,
+		}
+	}
+
+	settingID := ""
+	if entry.SettingID != nil {
+		settingID = strings.TrimSpace(*entry.SettingID)
+	}
+	scheduleEnable := entry.Schedule != nil && entry.Schedule.Enable != nil && *entry.Schedule.Enable
+	enabled := settingID != "" || entry.MaxCount > 0 || scheduleEnable
+	if enabled && (entry.Schedule == nil || entry.Schedule.Enable == nil) {
+		return SharedDriveSnapshotState{}, &Error{
+			Kind:    KindContractDrift,
+			Status:  http.StatusOK,
+			Code:    "invalid_snapshot_schedule",
+			Message: fmt.Sprintf("enabled snapshot policy for drive %q (%s) missing explicit schedule or schedule.enable field: read rejected", drive.Name, drive.ID),
+			Path:    systemsSnapshotPath,
+		}
+	}
+	var schedule SnapshotSchedule
+	if entry.Schedule != nil {
+		schedule = SnapshotSchedule{
+			Enable:       scheduleEnable,
+			Weekdays:     entry.Schedule.Weekdays,
+			Monthdays:    entry.Schedule.Monthdays,
+			FirstRunTime: entry.Schedule.FirstRunTime,
+			LastRunTime:  entry.Schedule.LastRunTime,
+			Interval:     entry.Schedule.Interval,
 		}
 	}
 
@@ -353,12 +409,6 @@ func (c *Client) readSharedDriveSnapshotState(ctx context.Context, drive Drive) 
 		records = append(records, rec)
 	}
 
-	settingID := ""
-	if entry.SettingID != nil {
-		settingID = strings.TrimSpace(*entry.SettingID)
-	}
-	enabled := settingID != "" || entry.MaxCount > 0 || entry.Schedule.Enable
-
 	existingCount := entry.TotalCount
 	if len(records) > existingCount {
 		existingCount = len(records)
@@ -384,7 +434,7 @@ func (c *Client) readSharedDriveSnapshotState(ctx context.Context, drive Drive) 
 		Policy: SnapshotPolicy{
 			Enabled:      enabled,
 			MaxSnapshots: entry.MaxCount,
-			Schedule:     entry.Schedule,
+			Schedule:     schedule,
 		},
 		ExistingCount:    existingCount,
 		LockedCount:      lockedCount,
@@ -523,8 +573,45 @@ func (c *Client) PutSharedDriveSnapshotPolicy(
 			return SharedDriveSnapshotState{}, err
 		}
 
-		after, err := c.readSharedDriveSnapshotState(ctx, *current)
+		afterDrives, err := c.ListDrives(ctx)
 		if err != nil {
+			return SharedDriveSnapshotState{}, &Error{
+				Kind:    KindAmbiguousWrite,
+				Code:    "snapshot_policy_readback_failed",
+				Path:    settingPath,
+				Message: fmt.Sprintf("snapshot policy PUT for drive %q (%s) sent, but confirming drive identity failed", current.Name, driveID),
+				Cause:   err,
+			}
+		}
+		var afterDrive *Drive
+		for i := range afterDrives {
+			if afterDrives[i].ID == driveID {
+				afterDrive = &afterDrives[i]
+				break
+			}
+		}
+		if afterDrive == nil || afterDrive.Type != "shared" {
+			return SharedDriveSnapshotState{}, &Error{
+				Kind:    KindContractDrift,
+				Code:    "snapshot_policy_readback_drift",
+				Path:    settingPath,
+				Message: fmt.Sprintf("shared drive %s disappeared or changed type after snapshot policy PUT", driveID),
+			}
+		}
+		if afterDrive.Name != current.Name {
+			return SharedDriveSnapshotState{}, &Error{
+				Kind:    KindContractDrift,
+				Code:    "snapshot_drive_name_mismatch",
+				Path:    settingPath,
+				Message: fmt.Sprintf("shared drive %s was renamed from %q to %q during snapshot policy PUT", driveID, current.Name, afterDrive.Name),
+			}
+		}
+
+		after, err := c.readSharedDriveSnapshotState(ctx, *afterDrive)
+		if err != nil {
+			if IsKind(err, KindContractDrift) {
+				return SharedDriveSnapshotState{}, err
+			}
 			return SharedDriveSnapshotState{}, &Error{
 				Kind:    KindAmbiguousWrite,
 				Code:    "snapshot_policy_readback_failed",

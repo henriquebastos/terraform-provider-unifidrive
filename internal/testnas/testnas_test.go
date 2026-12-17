@@ -11,6 +11,7 @@ import (
 	"net/http/cookiejar"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -1109,4 +1110,126 @@ func TestDrive464RoutesSnapshotPruneAndDeleteWipe(t *testing.T) {
 	if len(srv.PoolAuthRequests()) != 1 || srv.PoolAuthRequests()[0] != "pool-1" {
 		t.Fatalf("expected PoolAuthRequests=[pool-1], got %v", srv.PoolAuthRequests())
 	}
+}
+
+func TestDrive464WireShapesMatchSessionGoldenFixtures(t *testing.T) {
+	readJSONMap := func(rel string) map[string]any {
+		t.Helper()
+		p := filepath.Join("..", "..", "testdata", "fixtures", "unas-pro-6.0.20-drive-4.6.4", "session", rel)
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read golden fixture %s: %v", p, err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("unmarshal golden fixture %s: %v", p, err)
+		}
+		return out
+	}
+
+	srv := testnas.New(t)
+	c := newTLSClient(t, srv.CAPEM())
+	loginStatus, _ := loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
+	if loginStatus != http.StatusOK {
+		t.Fatalf("login failed: %d", loginStatus)
+	}
+
+	getJSONMap := func(path string) map[string]any {
+		t.Helper()
+		resp, err := c.Get(srv.URL() + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d: %s", path, resp.StatusCode, raw)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("unmarshal GET %s: %v", path, err)
+		}
+		return out
+	}
+
+	assertSameKeys := func(label string, got, want map[string]any) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s key count mismatch: got %d (%v) vs want %d (%v)", label, len(got), keysOf(got), len(want), keysOf(want))
+		}
+		for k := range want {
+			if _, ok := got[k]; !ok {
+				t.Fatalf("%s missing key %q (got keys: %v)", label, k, keysOf(got))
+			}
+		}
+	}
+
+	// 1. GET /v1/drives?expand=*,groups&includeNFSIsolated=true (shared item has groups:[], NO security).
+	gV1Drives := readJSONMap(filepath.Join("fixtures", "v1_drives.json"))
+	sV1Drives := getJSONMap("/proxy/drive/api/v1/drives?expand=*,groups&includeNFSIsolated=true")
+	assertSameKeys("v1/drives shared item", findSharedItem(t, sV1Drives["drives"]), findSharedItem(t, gV1Drives["drives"]))
+
+	// 2. GET /v2/drives unexpanded omits "groups" and "security".
+	gV2Drives := readJSONMap(filepath.Join("extra", "v2_drives.json"))
+	sV2Drives := getJSONMap("/proxy/drive/api/v2/drives")
+	sUnexpanded := findSharedItem(t, sV2Drives["drives"])
+	assertSameKeys("v2/drives unexpanded shared item", sUnexpanded, findSharedItem(t, gV2Drives["drives"]))
+	if _, hasGroups := sUnexpanded["groups"]; hasGroups {
+		t.Fatal("unexpanded GET /v2/drives must omit groups")
+	}
+	if _, hasSec := sUnexpanded["security"]; hasSec {
+		t.Fatal("GET /v2/drives must omit security")
+	}
+
+	// 3. GET /v2/drives?expand=*,groups includes "groups": [] and omits "security".
+	gV2Exp := readJSONMap(filepath.Join("extra", "v2_drives_expanded.json"))
+	sV2Exp := getJSONMap("/proxy/drive/api/v2/drives?expand=*,groups&includeNFSIsolated=true")
+	assertSameKeys("v2/drives expanded shared item", findSharedItem(t, sV2Exp["drives"]), findSharedItem(t, gV2Exp["drives"]))
+
+	// 4. GET /v2/drives/:id matches extra/v2_drive_by_id.json exact keys.
+	gV2ByID := readJSONMap(filepath.Join("extra", "v2_drive_by_id.json"))
+	sV2ByID := getJSONMap("/proxy/drive/api/v2/drives/d-media")
+	assertSameKeys("v2/drives/:id", sV2ByID, gV2ByID)
+
+	// 5. GET /v1/shared envelope & shared drive item & snapshot summary (snapshot MUST omit lockedCount!).
+	gV1Shared := readJSONMap(filepath.Join("extra", "v1_shared.json"))
+	sV1Shared := getJSONMap("/proxy/drive/api/v1/shared")
+	assertSameKeys("v1/shared envelope", sV1Shared, gV1Shared)
+	gSharedItem := gV1Shared["data"].([]any)[0].(map[string]any)
+	sSharedItem := sV1Shared["data"].([]any)[0].(map[string]any)
+	assertSameKeys("v1/shared item", sSharedItem, gSharedItem)
+	assertSameKeys("v1/shared snapshot summary", sSharedItem["snapshot"].(map[string]any), gSharedItem["snapshot"].(map[string]any))
+
+	// 6. GET /v1/systems/snapshot shared entry (MUST include lockedCount!).
+	gSysSnap := readJSONMap(filepath.Join("fixtures", "v1_systems_snapshot.json"))
+	sSysSnap := getJSONMap("/proxy/drive/api/v1/systems/snapshot")
+	assertSameKeys("v1/systems/snapshot envelope", sSysSnap, gSysSnap)
+	gSnapEntry := gSysSnap["data"].(map[string]any)["shared"].([]any)[0].(map[string]any)
+	sSnapEntry := sSysSnap["data"].(map[string]any)["shared"].([]any)[0].(map[string]any)
+	assertSameKeys("v1/systems/snapshot shared entry", sSnapEntry, gSnapEntry)
+}
+
+func findSharedItem(t *testing.T, raw any) map[string]any {
+	t.Helper()
+	arr, ok := raw.([]any)
+	if !ok {
+		t.Fatalf("expected drives array, got %T", raw)
+	}
+	for _, elem := range arr {
+		m, ok := elem.(map[string]any)
+		if ok && m["type"] == "shared" {
+			return m
+		}
+	}
+	t.Fatal("no shared drive item found")
+	return nil
+}
+
+func keysOf(m map[string]any) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }

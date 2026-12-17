@@ -64,7 +64,7 @@ func TestGetServicesSummaryGoldenFixturesAndFailClosed(t *testing.T) {
 		{"nfs_missing_enable", "/proxy/drive/api/v1/services/nfs/settings", `{"type":"single","err":null,"data":{}}`},
 		{"fs_info_missing_enabled", "/proxy/drive/api/v1/file-sharing/info", `{}`},
 		{"fs_settings_missing_guest", "/proxy/drive/api/v1/file-sharing/settings", `{"enabled":true}`},
-		{"fs_links_null", "/proxy/drive/api/v1/file-sharing/links", `{"type":"collection","err":null,"data":[null]}`},
+		{"fs_links_null", "/proxy/drive/api/v1/file-sharing/links", `{"type":"collection","err":null,"total":1,"offset":0,"data":[null]}`},
 		{"acl_missing_defaultOn", "/proxy/drive/api/v2/acl/settings", `{"enable":false}`},
 	}
 	for _, tc := range driftCases {

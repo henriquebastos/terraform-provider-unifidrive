@@ -452,9 +452,10 @@ func csrfToken(h http.Header) string {
 
 // envelope is the common shape of Drive responses.
 type envelope struct {
-	Type  string          `json:"type"`
-	Data  json.RawMessage `json:"data"`
-	Total *int            `json:"total,omitempty"`
+	Type   string          `json:"type"`
+	Data   json.RawMessage `json:"data"`
+	Total  *int            `json:"total,omitempty"`
+	Offset *int            `json:"offset,omitempty"`
 }
 
 // envelopeMode controls whether doPrefix unwraps Drive's {type, err, data}
@@ -619,6 +620,7 @@ func (c *Client) doPrefixWithHeaders(ctx context.Context, prefix, method, path s
 
 	var (
 		env         envelope
+		envErr      error
 		noEnvelope  bool
 		bodyHasErr  bool
 		invalidJSON bool
@@ -638,7 +640,7 @@ func (c *Client) doPrefixWithHeaders(ctx context.Context, prefix, method, path s
 					_, hasType := keys["type"]
 					noEnvelope = !hasData && !hasErrKey && !hasType
 					if !noEnvelope {
-						_ = json.Unmarshal(raw, &env)
+						envErr = json.Unmarshal(raw, &env)
 					}
 				}
 			} else {
@@ -702,6 +704,16 @@ func (c *Client) doPrefixWithHeaders(ctx context.Context, prefix, method, path s
 			}
 			return nil
 		}
+		if envErr != nil {
+			return &Error{
+				Kind:    KindContractDrift,
+				Status:  resp.StatusCode,
+				Code:    "invalid_envelope",
+				Message: "unreadable response envelope",
+				Path:    path,
+				Cause:   envErr,
+			}
+		}
 		if !hasNonNullJSONValue(env.Data) {
 			return &Error{
 				Kind:    KindContractDrift,
@@ -711,17 +723,43 @@ func (c *Client) doPrefixWithHeaders(ctx context.Context, prefix, method, path s
 				Path:    path,
 			}
 		}
-		if env.Type == "collection" && env.Total != nil {
+		if env.Type == "collection" {
+			if env.Total == nil || *env.Total < 0 {
+				return &Error{
+					Kind:    KindContractDrift,
+					Status:  resp.StatusCode,
+					Code:    "invalid_collection_metadata",
+					Message: "collection envelope missing or negative total field: read rejected",
+					Path:    path,
+				}
+			}
+			if env.Offset != nil && *env.Offset != 0 {
+				return &Error{
+					Kind:    KindContractDrift,
+					Status:  resp.StatusCode,
+					Code:    "partial_collection",
+					Message: fmt.Sprintf("collection envelope returned non-zero offset %d: read rejected", *env.Offset),
+					Path:    path,
+				}
+			}
 			var items []json.RawMessage
-			if err := json.Unmarshal(env.Data, &items); err == nil {
-				if *env.Total < 0 || *env.Total > len(items) {
-					return &Error{
-						Kind:    KindContractDrift,
-						Status:  resp.StatusCode,
-						Code:    "partial_collection",
-						Message: fmt.Sprintf("collection envelope returned incomplete page (%d of %d items): read rejected", len(items), *env.Total),
-						Path:    path,
-					}
+			if err := json.Unmarshal(env.Data, &items); err != nil || items == nil {
+				return &Error{
+					Kind:    KindContractDrift,
+					Status:  resp.StatusCode,
+					Code:    "invalid_collection_data",
+					Message: "collection envelope data is not a JSON array: read rejected",
+					Path:    path,
+					Cause:   err,
+				}
+			}
+			if *env.Total != len(items) {
+				return &Error{
+					Kind:    KindContractDrift,
+					Status:  resp.StatusCode,
+					Code:    "partial_collection",
+					Message: fmt.Sprintf("collection envelope item count (%d) does not match total (%d): read rejected", len(items), *env.Total),
+					Path:    path,
 				}
 			}
 		}

@@ -138,3 +138,53 @@ func TestPutSharedDriveSnapshotPolicyPruneGuardAndNoDelete(t *testing.T) {
 		t.Fatalf("client MUST NEVER call DELETE /snapshot-settings/shared/:name, got %v", srv.SnapshotSettingDeletes())
 	}
 }
+
+func TestSnapshotBlockers2And9NameMismatchAndMissingSchedule(t *testing.T) {
+	ctx := context.Background()
+
+	// Blocker 2: mismatched sharedDrive.name between /drives and /systems/snapshot fails closed before PUT/list.
+	t.Run("name_mismatch_between_drives_and_systems_snapshot", func(t *testing.T) {
+		srv := testnas.New(t)
+		srv.InjectRawBody("/proxy/drive/api/v1/systems/snapshot", http.StatusOK,
+			`{"type":"single","err":null,"data":{"personal":[],"shared":[{"settingId":null,"totalCount":0,"lockedCount":0,"maxCount":0,"schedule":{"enable":false,"weekdays":"","monthdays":"","firstRunTime":"","lastRunTime":"","interval":0},"sharedDrive":{"id":"d-media","name":"Renamed_Externally","status":"active"}}]}}`)
+		c := newTestClient(t, srv, testnas.DefaultPassword)
+		if _, err := c.GetSharedDriveSnapshotState(ctx, "d-media"); !IsKind(err, KindContractDrift) {
+			t.Fatalf("expected KindContractDrift on snapshot drive name mismatch, got %v", err)
+		}
+		_, err := c.PutSharedDriveSnapshotPolicy(ctx, "d-media", SnapshotPolicy{
+			Enabled:      true,
+			MaxSnapshots: 8,
+			Schedule:     SnapshotSchedule{Enable: false},
+		}, SnapshotApplyOptions{})
+		if !IsKind(err, KindContractDrift) {
+			t.Fatalf("expected KindContractDrift before PUT on name mismatch, got %v", err)
+		}
+		if len(srv.SnapshotSettingUpdates()) != 0 {
+			t.Fatalf("expected 0 PUTs on name mismatch, got %d", len(srv.SnapshotSettingUpdates()))
+		}
+	})
+
+	// Blocker 9: enabled snapshot policy missing schedule or schedule.enable fails closed with KindContractDrift.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{
+			"missing_schedule_object",
+			`{"type":"single","err":null,"data":{"personal":[],"shared":[{"settingId":"set-1","totalCount":0,"lockedCount":0,"maxCount":8,"sharedDrive":{"id":"d-media","name":"Media","status":"active"}}]}}`,
+		},
+		{
+			"missing_schedule_enable",
+			`{"type":"single","err":null,"data":{"personal":[],"shared":[{"settingId":"set-1","totalCount":0,"lockedCount":0,"maxCount":8,"schedule":{"weekdays":"*"},"sharedDrive":{"id":"d-media","name":"Media","status":"active"}}]}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := testnas.New(t)
+			srv.InjectRawBody("/proxy/drive/api/v1/systems/snapshot", http.StatusOK, tc.body)
+			c := newTestClient(t, srv, testnas.DefaultPassword)
+			if _, err := c.GetSharedDriveSnapshotState(ctx, "d-media"); !IsKind(err, KindContractDrift) {
+				t.Fatalf("%s: expected KindContractDrift, got %v", tc.name, err)
+			}
+		})
+	}
+}

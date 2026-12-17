@@ -550,7 +550,9 @@ func (s *Server) handleV1Locked(w http.ResponseWriter, r *http.Request, path str
 		// Real NAS returns {"drives":[...]} without the {err,type,data} envelope.
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]any{"drives": s.drives})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"drives": s.driveListViewLocked(hasExpandToken(r.URL.Query().Get("expand"), "groups")),
+		})
 
 	case path == "/blacklist" && r.Method == http.MethodGet:
 		writeEnvelope(w, http.StatusOK, s.blacklist, nil)
@@ -654,7 +656,9 @@ func (s *Server) handleV2Locked(w http.ResponseWriter, r *http.Request, path str
 		_ = json.NewEncoder(w).Encode(s.storage)
 
 	case path == "/drives" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]any{"drives": s.drives})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"drives": s.driveListViewLocked(hasExpandToken(r.URL.Query().Get("expand"), "groups")),
+		})
 
 	case strings.HasPrefix(path, "/drives/") && strings.HasSuffix(path, "/members") && r.Method == http.MethodPost:
 		driveID := strings.TrimSuffix(strings.TrimPrefix(path, "/drives/"), "/members")
