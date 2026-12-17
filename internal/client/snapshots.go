@@ -452,10 +452,9 @@ func (c *Client) PutSharedDriveSnapshotPolicy(
 			Schedule:     desired.Schedule,
 		}
 
-		if err := g.runPreExec(func() error {
-			return c.callV1(ctx, http.MethodPut, settingPath, payload, nil)
-		}); err != nil {
-			return SharedDriveSnapshotState{}, err
+		seenGen := g.sessionGen()
+		if err := c.callV1(ctx, http.MethodPut, settingPath, payload, nil); err != nil {
+			return SharedDriveSnapshotState{}, g.retryPreExec(err, seenGen)
 		}
 
 		afterDrives, err := c.ListDrives(ctx)

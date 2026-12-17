@@ -64,21 +64,16 @@ func (c *Client) CreateSharedDriveWithOptions(ctx context.Context, opts CreateSh
 		if err != nil {
 			return Drive{}, err
 		}
-		if err := g.runPreExec(func() error {
-			return c.checkLiveBlacklist(ctx, opts.Name, "/shared")
-		}); err != nil {
-			return Drive{}, err
+		seenGen := g.sessionGen()
+		if blErr := c.checkLiveBlacklist(ctx, opts.Name, "/shared"); blErr != nil {
+			return Drive{}, g.retryPreExec(blErr, seenGen)
 		}
 
 		var headers map[string]string
 		if security == SecurityEncryption {
-			var accessToken string
-			if err := g.runCSRFOnly(func() error {
-				var encErr error
-				accessToken, encErr = c.authenticateEncryptionPool(ctx, chosenPool, opts.EncryptionPoolPassword)
-				return encErr
-			}); err != nil {
-				return Drive{}, err
+			accessToken, encErr := c.authenticateEncryptionPool(ctx, chosenPool, opts.EncryptionPoolPassword)
+			if encErr != nil {
+				return Drive{}, g.retryCSRFOnly(encErr, seenGen)
 			}
 			headers = map[string]string{"Authorization": "Bearer " + accessToken}
 		}
@@ -96,7 +91,6 @@ func (c *Client) CreateSharedDriveWithOptions(ctx context.Context, opts CreateSh
 			Deduplication:       template.Deduplication,
 			SambaRecycleEnabled: opts.SambaRecycleEnabled,
 		}
-		seenGen := g.sessionGen()
 		postErr := c.callV1WithHeaders(ctx, http.MethodPost, "/shared", headers, body, nil)
 		headers = nil
 		if postErr != nil {

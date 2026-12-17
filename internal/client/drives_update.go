@@ -136,19 +136,16 @@ func (c *Client) UpdateSharedDrive(ctx context.Context, id string, opts UpdateSh
 			}
 		}
 
+		seenGen := g.sessionGen()
 		if renaming {
-			if err := g.runPreExec(func() error {
-				return c.checkLiveBlacklist(ctx, *opts.Name, "/shared")
-			}); err != nil {
-				return Drive{}, err
+			if blErr := c.checkLiveBlacklist(ctx, *opts.Name, "/shared"); blErr != nil {
+				return Drive{}, g.retryPreExec(blErr, seenGen)
 			}
 		}
 
 		patchPath := "/shared/" + url.PathEscape(current.Name)
-		if err := g.runPreExec(func() error {
-			return c.callV1(ctx, http.MethodPatch, patchPath, patch, nil)
-		}); err != nil {
-			return Drive{}, err
+		if err := c.callV1(ctx, http.MethodPatch, patchPath, patch, nil); err != nil {
+			return Drive{}, g.retryPreExec(err, seenGen)
 		}
 
 		after, err := c.LookupSharedDriveByID(ctx, id, "")

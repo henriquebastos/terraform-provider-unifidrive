@@ -69,21 +69,23 @@ func (c *Client) UpsertDriveAccessGrant(
 			return canonicalAccessState(current), nil
 		}
 
+		seenGen := g.sessionGen()
 		var writePath string
-		if err := g.runPreExec(func() error {
-			if principalType == PrincipalTypeUser {
-				writePath = membersPath
-				return c.callV2Session(ctx, http.MethodPost, membersPath, map[string]any{
-					"members": []DriveMember{{ID: principalID, Role: role}},
-				}, nil)
-			}
+		var writeErr error
+		if principalType == PrincipalTypeUser {
+			writePath = membersPath
+			writeErr = c.callV2Session(ctx, http.MethodPost, membersPath, map[string]any{
+				"members": []DriveMember{{ID: principalID, Role: role}},
+			}, nil)
+		} else {
 			writePath = groupsPath
-			return c.callV2Session(ctx, http.MethodPost, groupsPath, map[string]any{
+			writeErr = c.callV2Session(ctx, http.MethodPost, groupsPath, map[string]any{
 				"groupPermissions": []DriveGroup{{ID: principalID, Role: role}},
 				"revokeGroupIds":   []string{},
 			}, nil)
-		}); err != nil {
-			return DriveAccessState{}, err
+		}
+		if writeErr != nil {
+			return DriveAccessState{}, g.retryPreExec(writeErr, seenGen)
 		}
 
 		after, err := c.LookupSharedDriveByID(ctx, driveID, "")

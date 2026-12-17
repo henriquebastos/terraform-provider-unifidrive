@@ -91,26 +91,33 @@ func classifyResponseError(mode AuthMode, status int, path string, raw []byte, p
 			code, msg = defaultStatusCodeMsg(status)
 		}
 		return &Error{
-			Kind:    kind,
-			Status:  status,
-			Code:    code,
-			Message: msg,
-			Path:    path,
+			Kind:       kind,
+			Status:     status,
+			Code:       code,
+			Message:    msg,
+			Path:       path,
+			csrfReject: csrfRejectDenied,
 		}
 	}
 	if status >= 300 || parsed.bodyHasErr {
+		rawCode, _ := extractRawErrorFields(raw)
 		code, msg := SanitizeErrorBody(raw)
 		kind := classifyHTTPStatus(mode, status, code, msg)
 		if parsed.bodyHasErr && msg == "" && code == "" {
 			code = "api_error"
 			msg = "NAS returned a non-null error field"
 		}
+		csrfState := csrfRejectDenied
+		if status == http.StatusForbidden && strings.EqualFold(rawCode, "ErrCSRF") {
+			csrfState = csrfRejectConfirmed
+		}
 		return &Error{
-			Kind:    kind,
-			Status:  status,
-			Code:    code,
-			Message: msg,
-			Path:    path,
+			Kind:       kind,
+			Status:     status,
+			Code:       code,
+			Message:    msg,
+			Path:       path,
+			csrfReject: csrfState,
 		}
 	}
 	return nil

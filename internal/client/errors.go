@@ -40,6 +40,33 @@ type Error struct {
 	CreatedID     string
 	ConflictingID string
 	Cause         error
+
+	csrfReject csrfRejectState
+}
+
+// csrfRejectState tracks whether an HTTP 403 error's raw unsanitized structured
+// error code matched "ErrCSRF" exactly (before SanitizeErrorBody trims/normalizes
+// whitespace for diagnostics).
+type csrfRejectState uint8
+
+const (
+	csrfRejectUnknown csrfRejectState = iota
+	csrfRejectConfirmed
+	csrfRejectDenied
+)
+
+func (e *Error) isExactCSRFRejection() bool {
+	if e == nil || e.Status != 403 {
+		return false
+	}
+	switch e.csrfReject {
+	case csrfRejectConfirmed:
+		return true
+	case csrfRejectDenied:
+		return false
+	default:
+		return strings.EqualFold(e.Code, "ErrCSRF")
+	}
 }
 
 // APIError is kept as a backward-compatible alias for Error.

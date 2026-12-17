@@ -82,34 +82,31 @@ func (c *Client) ReconcileDriveAccessPolicy(
 		expectedGroups := append([]DriveGroup{}, current.Groups...)
 
 		if len(membersUpsert) > 0 {
-			if err := g.runPreExec(func() error {
-				return c.callV2Session(ctx, http.MethodPost, membersPath, map[string]any{"members": membersUpsert}, nil)
-			}); err != nil {
-				return DriveAccessState{}, err
+			seenGen := g.sessionGen()
+			if err := c.callV2Session(ctx, http.MethodPost, membersPath, map[string]any{"members": membersUpsert}, nil); err != nil {
+				return DriveAccessState{}, g.retryPreExec(err, seenGen)
 			}
 			expectedMembers = applyMemberUpserts(expectedMembers, membersUpsert)
 			expectedCurrentDigest = AccessPolicyDigest(driveID, expectedMembers, expectedGroups)
 		}
 
 		if len(membersRevoke) > 0 {
-			if err := g.runPreExec(func() error {
-				return c.callV2Session(ctx, http.MethodPost, membersPath, map[string]any{"revokeMemberIds": membersRevoke}, nil)
-			}); err != nil {
-				return DriveAccessState{}, err
+			seenGen := g.sessionGen()
+			if err := c.callV2Session(ctx, http.MethodPost, membersPath, map[string]any{"revokeMemberIds": membersRevoke}, nil); err != nil {
+				return DriveAccessState{}, g.retryPreExec(err, seenGen)
 			}
 			expectedMembers = applyMemberRevokes(expectedMembers, membersRevoke)
 			expectedCurrentDigest = AccessPolicyDigest(driveID, expectedMembers, expectedGroups)
 		}
 
 		if len(groupsUpsert) > 0 || len(groupsRevoke) > 0 {
+			seenGen := g.sessionGen()
 			payload := map[string]any{
 				"groupPermissions": nonNilDriveGroups(groupsUpsert),
 				"revokeGroupIds":   nonNilStrings(groupsRevoke),
 			}
-			if err := g.runPreExec(func() error {
-				return c.callV2Session(ctx, http.MethodPost, groupsPath, payload, nil)
-			}); err != nil {
-				return DriveAccessState{}, err
+			if err := c.callV2Session(ctx, http.MethodPost, groupsPath, payload, nil); err != nil {
+				return DriveAccessState{}, g.retryPreExec(err, seenGen)
 			}
 		}
 

@@ -108,17 +108,14 @@ func (c *Client) RenameSharedDriveWithOptions(ctx context.Context, id, newName, 
 			}
 		}
 
-		if err := g.runPreExec(func() error {
-			return c.checkLiveBlacklist(ctx, newName, "/shared")
-		}); err != nil {
-			return err
+		seenGen := g.sessionGen()
+		if blErr := c.checkLiveBlacklist(ctx, newName, "/shared"); blErr != nil {
+			return g.retryPreExec(blErr, seenGen)
 		}
 
 		patchPath := "/shared/" + url.PathEscape(current.Name)
-		if err := g.runPreExec(func() error {
-			return c.call(ctx, http.MethodPatch, patchPath, map[string]string{"name": newName}, nil)
-		}); err != nil {
-			return err
+		if err := c.call(ctx, http.MethodPatch, patchPath, map[string]string{"name": newName}, nil); err != nil {
+			return g.retryPreExec(err, seenGen)
 		}
 
 		// Confirm the rename converged on the NAS.

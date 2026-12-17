@@ -104,25 +104,23 @@ func (c *Client) DeleteDisposableSharedDrive(ctx context.Context, id, expectedNa
 		}
 
 		if !strings.EqualFold(current.Status, "deactivated") {
+			seenGen := g.sessionGen()
 			deactivatePayload := map[string]any{
 				"action": "deactivate",
 				"names":  []string{current.Name},
 			}
-			if err := g.runPreExec(func() error {
-				return c.callV1(ctx, http.MethodPost, batchOperationPath, deactivatePayload, nil)
-			}); err != nil {
-				return err
+			if err := c.callV1(ctx, http.MethodPost, batchOperationPath, deactivatePayload, nil); err != nil {
+				return g.retryPreExec(err, seenGen)
 			}
 		}
 
+		seenGen := g.sessionGen()
 		payload := map[string]any{
 			"action": "delete",
 			"names":  []string{current.Name},
 		}
-		if err := g.runPreExec(func() error {
-			return c.callV1(ctx, http.MethodPost, batchOperationPath, payload, nil)
-		}); err != nil {
-			return err
+		if err := c.callV1(ctx, http.MethodPost, batchOperationPath, payload, nil); err != nil {
+			return g.retryPreExec(err, seenGen)
 		}
 
 		after, err := c.ListDrives(ctx)

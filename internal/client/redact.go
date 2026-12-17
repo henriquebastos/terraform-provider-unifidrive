@@ -125,6 +125,11 @@ func SanitizeErrorBody(raw []byte) (code, msg string) {
 // SanitizeErrorBodyWithOptions behaves like SanitizeErrorBody while honoring
 // opts (such as RedactIPs).
 func SanitizeErrorBodyWithOptions(raw []byte, opts RedactOptions) (code, msg string) {
+	rawCode, rawMsg := extractRawErrorFields(raw)
+	return sanitizeErrorField(rawCode, opts), sanitizeErrorField(rawMsg, opts)
+}
+
+func extractRawErrorFields(raw []byte) (code, msg string) {
 	if len(raw) == 0 {
 		return "", ""
 	}
@@ -185,7 +190,7 @@ func SanitizeErrorBodyWithOptions(raw []byte, opts RedactOptions) (code, msg str
 		}
 	}
 
-	return sanitizeErrorField(code, opts), sanitizeErrorField(msg, opts)
+	return code, msg
 }
 
 // RedactStringWithOptions redacts sensitive values (and IPs when opts.RedactIPs

@@ -67,24 +67,20 @@ func (g *authGuard) csrfRetry(err error, seenGen uint64) (error, bool) {
 	return &authRetryError{cause: err, seenGen: seenGen}, true
 }
 
-// runPreExec snapshots the session generation, runs fn, and converts confirmed
-// pre-execution auth rejections into a guarded retry signal while attempts
-// remain.
-func (g *authGuard) runPreExec(fn func() error) error {
-	seenGen := g.sessionGen()
-	err := fn()
+// retryPreExec returns a guarded retry signal if err is a confirmed
+// pre-execution auth rejection and attempts remain; otherwise it returns err
+// unchanged. Callers pass the seenGen captured at the exact operation boundary.
+func (g *authGuard) retryPreExec(err error, seenGen uint64) error {
 	if retryErr, ok := g.authRetry(err, seenGen); ok {
 		return retryErr
 	}
 	return err
 }
 
-// runCSRFOnly snapshots the session generation, runs fn, and converts ONLY
-// confirmed HTTP 403 ErrCSRF rejections into a guarded retry signal while
-// attempts remain.
-func (g *authGuard) runCSRFOnly(fn func() error) error {
-	seenGen := g.sessionGen()
-	err := fn()
+// retryCSRFOnly returns a guarded retry signal ONLY if err is a confirmed
+// HTTP 403 ErrCSRF rejection and attempts remain; otherwise it returns err
+// unchanged. Callers pass the seenGen captured at the exact operation boundary.
+func (g *authGuard) retryCSRFOnly(err error, seenGen uint64) error {
 	if retryErr, ok := g.csrfRetry(err, seenGen); ok {
 		return retryErr
 	}

@@ -159,10 +159,9 @@ func (c *Client) ApplyNFSWithOptions(ctx context.Context, declared []DeclaredCli
 		if err := CheckNoIsolation(current, drives, res.Payload); err != nil {
 			return NFSPlanResult{}, err
 		}
-		if err := g.runPreExec(func() error {
-			return c.call(ctx, http.MethodPatch, nfsPath, res.Payload, nil)
-		}); err != nil {
-			return NFSPlanResult{}, err
+		seenGen := g.sessionGen()
+		if err := c.call(ctx, http.MethodPatch, nfsPath, res.Payload, nil); err != nil {
+			return NFSPlanResult{}, g.retryPreExec(err, seenGen)
 		}
 		return res, nil
 	})

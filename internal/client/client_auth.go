@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strings"
 )
 
 func (c *Client) currentSessionGen() uint64 {
@@ -24,7 +23,7 @@ func (c *Client) isPreExecCSRFRejection(err error) bool {
 	if !errors.As(err, &e) {
 		return false
 	}
-	return e.Status == http.StatusForbidden && strings.EqualFold(e.Code, "ErrCSRF")
+	return e.isExactCSRFRejection()
 }
 
 func (c *Client) isPreExecAuthRejection(err error) bool {
@@ -38,7 +37,7 @@ func (c *Client) isPreExecAuthRejection(err error) bool {
 	if e.Status == http.StatusUnauthorized {
 		return true
 	}
-	return e.Status == http.StatusForbidden && strings.EqualFold(e.Code, "ErrCSRF")
+	return e.isExactCSRFRejection()
 }
 
 // ensureSession ensures at least one session login has completed and returns

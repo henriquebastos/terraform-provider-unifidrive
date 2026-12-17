@@ -20,6 +20,7 @@ func sanitizeEncryptionError(err error, fallbackPath, defaultCode, safeMsg strin
 	status := 0
 	path := fallbackPath
 	code := defaultCode
+	csrfState := csrfRejectDenied
 	var ce *Error
 	if errors.As(err, &ce) {
 		if ce.Kind != "" {
@@ -30,8 +31,9 @@ func sanitizeEncryptionError(err error, fallbackPath, defaultCode, safeMsg strin
 			path = ce.Path
 		}
 		switch {
-		case strings.EqualFold(ce.Code, "ErrCSRF"):
+		case ce.isExactCSRFRejection():
 			code = "ErrCSRF"
+			csrfState = csrfRejectConfirmed
 		case ce.Code == "unauthorized" ||
 			ce.Code == "forbidden" ||
 			ce.Code == "not_found" ||
@@ -49,11 +51,12 @@ func sanitizeEncryptionError(err error, fallbackPath, defaultCode, safeMsg strin
 		code = "network"
 	}
 	return &Error{
-		Kind:    kind,
-		Status:  status,
-		Code:    code,
-		Path:    path,
-		Message: safeMsg,
+		Kind:       kind,
+		Status:     status,
+		Code:       code,
+		Path:       path,
+		Message:    safeMsg,
+		csrfReject: csrfState,
 	}
 }
 
