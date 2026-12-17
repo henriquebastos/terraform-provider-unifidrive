@@ -242,7 +242,7 @@ func TestIdentitiesServerErrorsSuppressPIIAndAvoidMisclassification(t *testing.T
 		t.Fatal(err)
 	}
 	userType := schemaResp.DataSourceSchemas["unifidrive_user"].Block.ValueType()
-	userObjT := userType.(tftypes.Object)
+	userObjT := mustType[tftypes.Object](t, userType)
 	mkUserCfg := func() *tfprotov6.DynamicValue {
 		vals := make(map[string]tftypes.Value, len(userObjT.AttributeTypes))
 		for k, at := range userObjT.AttributeTypes {

@@ -531,8 +531,8 @@ func checkCreateSnapshotPolicyBaseline(live client.SharedDriveSnapshotState, des
 		return nil
 	}
 	return fmt.Errorf(
-		"shared drive %q (%s) already has an enabled snapshot policy on the NAS (max_snapshots=%d, schedule_enabled=%t) that differs from this configuration. "+
-			"Import the existing policy first (`tofu import unifidrive_shared_drive_snapshot_policy.<name> %s`) and review the plan before applying.",
+		"shared drive %q (%s) already has an enabled snapshot policy on the NAS (max_snapshots=%d, schedule_enabled=%t) that differs from this configuration: "+
+			"import the existing policy first (`tofu import unifidrive_shared_drive_snapshot_policy.<name> %s`) and review the plan before applying",
 		live.DriveName, live.DriveID, live.Policy.MaxSnapshots, live.Policy.Schedule.Enable, live.DriveID,
 	)
 }

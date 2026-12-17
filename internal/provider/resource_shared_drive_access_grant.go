@@ -503,8 +503,8 @@ func checkCreateAccessGrantBaseline(live client.Drive, principalType, principalI
 		return nil
 	}
 	return fmt.Errorf(
-		"access grant for %s %q on shared drive %q (%s) already exists on the NAS with role %q (planned %q). "+
-			"Import the existing grant first (`tofu import unifidrive_shared_drive_access_grant.<name> %s`) instead of overwriting it via Create.",
+		"access grant for %s %q on shared drive %q (%s) already exists on the NAS with role %q (planned %q): "+
+			"import the existing grant first (`tofu import unifidrive_shared_drive_access_grant.<name> %s`) instead of overwriting it via Create",
 		principalType, principalID, live.Name, live.ID, liveRole, desiredRole, formatAccessGrantID(live.ID, principalType, principalID),
 	)
 }

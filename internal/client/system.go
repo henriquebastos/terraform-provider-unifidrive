@@ -290,7 +290,7 @@ func (c *Client) ProbeCapabilities(ctx context.Context) (Capabilities, error) {
 		}
 		call = &capCall{done: make(chan struct{})}
 		c.capInFlight = call
-		go c.runCapabilitiesProbe(call)
+		go c.runCapabilitiesProbe(call) //nolint:gosec // G118: single-flight probe intentionally uses a bounded detached context so canceling one caller never aborts concurrent waiters
 	}
 	c.capMu.Unlock()
 

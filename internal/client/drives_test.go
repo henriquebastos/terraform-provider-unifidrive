@@ -270,7 +270,7 @@ func TestCreateSharedDriveRejectsDegradedPoolAuthoritativeEmptyAndNonFallbackErr
 			switch r.URL.Path {
 			case "/api/auth/login":
 				if loginCalls.Add(1) == 1 {
-					http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "s1", Path: "/"})
+					http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "s1", Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 					w.Header().Set("X-CSRF-Token", "c1")
 					w.WriteHeader(http.StatusOK)
 					_, _ = io.WriteString(w, `{}`)
@@ -677,7 +677,7 @@ func TestCreateAmbiguousReconciliationFailurePreservesAmbiguousWrite(t *testing.
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/api/auth/login":
-			http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "s1", Path: "/"})
+			http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "s1", Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 			w.Header().Set("X-CSRF-Token", "c1")
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, `{}`)
@@ -740,7 +740,7 @@ func TestRenameGuardedAuthRetryRechecksDigest(t *testing.T) {
 		defer mu.Unlock()
 		switch {
 		case r.URL.Path == "/api/auth/login":
-			http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "s-fresh", Path: "/"})
+			http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "s-fresh", Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 			w.Header().Set("X-CSRF-Token", "c-fresh")
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, `{}`)
@@ -828,7 +828,7 @@ func TestCreateAndRenameRecheckBlacklistAcrossAuthRetry(t *testing.T) {
 			defer mu.Unlock()
 			switch {
 			case r.URL.Path == "/api/auth/login":
-				http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "tok", Path: "/"})
+				http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "tok", Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 				w.Header().Set("X-CSRF-Token", "csrf-1")
 				w.WriteHeader(http.StatusOK)
 			case r.URL.Path == "/proxy/drive/api/v1/drives":
@@ -892,7 +892,7 @@ func TestCreateAndRenameRecheckBlacklistAcrossAuthRetry(t *testing.T) {
 			defer mu.Unlock()
 			switch {
 			case r.URL.Path == "/api/auth/login":
-				http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "tok", Path: "/"})
+				http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "tok", Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 				w.Header().Set("X-CSRF-Token", "csrf-1")
 				w.WriteHeader(http.StatusOK)
 			case r.URL.Path == "/proxy/drive/api/v1/drives":
@@ -970,7 +970,7 @@ func TestCreateSharedDriveStrictStorageFallbackPredicate(t *testing.T) {
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/api/auth/login":
-				http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "tok", Path: "/"})
+				http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "tok", Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 				w.Header().Set("X-CSRF-Token", "csrf-1")
 				w.WriteHeader(http.StatusOK)
 			case "/proxy/drive/api/v1/drives":
@@ -1013,7 +1013,7 @@ func TestCreateSharedDriveStrictStorageFallbackPredicate(t *testing.T) {
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/api/auth/login":
-				http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "tok", Path: "/"})
+				http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "tok", Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 				w.Header().Set("X-CSRF-Token", "csrf-1")
 				w.WriteHeader(http.StatusOK)
 			case "/proxy/drive/api/v1/drives":

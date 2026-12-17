@@ -314,8 +314,6 @@ func (c *Client) ReconcileDriveAccessPolicy(
 				}
 				return DriveAccessState{}, err
 			}
-			expectedGroups = applyGroupChanges(expectedGroups, groupsUpsert, groupsRevoke)
-			expectedCurrentDigest = AccessPolicyDigest(driveID, expectedMembers, expectedGroups)
 		}
 
 		after, err := c.LookupSharedDriveByID(ctx, driveID, "")
@@ -1072,25 +1070,6 @@ func applyMemberRevokes(current []DriveMember, revokes []string) []DriveMember {
 		if !drop[m.ID] {
 			out = append(out, m)
 		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out
-}
-
-func applyGroupChanges(current, upserts []DriveGroup, revokes []string) []DriveGroup {
-	byID := make(map[string]string, len(current)+len(upserts))
-	for _, g := range current {
-		byID[g.ID] = g.Role
-	}
-	for _, g := range upserts {
-		byID[g.ID] = g.Role
-	}
-	for _, id := range revokes {
-		delete(byID, id)
-	}
-	out := make([]DriveGroup, 0, len(byID))
-	for id, role := range byID {
-		out = append(out, DriveGroup{ID: id, Role: role})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out

@@ -31,8 +31,8 @@ var (
 const (
 	envURL                = "UNIFIDRIVE_URL"
 	envUsername           = "UNIFIDRIVE_USERNAME"
-	envPassword           = "UNIFIDRIVE_PASSWORD"
-	envAPIKey             = "UNIFIDRIVE_API_KEY"
+	envPassword           = "UNIFIDRIVE_PASSWORD" //nolint:gosec // G101: environment variable name, not a credential
+	envAPIKey             = "UNIFIDRIVE_API_KEY"  //nolint:gosec // G101: environment variable name, not a credential
 	envCACertFile         = "UNIFIDRIVE_CA_CERT_FILE"
 	envCACertPEM          = "UNIFIDRIVE_CA_CERT_PEM"
 	envInsecureSkipVerify = "UNIFIDRIVE_INSECURE_SKIP_VERIFY"

@@ -302,7 +302,7 @@ data "unifidrive_shared_drive_access" "media" {
 		t.Fatalf("GetProviderSchema: %v", err)
 	}
 	dsType := schemaResp.DataSourceSchemas["unifidrive_shared_drive_access"].ValueType()
-	objT := dsType.(tftypes.Object)
+	objT := mustType[tftypes.Object](t, dsType)
 	cfgMap := make(map[string]tftypes.Value, len(objT.AttributeTypes))
 	for k, at := range objT.AttributeTypes {
 		cfgMap[k] = tftypes.NewValue(at, nil)
@@ -334,7 +334,7 @@ func TestSharedDriveUnknownOptionalNestedObjectsHandledCleanly(t *testing.T) {
 	srv := startNAS(t)
 	ps := configuredProtoServer(t, srv)
 	typ := protoSharedDriveType(t, ps)
-	objT := typ.(tftypes.Object)
+	objT := mustType[tftypes.Object](t, typ)
 
 	mkVal := func(name string, isConfig bool, unknownNested bool) tftypes.Value {
 		nestedVal := func(k string) tftypes.Value {
@@ -612,9 +612,9 @@ func TestAccessPolicySurgicalFixesStatePersistenceAndPartialUnknownGroups(t *tes
 			t.Fatalf("GetProviderSchema: %v", err)
 		}
 		polType := schemaResp.ResourceSchemas["unifidrive_shared_drive_access_policy"].ValueType()
-		objT := polType.(tftypes.Object)
-		memberElemType := objT.AttributeTypes["members"].(tftypes.Set).ElementType
-		groupElemType := objT.AttributeTypes["groups"].(tftypes.Set).ElementType
+		objT := mustType[tftypes.Object](t, polType)
+		memberElemType := mustType[tftypes.Set](t, objT.AttributeTypes["members"]).ElementType
+		groupElemType := mustType[tftypes.Set](t, objT.AttributeTypes["groups"]).ElementType
 
 		proposedVal := tftypes.NewValue(polType, map[string]tftypes.Value{
 			"id":                        tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
@@ -696,8 +696,8 @@ func TestAccessPolicySurgicalFixesStatePersistenceAndPartialUnknownGroups(t *tes
 			t.Fatalf("GetProviderSchema: %v", err)
 		}
 		polType := schemaResp.ResourceSchemas["unifidrive_shared_drive_access_policy"].ValueType()
-		objT := polType.(tftypes.Object)
-		memberElemType := objT.AttributeTypes["members"].(tftypes.Set).ElementType
+		objT := mustType[tftypes.Object](t, polType)
+		memberElemType := mustType[tftypes.Set](t, objT.AttributeTypes["members"]).ElementType
 
 		plannedVal := tftypes.NewValue(polType, map[string]tftypes.Value{
 			"id":                        tftypes.NewValue(tftypes.String, tftypes.UnknownValue),

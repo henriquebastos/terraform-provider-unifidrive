@@ -17,7 +17,7 @@ const (
 	// DefaultPassword is the default local session password accepted by Server.
 	DefaultPassword = "test-secret"
 	// DefaultAPIKey is the default X-API-KEY accepted on supported read-only endpoints.
-	DefaultAPIKey = "test-api-key-valid"
+	DefaultAPIKey = "test-api-key-valid" //nolint:gosec // G101: mock test server default fixture
 )
 
 // DriveMember mirrors one direct user RBAC entry on a shared drive.
@@ -408,7 +408,7 @@ type DriveSystemInfo struct {
 
 // DefaultPoolEncryptionPassword is the default pool encryption password
 // accepted by POST /v1/encryption/storage/pools/pool-1/auth.
-const DefaultPoolEncryptionPassword = "pool-enc-secret"
+const DefaultPoolEncryptionPassword = "pool-enc-secret" //nolint:gosec // G101: mock test server default fixture
 
 // RecordedRequest captures metadata about each HTTP request handled by Server.
 type RecordedRequest struct {

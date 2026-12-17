@@ -693,7 +693,7 @@ func TestSharedDriveLiveBlacklistCreateAndRename(t *testing.T) {
 		ps := configuredProtoServer(t, srv)
 		typ := protoSharedDriveType(t, ps)
 
-		objT := typ.(tftypes.Object)
+		objT := mustType[tftypes.Object](t, typ)
 		nullPrior := mustDynamicValue(t, typ, tftypes.NewValue(typ, nil))
 		cfgVal := tftypes.NewValue(typ, map[string]tftypes.Value{
 			"id":                       tftypes.NewValue(tftypes.String, nil),

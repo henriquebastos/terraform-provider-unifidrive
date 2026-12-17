@@ -604,10 +604,10 @@ func (s *Server) handleV1Locked(w http.ResponseWriter, r *http.Request, path str
 		s.handlePatchNFSLocked(w, r)
 
 	case path == "/file-sharing/info" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]any{"enabled": s.services.FileSharingInfoEnabled})
+		writeJSON(w, map[string]any{"enabled": s.services.FileSharingInfoEnabled})
 
 	case path == "/file-sharing/settings" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]any{
+		writeJSON(w, map[string]any{
 			"enabled":                           s.services.FileSharingEnabled,
 			"nonAdminPersonalDriveGuestUploads": s.services.FileSharingNonAdminGuestUploads,
 		})
@@ -617,14 +617,14 @@ func (s *Server) handleV1Locked(w http.ResponseWriter, r *http.Request, path str
 		if links == nil {
 			links = []FileSharingLink{}
 		}
-		writeCollectionEnvelope(w, http.StatusOK, links, 0, 0, len(links))
+		writeCollectionEnvelope(w, links, 0, len(links))
 
 	case path == "/groups" && r.Method == http.MethodGet:
 		groups := s.driveGroups
 		if groups == nil {
 			groups = []DriveGroupInventory{}
 		}
-		writeCollectionEnvelope(w, http.StatusOK, groups, 0, 0, len(groups))
+		writeCollectionEnvelope(w, groups, 0, len(groups))
 
 	case strings.HasPrefix(path, "/encryption/storage/pools/") && strings.HasSuffix(path, "/auth") && r.Method == http.MethodPost:
 		poolID := strings.TrimSuffix(strings.TrimPrefix(path, "/encryption/storage/pools/"), "/auth")
@@ -663,7 +663,7 @@ func (s *Server) handleV2Locked(w http.ResponseWriter, r *http.Request, path str
 		_ = json.NewEncoder(w).Encode(s.storage)
 
 	case path == "/drives" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]any{
+		writeJSON(w, map[string]any{
 			"drives": s.driveListViewLocked(hasExpandToken(r.URL.Query().Get("expand"), "groups")),
 		})
 
@@ -679,7 +679,7 @@ func (s *Server) handleV2Locked(w http.ResponseWriter, r *http.Request, path str
 		s.handleV2DriveByIDLocked(w, strings.TrimPrefix(path, "/drives/"))
 
 	case path == "/acl/settings" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]any{
+		writeJSON(w, map[string]any{
 			"defaultOn": s.services.ACLDefaultOn,
 			"enable":    s.services.ACLEnabled,
 		})

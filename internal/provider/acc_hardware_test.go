@@ -402,7 +402,7 @@ func newHardwareSessionClientFromEnv(t *testing.T) *client.Client {
 		cfg.Timeout = time.Duration(n) * time.Second
 	}
 	if caFile := os.Getenv(envCACertFile); caFile != "" {
-		pemBytes, err := os.ReadFile(caFile)
+		pemBytes, err := os.ReadFile(caFile) //nolint:gosec // G703: hardware acceptance test reads operator-supplied CA file path
 		if err != nil {
 			t.Fatalf("read %s: %v", envCACertFile, err)
 		}

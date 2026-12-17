@@ -23,11 +23,11 @@ func TestRunProbeSessionReadOnlyAndRedaction(t *testing.T) {
 	// Inject realistic candidate endpoints with sensitive data, 500 error, and non-JSON HTML 404.
 	const (
 		secretPass     = "super-secret-pass-98765"
-		secretJWT      = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+		secretJWT      = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c" //nolint:gosec // G101: synthetic redaction test fixture
 		secretEmail    = "alice@private.example.com"
-		secretMAC      = "aa:bb:cc:dd:ee:ff"
+		secretMAC      = "aa:bb:cc:dd:ee:ff" //nolint:gosec // G101: synthetic redaction test fixture
 		secretSerial   = "SN-UNAS-987654321"
-		secretRecovery = "RECOV-KEY-ABCDEF123456"
+		secretRecovery = "RECOV-KEY-ABCDEF123456" //nolint:gosec // G101: synthetic redaction test fixture
 		secretAPIKey   = "ak_live_1234567890abcdef1234567890abcdef1234567890abcdef"
 	)
 	srv.InjectRawBody("/proxy/drive/api/v1/users", http.StatusOK, `{
@@ -144,13 +144,22 @@ func TestRunProbeSessionReadOnlyAndRedaction(t *testing.T) {
 		"192.0.2.10",
 		srv.URL(),
 	}
+	outRoot, err := os.OpenRoot(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = outRoot.Close() }()
 	var scanned int
 	err = filepath.WalkDir(outDir, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil || d.IsDir() {
 			return walkErr
 		}
 		scanned++
-		data, readErr := os.ReadFile(path)
+		rel, relErr := filepath.Rel(outDir, path)
+		if relErr != nil {
+			return relErr
+		}
+		data, readErr := outRoot.ReadFile(rel)
 		if readErr != nil {
 			return readErr
 		}
@@ -413,7 +422,7 @@ func TestRunProbeSupportedClassificationSummaryRedactionAndPermissions(t *testin
 	}
 	// Pre-create probe-summary.json with looser 0644 mode to confirm atomic rename enforces 0600.
 	summaryPath := filepath.Join(outDir, "probe-summary.json")
-	if err := os.WriteFile(summaryPath, []byte("{}"), 0o644); err != nil {
+	if err := os.WriteFile(summaryPath, []byte("{}"), 0o644); err != nil { //nolint:gosec // G306: intentionally creates looser permissions to verify probe tightens file mode to 0600
 		t.Fatal(err)
 	}
 

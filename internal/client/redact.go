@@ -254,10 +254,6 @@ func RedactJSONWithOptions(raw []byte, opts RedactOptions) ([]byte, error) {
 	return json.MarshalIndent(cleaned, "", "  ")
 }
 
-func redactValue(key string, v any, opts RedactOptions) any {
-	return redactValueWithParent("", key, v, opts)
-}
-
 func redactValueWithParent(parentKey, key string, v any, opts RedactOptions) any {
 	if key != "" {
 		if isSensitiveKey(key) || isSensitiveChildKey(parentKey, key) {

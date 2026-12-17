@@ -428,7 +428,7 @@ func TestLoginResponseValidation(t *testing.T) {
 
 	// Login response exceeding 1 MiB must fail with KindContractDrift.
 	hugeLoginSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "sess", Path: "/"})
+		http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "sess", Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		w.Header().Set("X-CSRF-Token", "csrf-1")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(make([]byte, (1<<20)+128))

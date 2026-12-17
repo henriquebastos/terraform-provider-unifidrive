@@ -491,7 +491,7 @@ func isNilInterface(v any) bool {
 		return true
 	}
 	rv := reflect.ValueOf(v)
-	return rv.Kind() == reflect.Ptr && rv.IsNil()
+	return rv.Kind() == reflect.Pointer && rv.IsNil()
 }
 
 func isValidDigest(s string) bool {
@@ -505,7 +505,7 @@ func isValidDigest(s string) bool {
 	}
 	for i := 0; i < len(hexPart); i++ {
 		c := hexPart[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}

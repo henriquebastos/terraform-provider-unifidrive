@@ -205,7 +205,7 @@ func (s *Server) handleListSharedDrivesLocked(w http.ResponseWriter) {
 		}
 		items = append(items, s.sharedDriveViewLocked(d))
 	}
-	writeCollectionEnvelope(w, http.StatusOK, items, 0, 0, len(items))
+	writeCollectionEnvelope(w, items, 0, len(items))
 }
 
 func (s *Server) sharedDriveViewLocked(d Drive) map[string]any {
@@ -532,7 +532,7 @@ func (s *Server) handleListSharedSnapshotsLocked(w http.ResponseWriter, driveNam
 			} else {
 				recs = []SnapshotRecord{}
 			}
-			writeCollectionEnvelope(w, http.StatusOK, recs, 256, 0, len(recs))
+			writeCollectionEnvelope(w, recs, 256, len(recs))
 			return
 		}
 	}
@@ -750,21 +750,21 @@ func (s *Server) handleSharedBatchOperationLocked(w http.ResponseWriter, r *http
 	writeEnvelope(w, http.StatusOK, nil, nil)
 }
 
-func writeCollectionEnvelope(w http.ResponseWriter, status int, data any, limit, offset, total int) {
+func writeCollectionEnvelope(w http.ResponseWriter, data any, limit, total int) {
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
+	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"type":   "collection",
 		"data":   data,
 		"err":    nil,
 		"limit":  limit,
-		"offset": offset,
+		"offset": 0,
 		"total":  total,
 	})
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
+func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
+	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(v)
 }

@@ -83,7 +83,7 @@ func (p *unifiDriveProvider) Schema(_ context.Context, _ provider.SchemaRequest,
 		descURL      = "Base URL of the NAS, for example `https://192.0.2.10`. Must use HTTPS and specify an origin only. Can also be set with the `UNIFIDRIVE_URL` environment variable."
 		descUsername = "Local UniFi OS account used to log in. Use a dedicated account that is an administrator of the Drive application only, without MFA. Mutually exclusive with `api_key`. Can also be set with the `UNIFIDRIVE_USERNAME` environment variable."
 		descPassword = "Password of the account. Prefer the `UNIFIDRIVE_PASSWORD` environment variable over writing it in a `.tf` file. Mutually exclusive with `api_key`."
-		descAPIKey   = "UniFi OS API key (`X-API-KEY`) for read-only v2 endpoints that accept it. Mutually exclusive with `username` and `password`. Drive v1 endpoints require a local session and fail explicitly with an unsupported-auth diagnostic when using `api_key`. Can also be set with the `UNIFIDRIVE_API_KEY` environment variable."
+		descAPIKey   = "UniFi OS API key (`X-API-KEY`) for read-only v2 endpoints that accept it. Mutually exclusive with `username` and `password`. Drive v1 endpoints require a local session and fail explicitly with an unsupported-auth diagnostic when using `api_key`. Can also be set with the `UNIFIDRIVE_API_KEY` environment variable." //nolint:gosec // G101: schema documentation string, not a credential
 		descCAFile   = "Path to a PEM file with the certificate authority that signs the NAS certificate. Mutually exclusive with `ca_cert_pem`. Defaults to the system trust store. Can also be set with the `UNIFIDRIVE_CA_CERT_FILE` environment variable."
 		descCAPEM    = "Inline PEM-encoded certificate authority bundle that signs the NAS certificate. Mutually exclusive with `ca_cert_file`. Defaults to the system trust store. Can also be set with the `UNIFIDRIVE_CA_CERT_PEM` environment variable."
 		descInsecure = "Skip verification of the NAS TLS certificate. Not recommended: prefer `ca_cert_file` or `ca_cert_pem`. Emits a warning when enabled. Can also be set with the `UNIFIDRIVE_INSECURE_SKIP_VERIFY` environment variable (`true` or `1`). Defaults to `false`."
@@ -146,22 +146,22 @@ func (p *unifiDriveProvider) Schema(_ context.Context, _ provider.SchemaRequest,
 	}
 }
 
-// resolveStringAttr returns (known, value) for an optional string attribute
+// resolveStringAttr returns the resolved value for an optional string attribute
 // with environment fallback. Unknown HCL values are never substituted with env.
-func resolveStringAttr(v types.String, env string) (known bool, val string) {
+func resolveStringAttr(v types.String, env string) string {
 	if v.IsUnknown() {
-		return false, ""
+		return ""
 	}
 	if !v.IsNull() && v.ValueString() != "" {
-		return true, v.ValueString()
+		return v.ValueString()
 	}
-	return true, os.Getenv(env)
+	return os.Getenv(env)
 }
 
 func validateProviderConflicts(m providerModel, diags *diag.Diagnostics) {
-	_, username := resolveStringAttr(m.Username, envUsername)
-	_, password := resolveStringAttr(m.Password, envPassword)
-	_, apiKey := resolveStringAttr(m.APIKey, envAPIKey)
+	username := resolveStringAttr(m.Username, envUsername)
+	password := resolveStringAttr(m.Password, envPassword)
+	apiKey := resolveStringAttr(m.APIKey, envAPIKey)
 	if (username != "" || password != "") && apiKey != "" {
 		diags.AddError(
 			"Conflicting authentication configuration",
@@ -169,8 +169,8 @@ func validateProviderConflicts(m providerModel, diags *diag.Diagnostics) {
 		)
 	}
 
-	_, caFile := resolveStringAttr(m.CACertFile, envCACertFile)
-	_, caPEM := resolveStringAttr(m.CACertPEM, envCACertPEM)
+	caFile := resolveStringAttr(m.CACertFile, envCACertFile)
+	caPEM := resolveStringAttr(m.CACertPEM, envCACertPEM)
 	if caFile != "" && caPEM != "" {
 		diags.AddError(
 			"Conflicting CA certificate configuration",
@@ -256,12 +256,12 @@ func (p *unifiDriveProvider) Configure(ctx context.Context, req provider.Configu
 		return
 	}
 
-	_, baseURL := resolveStringAttr(m.URL, envURL)
-	_, username := resolveStringAttr(m.Username, envUsername)
-	_, password := resolveStringAttr(m.Password, envPassword)
-	_, apiKey := resolveStringAttr(m.APIKey, envAPIKey)
-	_, caFile := resolveStringAttr(m.CACertFile, envCACertFile)
-	_, caPEM := resolveStringAttr(m.CACertPEM, envCACertPEM)
+	baseURL := resolveStringAttr(m.URL, envURL)
+	username := resolveStringAttr(m.Username, envUsername)
+	password := resolveStringAttr(m.Password, envPassword)
+	apiKey := resolveStringAttr(m.APIKey, envAPIKey)
+	caFile := resolveStringAttr(m.CACertFile, envCACertFile)
+	caPEM := resolveStringAttr(m.CACertPEM, envCACertPEM)
 
 	secrets := collectSecrets(password, apiKey, caPEM)
 

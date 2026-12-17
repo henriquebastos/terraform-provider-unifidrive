@@ -117,7 +117,7 @@ func shouldStripCLIEnv(kv string) bool {
 
 func (h *cliHarness) run(args ...string) (string, int) {
 	h.t.Helper()
-	cmd := exec.Command(h.cliBin, args...)
+	cmd := exec.Command(h.cliBin, args...) //nolint:gosec // G204: E2E test harness executes configured tofu/terraform binary
 	cmd.Dir = h.workDir
 	var env []string
 	for _, kv := range os.Environ() {

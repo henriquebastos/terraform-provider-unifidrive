@@ -305,7 +305,7 @@ func TestStrictValidationAllowListsAndIsolation(t *testing.T) {
 func TestFaultInjectionHooks(t *testing.T) {
 	srv := testnas.New(t)
 	c := newTLSClient(t, srv.CAPEM())
-	status, csrf := loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
+	status, _ := loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
 	if status != http.StatusOK {
 		t.Fatalf("login failed: %d", status)
 	}
@@ -321,7 +321,7 @@ func TestFaultInjectionHooks(t *testing.T) {
 		t.Fatalf("expected 401 after ExpireSession, got %d", resp.StatusCode)
 	}
 	// Re-login succeeds cleanly.
-	status, csrf = loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
+	status, csrf := loginSession(t, c, srv.URL(), testnas.DefaultUsername, testnas.DefaultPassword)
 	if status != http.StatusOK {
 		t.Fatalf("re-login failed: %d", status)
 	}
@@ -1195,18 +1195,28 @@ func TestDrive464WireShapesMatchSessionGoldenFixtures(t *testing.T) {
 	gV1Shared := readJSONMap(filepath.Join("extra", "v1_shared.json"))
 	sV1Shared := getJSONMap("/proxy/drive/api/v1/shared")
 	assertSameKeys("v1/shared envelope", sV1Shared, gV1Shared)
-	gSharedItem := gV1Shared["data"].([]any)[0].(map[string]any)
-	sSharedItem := sV1Shared["data"].([]any)[0].(map[string]any)
+	gSharedItem := mustType[map[string]any](t, mustType[[]any](t, gV1Shared["data"])[0])
+	sSharedItem := mustType[map[string]any](t, mustType[[]any](t, sV1Shared["data"])[0])
 	assertSameKeys("v1/shared item", sSharedItem, gSharedItem)
-	assertSameKeys("v1/shared snapshot summary", sSharedItem["snapshot"].(map[string]any), gSharedItem["snapshot"].(map[string]any))
+	assertSameKeys("v1/shared snapshot summary", mustType[map[string]any](t, sSharedItem["snapshot"]), mustType[map[string]any](t, gSharedItem["snapshot"]))
 
 	// 6. GET /v1/systems/snapshot shared entry (MUST include lockedCount!).
 	gSysSnap := readJSONMap(filepath.Join("fixtures", "v1_systems_snapshot.json"))
 	sSysSnap := getJSONMap("/proxy/drive/api/v1/systems/snapshot")
 	assertSameKeys("v1/systems/snapshot envelope", sSysSnap, gSysSnap)
-	gSnapEntry := gSysSnap["data"].(map[string]any)["shared"].([]any)[0].(map[string]any)
-	sSnapEntry := sSysSnap["data"].(map[string]any)["shared"].([]any)[0].(map[string]any)
+	gSnapEntry := mustType[map[string]any](t, mustType[[]any](t, mustType[map[string]any](t, gSysSnap["data"])["shared"])[0])
+	sSnapEntry := mustType[map[string]any](t, mustType[[]any](t, mustType[map[string]any](t, sSysSnap["data"])["shared"])[0])
 	assertSameKeys("v1/systems/snapshot shared entry", sSnapEntry, gSnapEntry)
+}
+
+func mustType[T any](t *testing.T, v any) T {
+	t.Helper()
+	got, ok := v.(T)
+	if !ok {
+		var zero T
+		t.Fatalf("unexpected type %T, want %T", v, zero)
+	}
+	return got
 }
 
 func findSharedItem(t *testing.T, raw any) map[string]any {

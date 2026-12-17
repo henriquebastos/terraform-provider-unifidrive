@@ -669,8 +669,8 @@ func checkCreateAccessPolicyBaseline(live client.SharedDriveAccessAnalysis, desi
 		return nil
 	}
 	return fmt.Errorf(
-		"shared drive %q (%s) already has %d direct user grant(s) and %d direct group grant(s) on the NAS that differ from this configuration. "+
-			"To prevent silently overwriting or revoking existing permissions, import the existing policy first (`tofu import unifidrive_shared_drive_access_policy.<name> %s`) and review the plan before applying.",
+		"shared drive %q (%s) already has %d direct user grant(s) and %d direct group grant(s) on the NAS that differ from this configuration: "+
+			"to prevent silently overwriting or revoking existing permissions, import the existing policy first (`tofu import unifidrive_shared_drive_access_policy.<name> %s`) and review the plan before applying",
 		live.DriveName, live.DriveID, len(live.DirectUsers), len(live.DirectGroups), live.DriveID,
 	)
 }

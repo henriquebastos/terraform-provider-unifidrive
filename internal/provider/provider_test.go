@@ -498,7 +498,7 @@ func TestProviderValidateConfigMixedEnvAndUnknowns(t *testing.T) {
 	}
 
 	const (
-		secretKeyMarker  = "SECRET_API_KEY_MARKER_99"
+		secretKeyMarker  = "SECRET_API_KEY_MARKER_99" //nolint:gosec // G101: synthetic redaction test marker
 		secretPassMarker = "SECRET_PASS_MARKER_88"
 		secretPEMMarker  = "-----BEGIN CERTIFICATE-----\nPEM_MARKER_BODY_77\n-----END CERTIFICATE-----"
 		secretPathMarker = "/private/secret/env/unifi-ca-77.pem"

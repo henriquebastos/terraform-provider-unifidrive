@@ -388,10 +388,11 @@ func TestNFSRemovedExportWarning(t *testing.T) {
 	srv := startNAS(t)
 	ps := configuredProtoServer(t, srv)
 	typ := protoNFSClientsType(t, ps)
-	objT := typ.(tftypes.Object)
-	setT := objT.AttributeTypes["clients"].(tftypes.Set)
-	elemT := setT.ElementType.(tftypes.Object)
-	nullAllow := tftypes.NewValue(objT.AttributeTypes["allow_client_removal"].(tftypes.Set), nil)
+	objT := mustType[tftypes.Object](t, typ)
+	setT := mustType[tftypes.Set](t, objT.AttributeTypes["clients"])
+	elemT := mustType[tftypes.Object](t, setT.ElementType)
+	allowSetT := mustType[tftypes.Set](t, objT.AttributeTypes["allow_client_removal"])
+	nullAllow := tftypes.NewValue(allowSetT, nil)
 
 	priorVal := protoNFSClientsVal(typ, protoKnownNFSClientsSet(t, typ, "rw"), nullAllow)
 	// Drop d-backups from 192.0.2.10.

@@ -1,0 +1,12 @@
+# Synthetic redaction-test fixtures (RFC 7519 example JWT and placeholder
+# sentinel strings used solely to assert that redaction strips them).
+f2d17c02720482c28e1afaaa0f74a9410ecf8b16:internal/client/redact_test.go:jwt:40
+f2d17c02720482c28e1afaaa0f74a9410ecf8b16:internal/client/redact_test.go:jwt:72
+f2d17c02720482c28e1afaaa0f74a9410ecf8b16:internal/client/redact_test.go:jwt:95
+f2d17c02720482c28e1afaaa0f74a9410ecf8b16:internal/client/redact_test.go:generic-api-key:87
+f2d17c02720482c28e1afaaa0f74a9410ecf8b16:internal/client/redact_test.go:generic-api-key:88
+f2d17c02720482c28e1afaaa0f74a9410ecf8b16:internal/client/redact_test.go:generic-api-key:110
+f2d17c02720482c28e1afaaa0f74a9410ecf8b16:cmd/unifidrive-probe/probe_test.go:jwt:26
+f2d17c02720482c28e1afaaa0f74a9410ecf8b16:cmd/unifidrive-probe/probe_test.go:generic-api-key:29
+f2d17c02720482c28e1afaaa0f74a9410ecf8b16:cmd/unifidrive-probe/probe_test.go:generic-api-key:30
+f2d17c02720482c28e1afaaa0f74a9410ecf8b16:cmd/unifidrive-probe/probe_test.go:generic-api-key:31

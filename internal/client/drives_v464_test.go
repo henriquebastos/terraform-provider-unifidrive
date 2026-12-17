@@ -351,7 +351,7 @@ func TestPartialCollectionAndNegativeUsageFailClosed(t *testing.T) {
 
 func TestEncryptionErrorsNeverLeakCredentialsAcrossStatuses(t *testing.T) {
 	const (
-		secretPass  = "pool-pw-echo-98765"
+		secretPass  = "pool-pw-echo-98765" //nolint:gosec // G101: synthetic redaction test fixture
 		shortBearer = "tok999"
 	)
 	for _, status := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError} {
@@ -531,7 +531,7 @@ func TestCreateAndUpdateConvergenceChecksEncryptionAndGrants(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.URL.Path == "/api/auth/login":
-			http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "sess-1", Path: "/"})
+			http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "sess-1", Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 			w.Header().Set("X-CSRF-Token", "csrf-1")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"username":"terraform"}`))

@@ -123,8 +123,21 @@ func diagHasErrorContaining(diags []*tfprotov6.Diagnostic, substr string) bool {
 	return false
 }
 
+func mustType[T any](t *testing.T, v any) T {
+	t.Helper()
+	got, ok := v.(T)
+	if !ok {
+		var zero T
+		t.Fatalf("unexpected type %T, want %T", v, zero)
+	}
+	return got
+}
+
 func protoSharedDriveVal(typ tftypes.Type, id, name string, allowRename bool) tftypes.Value {
-	objT := typ.(tftypes.Object)
+	objT, ok := typ.(tftypes.Object)
+	if !ok {
+		panic("protoSharedDriveVal: expected tftypes.Object")
+	}
 	return tftypes.NewValue(typ, map[string]tftypes.Value{
 		"id":                       tftypes.NewValue(tftypes.String, id),
 		"name":                     tftypes.NewValue(tftypes.String, name),
@@ -161,9 +174,9 @@ func protoNFSClientsVal(typ tftypes.Type, clientsVal tftypes.Value, allowRemoval
 
 func protoKnownNFSClientsSet(t *testing.T, nfsType tftypes.Type, c20Perm string) tftypes.Value {
 	t.Helper()
-	objT := nfsType.(tftypes.Object)
-	setT := objT.AttributeTypes["clients"].(tftypes.Set)
-	elemT := setT.ElementType.(tftypes.Object)
+	objT := mustType[tftypes.Object](t, nfsType)
+	setT := mustType[tftypes.Set](t, objT.AttributeTypes["clients"])
+	elemT := mustType[tftypes.Object](t, setT.ElementType)
 	return tftypes.NewValue(setT, []tftypes.Value{
 		tftypes.NewValue(elemT, map[string]tftypes.Value{
 			"client": tftypes.NewValue(tftypes.String, "192.0.2.10"),
@@ -401,10 +414,10 @@ func TestProtocolNFSUnknownInputsPreserveDigestAndAvoidConversionError(t *testin
 	srv := startNAS(t)
 	ps := configuredProtoServer(t, srv)
 	typ := protoNFSClientsType(t, ps)
-	objT := typ.(tftypes.Object)
-	setT := objT.AttributeTypes["clients"].(tftypes.Set)
-	elemT := setT.ElementType.(tftypes.Object)
-	allowSetT := objT.AttributeTypes["allow_client_removal"].(tftypes.Set)
+	objT := mustType[tftypes.Object](t, typ)
+	setT := mustType[tftypes.Set](t, objT.AttributeTypes["clients"])
+	elemT := mustType[tftypes.Object](t, setT.ElementType)
+	allowSetT := mustType[tftypes.Set](t, objT.AttributeTypes["allow_client_removal"])
 	nullAllow := tftypes.NewValue(allowSetT, nil)
 
 	priorVal := protoNFSClientsVal(typ, protoKnownNFSClientsSet(t, typ, "rw"), nullAllow)
@@ -562,8 +575,9 @@ func TestProtocolConfiguredSecretScrubbedFromNASErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	dsType := schemaResp.DataSourceSchemas["unifidrive_drives"].Block.ValueType()
+	dsObjT := mustType[tftypes.Object](t, dsType)
 	cfgVal := tftypes.NewValue(dsType, map[string]tftypes.Value{
-		"drives": tftypes.NewValue(dsType.(tftypes.Object).AttributeTypes["drives"], nil),
+		"drives": tftypes.NewValue(dsObjT.AttributeTypes["drives"], nil),
 	})
 	resp, err := ps.ReadDataSource(ctx, &tfprotov6.ReadDataSourceRequest{
 		TypeName: "unifidrive_drives",
