@@ -8,57 +8,42 @@ description: |-
 # Capability Matrix
 
 UniFi Drive's API is private and undocumented. This provider follows a
-**contract-first** policy: capabilities are classified by direct observation
-rather than guesswork, and unverified write endpoints are intentionally not
-exposed as Terraform resources.
+**contract-first** policy: capabilities are classified by direct observation on
+real hardware (**UNAS Pro** running **UniFi OS 6.0.20** and **Drive 4.6.4**) and
+Drive 4.6.4 web application contract audits, rather than guesswork. Unsafe or
+unverified write operations remain intentionally blocked.
 
 ## Verification Levels
 
 | Label (`verification_basis`) | Meaning |
 |---|---|
-| **Hardware-Verified (`hardware_verified`)** | Directly captured in committed anonymized fixtures (`testdata/fixtures/unas-pro-6.0.20-drive-4.6.4/api-key/`) against a real **UNAS Pro** running **UniFi OS 6.0.20** and **Drive 4.6.4** under `X-API-Key` (either HTTP 200 JSON or a confirmed auth rejection). |
-| **Inferred (`inferred`)** | Not directly called during the zero-write hardware probe (for example, `POST /v1/shared` and `PATCH /v1/shared/<name>` under `X-API-Key`), but inferred from confirmed Drive `v1` GET rejections (`v1/drives` HTTP 500, `v1/nfs` HTTP 403) and upstream Drive 4.6.4 contracts. |
-| **Simulated (`simulated`)** | Exercised continuously against the stateful HTTPS simulator (`internal/testnas`) modeled on Drive 4.6.4 contracts. No live local MFA-less session hardware capture is committed yet. |
-| **Unverified (`unverified`)** | Either absent (HTTP 404), rejected under `X-API-Key` without a captured session payload, or write semantics have not been verified on hardware. Not exposed as managed resources. |
+| **Hardware-Verified (`hardware_verified`)** | Directly captured in committed anonymized fixtures (`testdata/fixtures/unas-pro-6.0.20-drive-4.6.4/api-key/` and `testdata/fixtures/unas-pro-6.0.20-drive-4.6.4/session/`) against a real **UNAS Pro** running **UniFi OS 6.0.20** and **Drive 4.6.4** (either HTTP 200 JSON or a confirmed auth rejection). |
+| **Inferred (`inferred`)** | Not directly invoked during zero-write hardware probes (for example, `POST`/`PATCH /v1/shared` under `X-API-Key`), but inferred from confirmed Drive `v1` GET rejections (`v1/drives` HTTP 500, `v1/nfs` HTTP 403). |
+| **Simulated (`simulated`)** | Read endpoints are hardware-verified in committed Drive 4.6.4 session fixtures; write endpoints are audited from Drive 4.6.4 contracts and exercised continuously against the stateful HTTPS simulator (`internal/testnas`) plus OpenTofu CLI E2E tests (and opt-in disposable hardware acceptance tests `TestAccHardwareDisposableV1`). |
+| **Unverified (`unverified`)** | Absent on Drive 4.6.4 or write semantics are unsafe/unverified; intentionally not exposed as managed resources. |
 
 ## Domain Matrix
 
 | Domain | Terraform Surface | `api_key` Mode (`verification_basis`) | Local `session` Mode (`verification_basis`) | Notes & Scope Limits |
 |---|---|---|---|---|
-| **System & Capabilities** (`system_info`) | `data.unifidrive_system` | **Read-Only** (`hardware_verified`) | **Read-Only** (`simulated`) | `GET /proxy/drive/api/v2/systems/device-info` captured in the 16-route API-key probe (`v2_device_info.json`). Optional `GET /api/system` (`os_device_state`) was checked separately outside the 16-route probe capture and degrades to `null` if unavailable. |
-| **Storage Pools & Disks** (`storage_pools`) | `data.unifidrive_storage_pools` | **Read-Only** (`hardware_verified`) | **Read-Only** (`simulated`) | `GET /proxy/drive/api/v2/storage` captured in `v2_storage.json`, proving separate `configLevel` (`raid5`) vs `currentLevel` (`raid1`) and 7 drive bays including empty bays. |
-| **Users & Groups** (`identities`) | `data.unifidrive_identities`, `data.unifidrive_user`, `data.unifidrive_group` | **Read-Only** (`hardware_verified`) | **Read-Only** (`simulated`) | `GET /proxy/users/api/v2/users` (`v2_unifi_users.json`) captured a populated owner record; `GET /proxy/users/api/v2/user_groups` (`v2_unifi_user_groups.json`) returned an empty `data: []` array on the test console, so the group envelope is hardware-verified while populated group member fields are simulated/inferred. |
-| **Reserved Share Names** (`blacklist`) | Plan/apply guard in `resource.unifidrive_shared_drive` | **Read-Only** (`hardware_verified`) | **Read-Only** (`simulated`) | `GET /proxy/drive/api/v1/blacklist` captured returning HTTP 200 under `X-API-Key` (`v1_blacklist.json`); session-mode behavior is simulated. |
-| **Drive Inventory** (`drives`) | `data.unifidrive_drives` | Unavailable (`requires_session_auth`, `hardware_verified`) | **Read-Only** (`simulated`) | `X-API-Key` rejection directly captured (`v1_drives.json`: HTTP 500 `ErrInternalServerError`). Local session reads are simulated. |
-| **Shared Drives** (`shared_drives`) | `resource.unifidrive_shared_drive` | Unavailable (`requires_session_auth`, `inferred`) | **Manageable** (`simulated`) | Zero-write probe never issued `POST`/`PATCH /v1/shared` under `X-API-Key` (session requirement is inferred from Drive `v1` GET rejections). Session create/read/guarded-rename are simulated; delete is intentionally detach-only. |
-| **NFS Clients** (`nfs`) | `data.unifidrive_nfs_clients`, `resource.unifidrive_nfs_clients` | Unavailable (`requires_session_auth`, `hardware_verified`) | **Manageable** (`simulated`) | `X-API-Key` rejection directly captured (`v1_nfs_advanced_settings.json`: HTTP 403 `invalid auth user ID`). Session read/PATCH are simulated; `noRootSquash` is never enabled. |
-| **SMB & Time Machine** (`smb`) | None | Unavailable (`requires_session_auth`, `unverified`) | **Unverified** (`unverified`) | Route `/proxy/drive/api/v1/services/smb/advanced-settings` returned HTTP 403 `invalid auth user ID` under `X-API-Key` (confirming route existence); payload and write contracts remain unverified until a local session checkpoint is run. |
-| **Snapshots** (`snapshots`) | None | Unavailable (`requires_session_auth`, `unverified`) | **Unverified** (`unverified`) | Route `/proxy/drive/api/v1/systems/snapshot` returned HTTP 403 `invalid auth user ID` under `X-API-Key`; policy read/write contracts remain unverified until a local session checkpoint is run. |
-| **Access Control (ACLs)** (`access_control`) | None | Unavailable (`requires_session_auth`, `unverified`) | **Unverified** (`unverified`) | Drive `v1` `/v1/users` and `/v1/groups` returned HTTP 403 under `X-API-Key`; per-share ACL read/write contracts remain unverified until a local session checkpoint is run. |
-| **Quotas (writes), Recycle Bin, Encryption, Public Links** | None (read-only quota/encryption observation on `unifidrive_drives` / `unifidrive_shared_drive`) | Unavailable | **Unverified / Blocked** | Quota writes, recycle bin toggles, public links (`/v1/shared/links` returned HTTP 403 under `X-API-Key`), and share encryption (including recovery-key handling) are not exposed for writes until verified on hardware under a local MFA-less session account. |
+| **System & Capabilities** (`system_info`) | `data.unifidrive_system` | **Read-Only** (`hardware_verified`) | **Read-Only** (`hardware_verified`) | `GET /proxy/drive/api/v2/systems/device-info`, `GET /proxy/drive/api/v1/systems/info`, and optional `GET /api/system` captured in both API-key and session fixtures. |
+| **Storage Pools & Disks** (`storage_pools`) | `data.unifidrive_storage_pools` | **Read-Only** (`hardware_verified`) | **Read-Only** (`hardware_verified`) | `GET /proxy/drive/api/v2/storage` separates `configured_raid_level` (`configLevel`) from `active_raid_level` (`currentLevel`) and reports all 7 bays including empty bays. |
+| **Users & Groups** (`identities`) | `data.unifidrive_identities`, `data.unifidrive_user`, `data.unifidrive_group` | **Read-Only** (`hardware_verified`) | **Read-Only** (`hardware_verified`) | `GET /proxy/users/api/v2/users` and `/proxy/users/api/v2/user_groups` captured in committed fixtures. |
+| **Reserved Share Names** (`blacklist`) | Plan/apply guard in `resource.unifidrive_shared_drive` | **Read-Only** (`hardware_verified`) | **Read-Only** (`hardware_verified`) | `GET /proxy/drive/api/v1/blacklist` (132 reserved names) returns HTTP 200 under both API key and session auth. |
+| **Drive Inventory** (`drives`) | `data.unifidrive_drives` | Unavailable (`requires_session_auth`, `hardware_verified`) | **Read-Only** (`hardware_verified`) | Combines `GET /proxy/drive/api/v1/drives?expand=*,groups&includeNFSIsolated=true` and `GET /proxy/drive/api/v1/shared` (`usage_bytes`, `samba_recycle_enabled`, `member_count`, `role`, `members`, `groups`). |
+| **Shared Drives** (`shared_drives`) | `resource.unifidrive_shared_drive` | Unavailable (`requires_session_auth`, `inferred`) | **Manageable** (`simulated`) | Create on explicit/sole operational pool, SI GB `quota_policy` (with usage guard), `recycle_bin`, creation-only `encryption` (`WriteOnly` `pool_password_wo`), creation-only atomic `initial_access`, and opt-in guarded rename. `Delete` is detach-only; in-place encryption toggle is blocked. |
+| **Access Control (RBAC)** (`access_control`) | `resource.unifidrive_shared_drive_access_policy`, `resource.unifidrive_shared_drive_access_grant`, `data.unifidrive_shared_drive_access` | Unavailable (`requires_session_auth`, `hardware_verified`) | **Manageable** (`simulated`) | Uses surgical `POST /v2/drives/:id/members` & `/group-permissions` with scoped TOCTOU digests, effective-access expansion, implicit admin detection, and `exclusivity_verifiable` / `require_exclusivity_proof`. |
+| **Snapshots** (`snapshots`) | `resource.unifidrive_shared_drive_snapshot_policy` | Unavailable (`requires_session_auth`, `hardware_verified`) | **Manageable** (`simulated`) | Reads `GET /v1/systems/snapshot` + `GET /v1/snapshots/shared/:name`; writes strictly via `PUT /v1/snapshot-settings/shared/:name`. Destructive `DELETE /v1/snapshot-settings/shared/:name` is **never called**. Blocks pruning below `existing_snapshot_count` unless `allow_prune_existing_snapshots = true`. `independent_backup` is always `false`. |
+| **NFS Clients** (`nfs`) | `data.unifidrive_nfs_clients`, `resource.unifidrive_nfs_clients` | Unavailable (`requires_session_auth`, `hardware_verified`) | **Manageable** (`simulated`) | Guarded `PATCH /v1/services/nfs/advanced-settings` with forgotten-client protection, `allow_client_removal`, and `NFSDigest` TOCTOU guard; `noRootSquash` (permanent NFS Isolation) is never enabled. |
+| **SMB, Time Machine & Global Services** (`smb`) | `data.unifidrive_smb_settings` | Unavailable (`requires_session_auth`, `hardware_verified`) | **Read-Only** (`hardware_verified`) | Observes global SMB, personal recycle bin, global-only Time Machine, global NFS, public file sharing, guest uploads, public link count, and global Advanced ACL flags. Global service toggles are intentionally not exposed as Terraform resources. |
+| **In-Place Encryption, NFS Isolation, Global Service Writes, ZFS Options** | None (blocked / unsupported) | Unavailable | **Blocked / Unsupported** | In-place encryption/decryption wipes all snapshots and removes NFS connections; NFS isolation is irreversible; ZFS options (`compressionLevel`, `deduplication`, `recordSize`, `dataSync`, `worm`) and iSCSI are unsupported on Btrfs UNAS Pro 6.0.20 / Drive 4.6.4. |
 
-## Committed 16-Route Probe Evidence (`X-API-Key` on UNAS Pro 6.0.20 / Drive 4.6.4)
+## Hardware Probe Evidence (UNAS Pro 6.0.20 / Drive 4.6.4)
 
-Recorded in `testdata/fixtures/unas-pro-6.0.20-drive-4.6.4/api-key/probe-summary.md`
-(5/16 supported HTTP 200 JSON routes):
+Anonymized golden fixtures are committed under:
 
-| Endpoint | HTTP Status | Observed Response |
-|---|---|---|
-| `GET /proxy/drive/api/v2/systems/device-info` | `200` | Unwrapped JSON (`model`, `firmwareVersion`, `version`, `cpu`, `memory`, `networkInterfaces`, ...) |
-| `GET /proxy/drive/api/v2/storage` | `200` | Unwrapped JSON (`pools`, `raidGroups`, `disks`, `cacheSlots`, `expansions`) |
-| `GET /proxy/drive/api/v1/blacklist` | `200` | Drive `{type, err, data}` envelope containing reserved share names |
-| `GET /proxy/users/api/v2/users` | `200` | UniFi Users `{code: 1, codeS: "SUCCESS", data: [...], total}` envelope (1 populated user) |
-| `GET /proxy/users/api/v2/user_groups` | `200` | UniFi Users `{code: 1, codeS: "SUCCESS", data: []}` envelope (empty group list on test NAS) |
-| `GET /proxy/drive/api/v1/drives?...` | `500` | `ErrInternalServerError` — requires local session user |
-| `GET /proxy/drive/api/v1/services/nfs/advanced-settings` | `403` | `invalid auth user ID` — requires local session user |
-| `GET /proxy/drive/api/v1/services/smb/advanced-settings` | `403` | `invalid auth user ID` — requires local session user |
-| `GET /proxy/drive/api/v1/systems/snapshot` | `403` | `invalid auth user ID` — requires local session user |
-| `GET /proxy/drive/api/v1/users`, `/v1/groups`, `/v1/shared/links` | `403` | `invalid auth user ID` — requires local session user |
-| `GET /proxy/drive/api/v1/services`, `/v1/services/smb`, `/v1/snapshots`, `/v1/links` | `404` | `ErrNotFound: route not found` |
-
-*Separate observation outside the 16-route probe:* `GET /api/system` was
-verified separately returning HTTP 200 JSON under `X-API-Key` and is queried
-best-effort by `data.unifidrive_system` to populate optional `os_device_state`.
+- `testdata/fixtures/unas-pro-6.0.20-drive-4.6.4/api-key/` — 16-route read-only `X-API-Key` probe (5/16 HTTP 200 JSON routes, confirmed 403/500 rejections on Drive `v1`).
+- `testdata/fixtures/unas-pro-6.0.20-drive-4.6.4/session/` — 41 anonymized local-session fixtures covering `v1/drives`, `v2/drives`, `v1/shared`, `v1/systems/info`, `v1/systems/snapshot`, `v1/snapshots/shared/:name`, `v1/groups`, `v1/services/{smb,nfs,time-machine}/*`, `v1/file-sharing/{info,settings,links}`, `v2/acl/settings`, `v2/systems/device-info`, `v2/storage`, and `users/api/v2/*`.
 
 ## Runtime Capability Discovery
 
@@ -70,8 +55,7 @@ never sends speculative 403/500 probes against Drive v1 endpoints.
 
 ## Running Your Own Read-Only Probe
 
-If you upgrade UniFi OS or Drive, or want to capture a local MFA-less session
-checkpoint, run the read-only probe CLI:
+If you upgrade UniFi OS or Drive, run the read-only probe CLI:
 
 ```shell
 UNIFIDRIVE_URL="https://192.0.2.10" \
@@ -81,5 +65,5 @@ UNIFIDRIVE_CA_CERT_FILE="./unifi-ca.pem" \
 ```
 
 The probe executes `GET` requests only (plus `POST /api/auth/login` in session
-mode) and redacts tokens, emails, serial numbers, MAC addresses, and IP
-addresses before writing `probe-summary.md` and JSON fixtures.
+mode) and redacts tokens, emails, personal display names, serial numbers, MAC
+addresses, and IP addresses before writing `probe-summary.md` and JSON fixtures.

@@ -25,8 +25,15 @@ func TestSystemDataSourceAPIKeyAndSession(t *testing.T) {
 		wantSharedBasis  string
 		wantNFSBasis     string
 		wantSMBStatus    string
+		wantSMBObs       string
+		wantSMBManage    string
+		wantSMBBasis     string
 		wantSNStatus     string
+		wantSNManage     string
+		wantSNBasis      string
 		wantACLStatus    string
+		wantACLManage    string
+		wantACLBasis     string
 	}{
 		{
 			name:             "api_key",
@@ -41,24 +48,38 @@ func TestSystemDataSourceAPIKeyAndSession(t *testing.T) {
 			wantSharedBasis:  "inferred",
 			wantNFSBasis:     "hardware_verified",
 			wantSMBStatus:    "requires_session_auth",
+			wantSMBObs:       "false",
+			wantSMBManage:    "false",
+			wantSMBBasis:     "hardware_verified",
 			wantSNStatus:     "requires_session_auth",
+			wantSNManage:     "false",
+			wantSNBasis:      "hardware_verified",
 			wantACLStatus:    "requires_session_auth",
+			wantACLManage:    "false",
+			wantACLBasis:     "hardware_verified",
 		},
 		{
 			name:             "session",
 			cfgFn:            providerConfig,
 			wantAuthMode:     "session",
-			wantV2Basis:      "simulated",
+			wantV2Basis:      "hardware_verified",
 			wantDrivesStatus: "observable",
 			wantDrivesObs:    "true",
-			wantDrivesBasis:  "simulated",
+			wantDrivesBasis:  "hardware_verified",
 			wantSharedStatus: "manageable",
 			wantSharedManage: "true",
 			wantSharedBasis:  "simulated",
 			wantNFSBasis:     "simulated",
-			wantSMBStatus:    "unverified",
-			wantSNStatus:     "unverified",
-			wantACLStatus:    "unverified",
+			wantSMBStatus:    "observable",
+			wantSMBObs:       "true",
+			wantSMBManage:    "false",
+			wantSMBBasis:     "hardware_verified",
+			wantSNStatus:     "manageable",
+			wantSNManage:     "true",
+			wantSNBasis:      "simulated",
+			wantACLStatus:    "manageable",
+			wantACLManage:    "true",
+			wantACLBasis:     "simulated",
 		},
 	}
 
@@ -129,9 +150,15 @@ func TestSystemDataSourceAPIKeyAndSession(t *testing.T) {
 						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.nfs.manageable", tc.wantSharedManage),
 						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.nfs.verification_basis", tc.wantNFSBasis),
 						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.smb.status", tc.wantSMBStatus),
-						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.smb.verification_basis", "unverified"),
+						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.smb.observable", tc.wantSMBObs),
+						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.smb.manageable", tc.wantSMBManage),
+						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.smb.verification_basis", tc.wantSMBBasis),
 						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.snapshots.status", tc.wantSNStatus),
+						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.snapshots.manageable", tc.wantSNManage),
+						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.snapshots.verification_basis", tc.wantSNBasis),
 						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.access_control.status", tc.wantACLStatus),
+						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.access_control.manageable", tc.wantACLManage),
+						resource.TestCheckResourceAttr("data.unifidrive_system.this", "capabilities.access_control.verification_basis", tc.wantACLBasis),
 					),
 				}},
 			})

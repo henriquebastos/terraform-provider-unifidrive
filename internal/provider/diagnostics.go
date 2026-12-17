@@ -127,7 +127,7 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 	case client.KindNotFound:
 		// Gate missing-drive detach/import guidance strictly on confirmed
 		// inventory absence (ErrDriveNotFound), never on route-level HTTP 404.
-		if dctx.ResourceType == "unifidrive_shared_drive" && errors.Is(err, client.ErrDriveNotFound) {
+		if isSharedDriveScopedResource(dctx.ResourceType) && errors.Is(err, client.ErrDriveNotFound) {
 			var b strings.Builder
 			if dctx.ResourceID != "" && dctx.ResourceName != "" {
 				fmt.Fprintf(&b, "Shared drive %q (id %q) was not found in a valid NAS inventory read. ", dctx.ResourceName, dctx.ResourceID)
@@ -136,17 +136,17 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 			} else {
 				b.WriteString("The tracked shared drive was not found in a valid NAS inventory read. ")
 			}
-			b.WriteString("To prevent silently proposing a new empty drive over a missing or renamed share, this provider keeps the resource in state and fails closed.\n\n")
+			b.WriteString("To prevent silently proposing a new empty resource over a missing or renamed share, this provider keeps the resource in state and fails closed.\n\n")
 			b.WriteString("Recovery options:\n")
-			b.WriteString("1. Detach from state without modifying the NAS by replacing the `resource \"unifidrive_shared_drive\" \"<name>\"` block with:\n\n")
+			fmt.Fprintf(&b, "1. Detach from state without modifying the NAS by replacing the `resource %q \"<name>\"` block with:\n\n", resType)
 			b.WriteString("  removed {\n")
-			b.WriteString("    from = unifidrive_shared_drive.<name>\n")
+			fmt.Fprintf(&b, "    from = %s.<name>\n", resType)
 			b.WriteString("    lifecycle {\n")
 			b.WriteString("      destroy = false\n")
 			b.WriteString("    }\n")
 			b.WriteString("  }\n\n")
-			b.WriteString("and running `tofu apply -refresh=false`, or by running `tofu state rm unifidrive_shared_drive.<name>` (or `terraform state rm`).\n")
-			b.WriteString("2. If the drive was restored on the NAS under a new ID, detach the stale state entry and import the restored drive: `tofu import unifidrive_shared_drive.<name> <new-id>`.")
+			fmt.Fprintf(&b, "and running `tofu apply -refresh=false`, or by running `tofu state rm %s.<name>` (or `terraform state rm`).\n", resType)
+			fmt.Fprintf(&b, "2. If the drive was restored on the NAS under a new ID, detach the stale state entry and import the restored resource: `tofu import %s.<name> <new-id>`.", resType)
 			if msg != "" {
 				fmt.Fprintf(&b, "\n\nNAS detail: %s", msg)
 			}
@@ -271,7 +271,8 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 		return "Unexpected UniFi Drive API response (contract drift)", b.String()
 
 	case client.KindPreconditionFailed:
-		if ce.Code == "pool_not_operational" {
+		switch ce.Code {
+		case "pool_not_operational":
 			var b strings.Builder
 			if msg != "" {
 				b.WriteString(msg)
@@ -281,6 +282,12 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 			}
 			b.WriteString("Inspect pool health via `data.unifidrive_storage_pools` or the UniFi Drive web UI and resolve any degraded or initializing pool state before creating a shared drive.")
 			return "Storage pool is not operational", b.String()
+		case "quota_below_usage":
+			return "Quota below current usage rejected", joinNonEmpty(msg, detail)
+		case "usage_unknown":
+			return "Quota reduction blocked (usage unknown)", joinNonEmpty(msg, detail)
+		case "snapshot_prune_blocked":
+			return "Snapshot pruning blocked", joinNonEmpty(msg, detail)
 		}
 		var b strings.Builder
 		b.WriteString("The target state on the UniFi Drive NAS changed between plan and apply, so the write was aborted before mutating the NAS.\n\n")
@@ -355,6 +362,9 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 		return summary, b.String()
 
 	case client.KindUnsupported:
+		if ce.Code == "not_shared" {
+			return "Not a shared drive", joinNonEmpty(msg, detail)
+		}
 		var b strings.Builder
 		if msg != "" {
 			b.WriteString(msg)
@@ -379,6 +389,19 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 func isIdentityResource(resType string) bool {
 	switch resType {
 	case "unifidrive_identities", "unifidrive_user", "unifidrive_group":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSharedDriveScopedResource(resType string) bool {
+	switch resType {
+	case "unifidrive_shared_drive",
+		"unifidrive_shared_drive_access_policy",
+		"unifidrive_shared_drive_access_grant",
+		"unifidrive_shared_drive_snapshot_policy",
+		"unifidrive_shared_drive_access":
 		return true
 	default:
 		return false

@@ -566,3 +566,47 @@ func TestCreateAndUpdateConvergenceChecksEncryptionAndGrants(t *testing.T) {
 		t.Fatalf("expected KindContractDrift with CreatedID=d-new-1 when NAS dropped initial members, got %v", err)
 	}
 }
+
+func TestResidualGuardsSharedTypeAndCreateConvergence(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. ListSharedDrives rejects non-"shared" type in /shared.
+	srv := testnas.New(t)
+	srv.InjectMethodRawBody(http.MethodGet, "/proxy/drive/api/v1/shared", http.StatusOK,
+		`{"type":"collection","err":null,"total":1,"offset":0,"data":[{"id":"d-media","name":"Media","type":"personal","status":"active","quota":-1,"usage":0,"nfsIsolated":false,"storagePoolId":"pool-1","security":"none","encryptionStatus":"unencrypted","sambaRecycleEnabled":false,"members":[],"groups":[]}]}`)
+	c := newTestClient(t, srv, testnas.DefaultPassword)
+	if _, err := c.ListSharedDrives(ctx); !IsKind(err, KindContractDrift) {
+		t.Fatalf("expected KindContractDrift for non-shared type in /shared, got %v", err)
+	}
+
+	// 2. mergeDriveWithShared rejects non-empty shared.Type != "shared".
+	if _, err := mergeDriveWithShared(
+		Drive{ID: "d-1", Name: "Media", Type: "shared", StoragePoolID: "pool-1"},
+		Drive{ID: "d-1", Name: "Media", Type: "personal", StoragePoolID: "pool-1"},
+	); !IsKind(err, KindContractDrift) {
+		t.Fatalf("expected KindContractDrift for non-shared shared.Type in mergeDriveWithShared, got %v", err)
+	}
+
+	// 3. verifyCreatedDriveConvergence rejects sambaRecycleEnabled=true when wantRecycle=false,
+	//    and rejects encryptionStatus="encrypted" when wantSecurity="none".
+	tBool := true
+	fBool := false
+	if err := verifyCreatedDriveConvergence(
+		Drive{ID: "d-1", Name: "a", Security: SecurityNone, EncryptionStatus: "unencrypted", Quota: -1, SambaRecycleEnabled: &tBool},
+		SecurityNone, -1, false, nil, nil,
+	); !IsKind(err, KindContractDrift) {
+		t.Fatalf("expected KindContractDrift when sambaRecycleEnabled=true but wantRecycle=false, got %v", err)
+	}
+	if err := verifyCreatedDriveConvergence(
+		Drive{ID: "d-1", Name: "a", Security: SecurityNone, EncryptionStatus: "unencrypted", Quota: -1, SambaRecycleEnabled: nil},
+		SecurityNone, -1, false, nil, nil,
+	); !IsKind(err, KindContractDrift) {
+		t.Fatalf("expected KindContractDrift when sambaRecycleEnabled is omitted on readback, got %v", err)
+	}
+	if err := verifyCreatedDriveConvergence(
+		Drive{ID: "d-1", Name: "a", Security: SecurityNone, EncryptionStatus: "encrypted", Quota: -1, SambaRecycleEnabled: &fBool},
+		SecurityNone, -1, false, nil, nil,
+	); !IsKind(err, KindContractDrift) {
+		t.Fatalf("expected KindContractDrift when encryptionStatus=encrypted but wantSecurity=none, got %v", err)
+	}
+}

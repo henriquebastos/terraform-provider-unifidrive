@@ -494,4 +494,36 @@ func TestAccessControlBlockers3_10_11_12(t *testing.T) {
 			t.Fatalf("expected KindNotFound wrapping ErrDriveNotFound when drive vanishes mid-revoke, got %v", err)
 		}
 	})
+
+	// Residual guard: identityGroups without explicit member_user_ids/users must NOT mark group membership known,
+	// and unreadable ListDriveGroups (403/404) must record an UnverifiableChannels entry.
+	t.Run("identity_group_unknown_membership_and_unreadable_drive_groups", func(t *testing.T) {
+		srv := testnas.New(t)
+		// Group exists in /user_groups WITHOUT member_user_ids or users keys.
+		srv.InjectRawBody("/proxy/users/api/v2/user_groups", http.StatusOK,
+			`{"code":1,"codeS":"SUCCESS","msg":"success","data":[{"unique_id":"g-opaque","name":"OpaqueGroup"}]}`)
+		srv.MutateDrive("d-media", func(d *testnas.Drive) {
+			d.Groups = []testnas.DriveGroup{{ID: "g-opaque", Role: RoleViewer}}
+		})
+		c := newTestClient(t, srv, testnas.DefaultPassword)
+		analysis, err := c.GetSharedDriveAccessAnalysis(ctx, "d-media")
+		if err != nil {
+			t.Fatalf("GetSharedDriveAccessAnalysis: %v", err)
+		}
+		if analysis.ExclusivityVerifiable || !slices.Contains(analysis.UnverifiableChannels, "group:g-opaque:membership_unresolvable") {
+			t.Fatalf("expected opaque identityGroup without membership array to be unverifiable, got verifiable=%t channels=%v", analysis.ExclusivityVerifiable, analysis.UnverifiableChannels)
+		}
+
+		// Unreadable GET /v1/groups (403) must record drive_groups:unreadable even when no group is granted.
+		srv2 := testnas.New(t)
+		srv2.InjectStatus("/proxy/drive/api/v1/groups", http.StatusForbidden)
+		c2 := newTestClient(t, srv2, testnas.DefaultPassword)
+		analysis2, err := c2.GetSharedDriveAccessAnalysis(ctx, "d-media")
+		if err != nil {
+			t.Fatalf("GetSharedDriveAccessAnalysis with 403 /v1/groups: %v", err)
+		}
+		if analysis2.ExclusivityVerifiable || !slices.Contains(analysis2.UnverifiableChannels, "drive_groups:unreadable") {
+			t.Fatalf("expected 403 /v1/groups to mark ExclusivityVerifiable=false with drive_groups:unreadable, got verifiable=%t channels=%v", analysis2.ExclusivityVerifiable, analysis2.UnverifiableChannels)
+		}
+	})
 }

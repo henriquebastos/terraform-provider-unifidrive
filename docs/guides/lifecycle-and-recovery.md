@@ -8,9 +8,11 @@ description: |-
 # Lifecycle and Recovery
 
 Storage infrastructure cannot tolerate silent recreation or accidental deletion.
-This guide explains how `unifidrive_shared_drive` and `unifidrive_nfs_clients`
-behave across normal lifecycle transitions and failure modes, and how to recover
-from every fail-closed stop.
+This guide explains how `unifidrive_shared_drive`,
+`unifidrive_shared_drive_access_policy`, `unifidrive_shared_drive_access_grant`,
+`unifidrive_shared_drive_snapshot_policy`, and `unifidrive_nfs_clients` behave
+across normal lifecycle transitions and failure modes, and how to recover from
+every fail-closed stop.
 
 ## 1. Creating the First Shared Drive on an Empty NAS
 
@@ -33,8 +35,11 @@ the target storage pool from `GET /proxy/drive/api/v2/storage`:
   discovering pools from existing shared drives. Any other error (5xx, auth
   failure, contract drift) fails closed.
 
-Newly created shared drives are always empty (no quota, no encryption, no
-members, no NFS exports).
+Newly created shared drives default to unlimited quota, unencrypted, SMB recycle
+bin disabled, zero direct members, and zero NFS exports—unless you explicitly
+configure optional `quota_policy`, `recycle_bin`, creation-only `encryption`
+(with WriteOnly `pool_password_wo`), or creation-only atomic `initial_access`.
+Omitted optional blocks remain unmanaged on adoption with zero drift.
 
 ## 2. Adopting Existing Shares by ID
 
@@ -66,15 +71,28 @@ Personal drives (`type = "personal"`) are rejected on import and read.
 
 ## 3. Detaching Without Data Loss
 
-Destroying a `unifidrive_shared_drive` or `unifidrive_nfs_clients` resource
-**never deletes data on the NAS**:
+Destroying `unifidrive_shared_drive`, `unifidrive_shared_drive_access_policy`,
+`unifidrive_shared_drive_snapshot_policy`, or `unifidrive_nfs_clients` **never
+deletes data, snapshots, or mass permissions on the NAS**:
 
 - `Delete` on `unifidrive_shared_drive` is an intentional no-op. Removing the
   resource block or running `tofu destroy` removes it from state only; the
   share and its files remain on the NAS. Delete shares manually in the UniFi
   Drive web UI if you intend to erase data.
-- `Delete` on `unifidrive_nfs_clients` is also detach-only so removing the
-  resource cannot wipe existing NFS exports.
+- `Delete` on `unifidrive_shared_drive_access_policy` is detach-only with an
+  explicit warning to prevent accidental mass revocation. Revoke individual
+  access by editing `members`/`groups` or destroying a
+  `unifidrive_shared_drive_access_grant`.
+- `Delete` on `unifidrive_shared_drive_snapshot_policy` is detach-only and
+  **never** calls Drive's destructive `DELETE /v1/snapshot-settings/shared/:name`
+  (which wipes all existing snapshots including locked ones). Pause scheduling
+  safely by setting `schedule_enabled = false`.
+- `Delete` on `unifidrive_shared_drive_access_grant` surgically revokes **only**
+  that single user or group while preserving all other grants; if the parent
+  shared drive already vanished from the NAS, `Delete` emits a warning and
+  detaches cleanly without deadlocking.
+- `Delete` on `unifidrive_nfs_clients` is detach-only so removing the resource
+  cannot wipe existing NFS exports.
 
 To detach a resource declaratively (OpenTofu / Terraform >= 1.7), replace the
 `resource` block with a `removed` block:
@@ -154,17 +172,32 @@ Similarly, if a `PATCH /shared/<name>` rename succeeds or is sent but read-back
 confirmation fails, the provider reports an ambiguous rename and directs you to
 inspect the live share name and re-run `tofu plan`.
 
-## 7. TOCTOU Precondition Aborts
+## 7. Scoped TOCTOU Precondition Aborts
 
-Both `unifidrive_shared_drive` and `unifidrive_nfs_clients` compute a canonical
-SHA-256 digest of the live domain state (`DriveDigest` or `NFSDigest`) and
-store it in Terraform private state during `Read`, `Create`, `ModifyPlan`, and
-`Update`:
+Every managed resource computes a canonical SHA-256 digest strictly scoped to
+its own domain (`DriveDigest`, `AccessPolicyDigest`, `AccessGrantDigest`,
+`SnapshotPolicyDigest`, `NFSDigest`) and stores it in Terraform private state
+during `Read`, `Create`, `ModifyPlan`, and `Update`:
 
-- If someone edits the share or NFS client list in the web UI between
-  `tofu plan -out=tfplan` and `tofu apply tfplan`, the provider detects the
-  digest mismatch before sending any mutating HTTP request and aborts with
+- Because digests are strictly scoped per domain (`DriveDigest` excludes ACLs,
+  snapshots, and volatile usage; `AccessGrantDigest` covers only one principal;
+  `SnapshotPolicyDigest` excludes volatile snapshot counts/timestamps),
+  concurrent updates to `unifidrive_shared_drive`, multiple
+  `unifidrive_shared_drive_access_grant`s, and
+  `unifidrive_shared_drive_snapshot_policy` on the same drive never sabotage
+  each other.
+- If someone edits the same domain in the web UI between `tofu plan -out=tfplan`
+  and `tofu apply tfplan`, the provider detects the digest mismatch before
+  sending any mutating HTTP request and aborts with
   `NAS state changed since plan (precondition failed)`.
+- **Additional safety guards:**
+  - Lowering `quota_policy.limit_gb` below live `usage_bytes` (or when NAS usage
+    is unknown) is blocked unless `allow_below_usage = true`.
+  - Lowering `max_snapshots` below `existing_snapshot_count` is blocked unless
+    `allow_prune_existing_snapshots = true`.
+  - Toggling `encryption.enabled` after creation is always rejected because
+    Drive's in-place encryption/decryption permanently wipes all snapshots and
+    removes NFS connections.
 - **Recovery:** Re-run `tofu plan` (with refresh enabled) to inspect the new
   live state before applying.
 - **Legacy states and `-refresh=false`:** Updates fail closed with

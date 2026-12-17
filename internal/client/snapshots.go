@@ -606,6 +606,17 @@ func (c *Client) PutSharedDriveSnapshotPolicy(
 				Message: fmt.Sprintf("shared drive %s was renamed from %q to %q during snapshot policy PUT", driveID, current.Name, afterDrive.Name),
 			}
 		}
+		for _, d := range afterDrives {
+			if d.ID != driveID && d.Type == "shared" && strings.EqualFold(d.Name, current.Name) {
+				return SharedDriveSnapshotState{}, &Error{
+					Kind:          KindContractDrift,
+					Code:          "snapshot_drive_name_conflict",
+					Path:          settingPath,
+					ConflictingID: d.ID,
+					Message:       fmt.Sprintf("another shared drive (%s) also has name %q after snapshot policy PUT for drive %s", d.ID, d.Name, driveID),
+				}
+			}
+		}
 
 		after, err := c.readSharedDriveSnapshotState(ctx, *afterDrive)
 		if err != nil {

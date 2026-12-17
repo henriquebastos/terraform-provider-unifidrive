@@ -391,6 +391,14 @@ func (c *Client) ListSharedDrives(ctx context.Context) ([]Drive, error) {
 		}
 		if d.Type == "" {
 			d.Type = "shared"
+		} else if d.Type != "shared" {
+			return nil, &Error{
+				Kind:    KindContractDrift,
+				Status:  http.StatusOK,
+				Code:    "invalid_shared_inventory",
+				Message: fmt.Sprintf("drive %q in /shared reported non-shared type %q: read rejected", d.ID, d.Type),
+				Path:    "/shared",
+			}
 		}
 		d.Members = members
 		d.Groups = groups
@@ -421,6 +429,15 @@ func mergeDriveWithShared(base, shared Drive) (Drive, error) {
 			Code:    "shared_inventory_conflict",
 			Path:    "/shared",
 			Message: fmt.Sprintf("drive %q reported as type %q in /drives but present in /shared: read rejected", base.ID, base.Type),
+		}
+	}
+	if shared.Type != "" && shared.Type != "shared" {
+		return Drive{}, &Error{
+			Kind:    KindContractDrift,
+			Status:  http.StatusOK,
+			Code:    "shared_inventory_conflict",
+			Path:    "/shared",
+			Message: fmt.Sprintf("drive %q reported as non-shared type %q in /shared: read rejected", shared.ID, shared.Type),
 		}
 	}
 	if base.Name != shared.Name {
@@ -1653,6 +1670,15 @@ func verifyCreatedDriveConvergence(created Drive, wantSecurity string, wantQuota
 			Message:   fmt.Sprintf("encrypted shared drive %q created (id %s) with encryptionStatus %q instead of encrypted", created.Name, created.ID, created.EffectiveEncryptionStatus()),
 		}
 	}
+	if wantSecurity == SecurityNone && strings.EqualFold(created.EffectiveEncryptionStatus(), "encrypted") {
+		return &Error{
+			Kind:      KindContractDrift,
+			Code:      "create_not_converged",
+			Path:      "/shared",
+			CreatedID: created.ID,
+			Message:   fmt.Sprintf("unencrypted shared drive %q created (id %s) with unexpected encryptionStatus %q", created.Name, created.ID, created.EffectiveEncryptionStatus()),
+		}
+	}
 	if created.Quota != wantQuota {
 		return &Error{
 			Kind:      KindContractDrift,
@@ -1662,13 +1688,13 @@ func verifyCreatedDriveConvergence(created Drive, wantSecurity string, wantQuota
 			Message:   fmt.Sprintf("shared drive %q created (id %s) with quota %d GB instead of requested %d GB", created.Name, created.ID, created.Quota, wantQuota),
 		}
 	}
-	if wantRecycle && (created.SambaRecycleEnabled == nil || !*created.SambaRecycleEnabled) {
+	if created.SambaRecycleEnabled == nil || *created.SambaRecycleEnabled != wantRecycle {
 		return &Error{
 			Kind:      KindContractDrift,
 			Code:      "create_not_converged",
 			Path:      "/shared",
 			CreatedID: created.ID,
-			Message:   fmt.Sprintf("shared drive %q created (id %s) without requested sambaRecycleEnabled=true", created.Name, created.ID),
+			Message:   fmt.Sprintf("shared drive %q created (id %s) with sambaRecycleEnabled not matching requested %t", created.Name, created.ID, wantRecycle),
 		}
 	}
 	gotAccess := canonicalAccessState(created)

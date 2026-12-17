@@ -12,6 +12,13 @@ Independent fork of `KDTheory/terraform-provider-unifidrive` targeting OpenTofu
 
 ### Added
 
+- **Drive 4.6.4 RBAC access control, snapshot policy, quota, recycle bin, encryption, and global services support** (local session authentication):
+  - Enriched `resource.unifidrive_shared_drive` (Schema Version 0 additive; omitted blocks stay unmanaged with zero drift on adoption): optional `quota_policy` (SI GB `limit_gb` XOR `unlimited`, guarded by `allow_below_usage`), `recycle_bin`, creation-only `encryption` (`WriteOnly` `pool_password_wo` never stored in plan/state; in-place toggles rejected), creation-only atomic `initial_access`, and computed observations (`usage_bytes`, `observed_quota_gb`, `samba_recycle_enabled`, `security`).
+  - `resource.unifidrive_shared_drive_access_policy`: authoritative RBAC member/group policy with required sets, drift detection, `require_exclusivity_proof`, scoped `AccessPolicyDigest` TOCTOU guard, and detach-only delete.
+  - `resource.unifidrive_shared_drive_access_grant`: additive surgical single-user/single-group grant with scoped `AccessGrantDigest`, preserving unrelated grants and detaching cleanly if the parent drive vanished.
+  - `resource.unifidrive_shared_drive_snapshot_policy`: non-destructive snapshot policy (`PUT` only, never calling destructive `DELETE /v1/snapshot-settings/shared/:name`), `allow_prune_existing_snapshots` guard, `independent_backup = false`, and detach-only delete.
+  - `data.unifidrive_smb_settings` and `data.unifidrive_shared_drive_access`, plus enriched `data.unifidrive_drives` (`usage_bytes`, `samba_recycle_enabled`, `member_count`, `role`, `members`, `groups`).
+  - Full OpenTofu CLI E2E `models` journey test (`TestCLIModelsJourney`), gated disposable hardware acceptance test (`TestAccHardwareDisposableV1`), `examples/scenarios/models-share/main.tf`, and `docs/guides/access-control-and-privacy.md`.
 - **Hardware-verified read-only v2 data sources** (work with both `api_key` and
   local `session` authentication, zero write privileges required):
   - `data.unifidrive_system`: hardware model, UniFi OS / Drive versions,

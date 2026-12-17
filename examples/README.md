@@ -24,13 +24,32 @@ All addresses (such as `192.0.2.10`) and UUIDs (such as
 - `data-sources/unifidrive_group/data-source.tf` — Unambiguous single-group
   lookup by `id` or `name` (works with `api_key` or `session`).
 - `data-sources/unifidrive_drives/data-source.tf` — Shared and personal drives
-  inventory (requires local MFA-less session).
+  inventory including usage, recycle bin, and direct members/groups (requires
+  local MFA-less session).
 - `data-sources/unifidrive_nfs_clients/data-source.tf` — Live NFS client
   exports (requires local MFA-less session).
+- `data-sources/unifidrive_smb_settings/data-source.tf` — Global SMB, Time
+  Machine, NFS, public file sharing, and Advanced ACL flags (requires local
+  MFA-less session).
+- `data-sources/unifidrive_shared_drive_access/data-source.tf` — Effective
+  access analysis, implicit Drive admins, NFS/public-link exposure, and
+  `exclusivity_verifiable` audit for one shared drive (requires local MFA-less
+  session).
 - `resources/unifidrive_shared_drive/` — Creating shared drives (including on a
-  NAS with zero existing shares), importing existing shares, and opt-in rename.
+  NAS with zero existing shares, SI GB quota, recycle bin, WriteOnly encryption,
+  and atomic `initial_access`), importing existing shares, and opt-in rename.
+- `resources/unifidrive_shared_drive_access_policy/` — Authoritative RBAC access
+  policy for a shared drive with optional `require_exclusivity_proof`.
+- `resources/unifidrive_shared_drive_access_grant/` — Additive surgical
+  single-user or single-group RBAC grant.
+- `resources/unifidrive_shared_drive_snapshot_policy/` — Non-destructive
+  snapshot retention and schedule policy with prune guard.
 - `resources/unifidrive_nfs_clients/` — Authoritative NFS client list
   management with forgotten-client protection.
+- `scenarios/models-share/main.tf` — Complete end-to-end `models` shared drive
+  composition combining explicit pool placement, 1000 GB quota, authoritative
+  RBAC policy with exclusivity proof, daily 7-snapshot retention, and effective
+  access audit.
 
 ## Common Usage Patterns
 

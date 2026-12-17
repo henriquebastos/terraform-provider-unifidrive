@@ -70,11 +70,14 @@ Use a UniFi OS API key (`X-API-KEY`) when you only need read-only inventory:
 - `data.unifidrive_user`
 - `data.unifidrive_group`
 
-API keys carry no Drive v1 session user identity. Attempting to use Drive v1
-data sources (`unifidrive_drives`, `unifidrive_nfs_clients`) or managed
-resources (`unifidrive_shared_drive`, `unifidrive_nfs_clients`) with `api_key`
-fails closed with an explicit `Authentication mode unsupported for endpoint`
-diagnostic rather than hitting the NAS with failing requests.
+API keys carry no Drive v1 session user identity. Attempting to use session-only
+data sources (`unifidrive_drives`, `unifidrive_nfs_clients`,
+`unifidrive_smb_settings`, `unifidrive_shared_drive_access`) or managed
+resources (`unifidrive_shared_drive`, `unifidrive_shared_drive_access_policy`,
+`unifidrive_shared_drive_access_grant`,
+`unifidrive_shared_drive_snapshot_policy`, `unifidrive_nfs_clients`) with
+`api_key` fails closed with an explicit `Authentication mode unsupported for
+endpoint` diagnostic rather than hitting the NAS with failing requests.
 
 ```shell
 export UNIFIDRIVE_URL="https://192.0.2.10"
@@ -84,8 +87,10 @@ export UNIFIDRIVE_CA_CERT_FILE="$HOME/.config/unifidrive/unifi-ca.pem"
 
 ### 2. Local Session (`username` + `password`) — Full Supported Scope
 
-Managing shared drives, managing NFS clients, or reading Drive v1 inventory
-requires a **dedicated local UniFi OS account** with:
+Managing shared drives, RBAC access policies/grants, snapshot policies, NFS
+clients, or reading Drive session inventory (`unifidrive_drives`,
+`unifidrive_smb_settings`, `unifidrive_shared_drive_access`,
+`unifidrive_nfs_clients`) requires a **dedicated local UniFi OS account** with:
 
 - Local-only credentials (not a cloud UI.com SSO account).
 - Administrative access scoped to the **Drive** application only.

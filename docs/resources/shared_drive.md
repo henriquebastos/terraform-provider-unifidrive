@@ -4,17 +4,19 @@ page_title: "unifidrive_shared_drive Resource - unifidrive"
 subcategory: ""
 description: |-
   A UniFi Drive shared drive, managed through the private, undocumented API of the UniFi Drive web application.
-  Creating the resource creates an empty shared drive (no quota, no encryption, no member, not exported to any NFS client). Storage pool selection uses GET /proxy/drive/api/v2/storage (supporting empty NASes with zero existing shared drives) and rejects degraded or non-operational pools at plan time. Existing shared drives can be imported by id.
+  Creating the resource creates a shared drive on an operational storage pool resolved via GET /proxy/drive/api/v2/storage (supporting empty NASes with zero existing shared drives) with optional quota_policy, recycle_bin, creation-only encryption, and creation-only atomic initial_access (and not exported to any NFS client). Existing shared drives can be imported by id; omitted optional blocks remain unmanaged on adoption with zero drift.
   Fail-closed refresh: if a tracked shared drive disappears from the NAS or is replaced by another drive with the same name, Read keeps the resource in state and fails with recovery instructions instead of proposing an empty recreate.
   Deletion never deletes data: destroying the resource or removing its block only removes it from state; the shared drive and its data stay on the NAS. Delete a shared drive from the UniFi Drive web UI if you really mean to.
   Renaming is rejected unless allow_rename = true. A rename changes the NFS export path (/var/nfs/shared/<name>) as well as SMB and Time Machine share paths.
+  Encryption is creation-only: toggling encryption.enabled after creation is rejected because UniFi Drive's in-place encryption/decryption permanently deletes all snapshots (including locked ones) and removes NFS connections.
+  Post-creation access control: initial_access bootstraps permissions atomically during POST /v1/shared. Manage ongoing permissions with unifidrive_shared_drive_access_policy (authoritative) or unifidrive_shared_drive_access_grant (additive).
 ---
 
 # unifidrive_shared_drive (Resource)
 
 A UniFi Drive shared drive, managed through the private, undocumented API of the UniFi Drive web application.
 
-Creating the resource creates an empty shared drive (no quota, no encryption, no member, not exported to any NFS client). Storage pool selection uses `GET /proxy/drive/api/v2/storage` (supporting empty NASes with zero existing shared drives) and rejects degraded or non-operational pools at plan time. Existing shared drives can be imported by id.
+Creating the resource creates a shared drive on an operational storage pool resolved via `GET /proxy/drive/api/v2/storage` (supporting empty NASes with zero existing shared drives) with optional `quota_policy`, `recycle_bin`, creation-only `encryption`, and creation-only atomic `initial_access` (and not exported to any NFS client). Existing shared drives can be imported by id; omitted optional blocks remain unmanaged on adoption with zero drift.
 
 **Fail-closed refresh**: if a tracked shared drive disappears from the NAS or is replaced by another drive with the same name, `Read` keeps the resource in state and fails with recovery instructions instead of proposing an empty recreate.
 
@@ -22,19 +24,65 @@ Creating the resource creates an empty shared drive (no quota, no encryption, no
 
 **Renaming** is rejected unless `allow_rename = true`. A rename changes the NFS export path (`/var/nfs/shared/<name>`) as well as SMB and Time Machine share paths.
 
+**Encryption is creation-only**: toggling `encryption.enabled` after creation is rejected because UniFi Drive's in-place encryption/decryption permanently deletes all snapshots (including locked ones) and removes NFS connections.
+
+**Post-creation access control**: `initial_access` bootstraps permissions atomically during `POST /v1/shared`. Manage ongoing permissions with `unifidrive_shared_drive_access_policy` (authoritative) or `unifidrive_shared_drive_access_grant` (additive).
+
 ## Example Usage
 
 ```terraform
-# A new, empty shared drive. With a single storage pool, the pool is chosen
-# automatically.
+# A new, empty shared drive. With a single operational storage pool, the pool
+# is chosen automatically via GET /proxy/drive/api/v2/storage.
 resource "unifidrive_shared_drive" "media" {
   name = "media"
 }
 
-# With several storage pools, choose one.
+# Explicit pool placement with managed SI GB quota, SMB recycle bin, and
+# creation-only atomic initial RBAC access grants.
 resource "unifidrive_shared_drive" "projects" {
   name            = "projects"
   storage_pool_id = "00000000-0000-0000-0000-000000000000"
+
+  quota_policy = {
+    limit_gb = 1000
+  }
+
+  recycle_bin = {
+    enabled = true
+  }
+
+  initial_access = {
+    members = [
+      {
+        user_id = "11111111-1111-4111-8111-111111111111"
+        role    = "editor"
+      }
+    ]
+    groups = [
+      {
+        group_id = "22222222-2222-4222-8222-222222222222"
+        role     = "viewer"
+      }
+    ]
+  }
+}
+
+# Creation-only encrypted shared drive using a WriteOnly pool password (never
+# stored in Terraform/OpenTofu plan or state). Requires OpenTofu/Terraform >= 1.11.
+variable "storage_pool_encryption_password" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+
+resource "unifidrive_shared_drive" "vault" {
+  name            = "vault"
+  storage_pool_id = "00000000-0000-0000-0000-000000000000"
+
+  encryption = {
+    enabled          = true
+    pool_password_wo = var.storage_pool_encryption_password
+  }
 }
 
 # Renaming changes the NFS export path and breaks mounts: it must be allowed
@@ -55,6 +103,10 @@ resource "unifidrive_shared_drive" "archive" {
 ### Optional
 
 - `allow_rename` (Boolean) Allow renaming the shared drive. Defaults to `false`. Set it only for a reviewed change: a rename breaks NFS, SMB, and Time Machine clients using the old path.
+- `encryption` (Attributes) Optional creation-only encryption configuration. Omit (`null`) on adoption to leave encryption state observed-only. Post-creation changes to `enabled` are rejected because Drive's in-place encryption/decryption permanently deletes all snapshots and removes NFS connections. (see [below for nested schema](#nestedatt--encryption))
+- `initial_access` (Attributes) Optional creation-only atomic initial RBAC access grants passed directly in `POST /v1/shared` so the drive is private from instant zero. Manage ongoing permissions after creation with `unifidrive_shared_drive_access_policy` or `unifidrive_shared_drive_access_grant`. (see [below for nested schema](#nestedatt--initial_access))
+- `quota_policy` (Attributes) Optional managed quota policy. Omit (`null`) to leave the drive's existing quota unmanaged with zero drift on adoption. (see [below for nested schema](#nestedatt--quota_policy))
+- `recycle_bin` (Attributes) Optional managed per-share SMB recycle bin configuration. Omit (`null`) to leave existing recycle bin settings unmanaged with zero drift. (see [below for nested schema](#nestedatt--recycle_bin))
 - `storage_pool_id` (String) Storage pool of the drive. On creation, resolved via `GET /proxy/drive/api/v2/storage` (defaulting to the sole operational pool when omitted, even on a NAS with zero existing shared drives; falling back to legacy existing-drive pool discovery only if the storage route is absent). Must be non-empty when set. Cannot be changed afterwards.
 
 ### Read-Only
@@ -62,14 +114,74 @@ resource "unifidrive_shared_drive" "archive" {
 - `encryption_status` (String) Encryption status as reported by the NAS.
 - `id` (String) Drive id. Import an existing shared drive with `tofu import unifidrive_shared_drive.<name> <id>` (or `terraform import`).
 - `nfs_isolated` (Boolean) Whether the drive is in NFS Isolated mode (read-only; this provider never enables it, as it is permanent on the NAS).
-- `observed_quota_bytes` (Number) Observed quota limit in bytes when limited; null when unlimited or unknown.
-- `observed_quota_known` (Boolean) Whether the NAS reported a known quota state (`observed_quota_bytes` or `observed_quota_unlimited`).
+- `observed_quota_bytes` (Number) Observed raw finite quota value reported by the NAS when limited; null when unlimited or unknown. Prefer `observed_quota_gb` on Drive 4.6.4.
+- `observed_quota_gb` (Number) Observed finite quota limit in SI GB (1 GB = 1,000,000,000 bytes, matching Drive 4.6.4); null when unlimited or unknown.
+- `observed_quota_known` (Boolean) Whether the NAS reported a known quota state (`observed_quota_gb` or `observed_quota_unlimited`).
 - `observed_quota_unlimited` (Boolean) Whether the drive quota is observed as unlimited (`-1` on the NAS); null when unknown.
-- `quota` (Number, Deprecated) Raw quota value as reported by the NAS (read-only). Deprecated: use `observed_quota_bytes` and `observed_quota_unlimited` instead.
+- `quota` (Number, Deprecated) Raw quota value as reported by the NAS (read-only). Deprecated: use `observed_quota_gb`, `observed_quota_unlimited`, and `observed_quota_known` instead.
 - `remote_backup_enabled` (Boolean) Whether remote backup is enabled on the drive as reported by the NAS; null when unreported.
+- `samba_recycle_enabled` (Boolean) Observed per-share SMB recycle bin state reported by the NAS; null when unreported.
+- `security` (String) Observed share security mode reported by the NAS (`none` or `encryption`); null when unreported.
 - `snapshot_enabled` (Boolean) Whether snapshots are enabled on the drive as reported by the NAS; null when unreported.
 - `status` (String) Drive status as reported by the NAS.
 - `type` (String) Drive type, always `shared`.
+- `usage_bytes` (Number) Observed current storage usage in bytes reported by the NAS; null when unreported.
+
+<a id="nestedatt--encryption"></a>
+### Nested Schema for `encryption`
+
+Required:
+
+- `enabled` (Boolean) Whether the shared drive is encrypted (`security = "encryption"`). Immutable after creation.
+
+Optional:
+
+- `pool_password_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only storage pool encryption password used strictly in memory during encrypted drive creation (`POST /v1/encryption/storage/pools/:poolId/auth`). Never stored in Terraform/OpenTofu plan or state. Required when creating with `encryption.enabled = true`.
+
+
+<a id="nestedatt--initial_access"></a>
+### Nested Schema for `initial_access`
+
+Optional:
+
+- `groups` (Attributes Set) Initial direct group grants applied atomically on drive creation. (see [below for nested schema](#nestedatt--initial_access--groups))
+- `members` (Attributes Set) Initial direct user grants applied atomically on drive creation. (see [below for nested schema](#nestedatt--initial_access--members))
+
+<a id="nestedatt--initial_access--groups"></a>
+### Nested Schema for `initial_access.groups`
+
+Required:
+
+- `group_id` (String) UniFi OS or Drive group ID.
+- `role` (String) Drive 4.6.4 RBAC role: `admin`, `owner`, `editor`, or `viewer`.
+
+
+<a id="nestedatt--initial_access--members"></a>
+### Nested Schema for `initial_access.members`
+
+Required:
+
+- `role` (String) Drive 4.6.4 RBAC role: `admin`, `owner`, `editor`, or `viewer`.
+- `user_id` (String) UniFi OS user unique ID.
+
+
+
+<a id="nestedatt--quota_policy"></a>
+### Nested Schema for `quota_policy`
+
+Optional:
+
+- `allow_below_usage` (Boolean) Allow setting `limit_gb` below current `usage_bytes` (or when NAS usage is unknown). Defaults to `false`.
+- `limit_gb` (Number) Finite quota limit in SI GB (integer >= 1, matching Drive 4.6.4). Mutually exclusive with `unlimited = true`.
+- `unlimited` (Boolean) Set `true` for an unlimited quota (`-1` on Drive 4.6.4). Mutually exclusive with `limit_gb`.
+
+
+<a id="nestedatt--recycle_bin"></a>
+### Nested Schema for `recycle_bin`
+
+Required:
+
+- `enabled` (Boolean) Whether the per-share SMB recycle bin (`sambaRecycleEnabled`) is enabled.
 
 ## Import
 

@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 
@@ -186,5 +187,54 @@ func TestSnapshotBlockers2And9NameMismatchAndMissingSchedule(t *testing.T) {
 				t.Fatalf("%s: expected KindContractDrift, got %v", tc.name, err)
 			}
 		})
+	}
+}
+
+func TestPutSnapshotPolicyRejectsPostPutDuplicateDriveName(t *testing.T) {
+	ctx := context.Background()
+	var putSent bool
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/auth/login":
+			http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "sess-1", Path: "/"})
+			w.Header().Set("X-CSRF-Token", "csrf-1")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"username":"terraform"}`))
+		case r.URL.Path == "/proxy/drive/api/v1/drives":
+			w.WriteHeader(http.StatusOK)
+			if !putSent {
+				_, _ = w.Write([]byte(`{"drives":[{"id":"d-media","name":"Media","type":"shared","status":"active","quota":-1,"usage":0,"storagePoolId":"pool-1"}]}`))
+				return
+			}
+			// After PUT, another shared drive also holds the same name.
+			_, _ = w.Write([]byte(`{"drives":[{"id":"d-media","name":"Media","type":"shared","status":"active","quota":-1,"usage":0,"storagePoolId":"pool-1"},{"id":"d-dup","name":"media","type":"shared","status":"active","quota":-1,"usage":0,"storagePoolId":"pool-1"}]}`))
+		case r.URL.Path == "/proxy/drive/api/v1/systems/snapshot":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"type":"single","err":null,"data":{"personal":[],"shared":[{"settingId":null,"totalCount":0,"lockedCount":0,"maxCount":0,"schedule":{"enable":false,"weekdays":"","monthdays":"","firstRunTime":"","lastRunTime":"","interval":0},"sharedDrive":{"id":"d-media","name":"Media","status":"active"}}]}}`))
+		case r.URL.Path == "/proxy/drive/api/v1/snapshots/shared/Media":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"type":"collection","err":null,"total":0,"offset":0,"data":[]}`))
+		case r.URL.Path == "/proxy/drive/api/v1/snapshot-settings/shared/Media" && r.Method == http.MethodPut:
+			putSent = true
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"type":"single","err":null,"data":null}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := New(Config{URL: srv.URL, Username: "terraform", Password: "secret", InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.PutSharedDriveSnapshotPolicy(ctx, "d-media", SnapshotPolicy{
+		Enabled:      true,
+		MaxSnapshots: 7,
+		Schedule:     SnapshotSchedule{Enable: false},
+	}, SnapshotApplyOptions{})
+	if !IsKind(err, KindContractDrift) {
+		t.Fatalf("expected KindContractDrift when post-PUT /drives contains duplicate shared drive name, got %v", err)
 	}
 }

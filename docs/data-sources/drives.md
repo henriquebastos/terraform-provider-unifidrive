@@ -34,15 +34,38 @@ output "shared_drive_ids" {
 Read-Only:
 
 - `encryption_status` (String) Encryption status as reported by the NAS.
+- `groups` (Attributes List) Direct group RBAC entries reported for the drive, sorted by `group_id`. (see [below for nested schema](#nestedatt--drives--groups))
 - `id` (String) Drive id. Use it as a key in the `shares` map of `unifidrive_nfs_clients`, or to import a `unifidrive_shared_drive`.
+- `member_count` (Number) Number of direct member entries reported for the drive.
+- `members` (Attributes List) Direct user RBAC entries reported for shared drives, sorted by `user_id`. (see [below for nested schema](#nestedatt--drives--members))
 - `name` (String) Drive name.
 - `nfs_isolated` (Boolean) Whether the drive is in NFS Isolated mode. This mode is permanent on the NAS and is never changed by this provider. Null for a personal drive.
 - `quota` (Number) Raw quota value as reported by the NAS. Prefer `quota_bytes`, `quota_unlimited`, and `quota_known`.
-- `quota_bytes` (Number) Observed quota limit in bytes when limited; null when unlimited or unknown.
+- `quota_bytes` (Number) Observed quota limit value when limited; null when unlimited or unknown.
 - `quota_known` (Boolean) Whether the NAS reported a known quota state (`quota_bytes` or `quota_unlimited`).
 - `quota_unlimited` (Boolean) Whether the drive quota is observed as unlimited (`-1` on the NAS); null when unknown.
 - `remote_backup_enabled` (Boolean) Whether remote backup is enabled on the drive as reported by the NAS; null when unreported.
+- `role` (String) Authenticated caller's role on the drive (for example `admin`, `owner`, `editor`, or `viewer`); null when unreported.
+- `samba_recycle_enabled` (Boolean) Whether the per-share SMB recycle bin is enabled; null when unreported.
 - `snapshot_enabled` (Boolean) Whether snapshots are enabled on the drive as reported by the NAS; null when unreported.
 - `status` (String) Drive status as reported by the NAS, for example `active`.
 - `storage_pool_id` (String) Storage pool id of the drive; null when unreported by the NAS.
 - `type` (String) Drive type: `shared` or `personal`.
+- `usage_bytes` (Number) Observed current storage usage in bytes reported by the NAS; null when unreported.
+
+<a id="nestedatt--drives--groups"></a>
+### Nested Schema for `drives.groups`
+
+Read-Only:
+
+- `group_id` (String) UniFi OS or Drive group ID.
+- `role` (String) Drive 4.6.4 RBAC role (`admin`, `owner`, `editor`, or `viewer`).
+
+
+<a id="nestedatt--drives--members"></a>
+### Nested Schema for `drives.members`
+
+Read-Only:
+
+- `role` (String) Drive 4.6.4 RBAC role (`admin`, `owner`, `editor`, or `viewer`).
+- `user_id` (String) UniFi OS user unique ID.

@@ -285,9 +285,9 @@ func TestProbeCapabilitiesSingleFlightCachingAndHonestMatrix(t *testing.T) {
 		"drives":         CapabilityObservable,
 		"shared_drives":  CapabilityManageable,
 		"nfs":            CapabilityManageable,
-		"smb":            CapabilityUnverified,
-		"snapshots":      CapabilityUnverified,
-		"access_control": CapabilityUnverified,
+		"smb":            CapabilityObservable,
+		"snapshots":      CapabilityManageable,
+		"access_control": CapabilityManageable,
 	}
 	for domain, want := range wantSession {
 		if got := sCaps.Domains[domain].Status; got != want {

@@ -124,6 +124,7 @@ func diagHasErrorContaining(diags []*tfprotov6.Diagnostic, substr string) bool {
 }
 
 func protoSharedDriveVal(typ tftypes.Type, id, name string, allowRename bool) tftypes.Value {
+	objT := typ.(tftypes.Object)
 	return tftypes.NewValue(typ, map[string]tftypes.Value{
 		"id":                       tftypes.NewValue(tftypes.String, id),
 		"name":                     tftypes.NewValue(tftypes.String, name),
@@ -135,10 +136,18 @@ func protoSharedDriveVal(typ tftypes.Type, id, name string, allowRename bool) tf
 		"observed_quota_bytes":     tftypes.NewValue(tftypes.Number, nil),
 		"observed_quota_unlimited": tftypes.NewValue(tftypes.Bool, nil),
 		"observed_quota_known":     tftypes.NewValue(tftypes.Bool, false),
+		"observed_quota_gb":        tftypes.NewValue(tftypes.Number, nil),
+		"usage_bytes":              tftypes.NewValue(tftypes.Number, 0),
+		"samba_recycle_enabled":    tftypes.NewValue(tftypes.Bool, nil),
+		"security":                 tftypes.NewValue(tftypes.String, "none"),
 		"encryption_status":        tftypes.NewValue(tftypes.String, "unencrypted"),
 		"snapshot_enabled":         tftypes.NewValue(tftypes.Bool, false),
 		"remote_backup_enabled":    tftypes.NewValue(tftypes.Bool, true),
 		"storage_pool_id":          tftypes.NewValue(tftypes.String, "pool-1"),
+		"quota_policy":             tftypes.NewValue(objT.AttributeTypes["quota_policy"], nil),
+		"recycle_bin":              tftypes.NewValue(objT.AttributeTypes["recycle_bin"], nil),
+		"encryption":               tftypes.NewValue(objT.AttributeTypes["encryption"], nil),
+		"initial_access":           tftypes.NewValue(objT.AttributeTypes["initial_access"], nil),
 	})
 }
 

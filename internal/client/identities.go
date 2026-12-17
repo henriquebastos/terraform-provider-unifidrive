@@ -98,14 +98,17 @@ func (u IdentityUser) IsDriveAdmin() bool {
 
 // IdentityGroup mirrors one group returned by GET /proxy/users/api/v2/user_groups.
 type IdentityGroup struct {
-	UniqueID      string   `json:"unique_id"`
-	ID            string   `json:"id,omitempty"`
-	Name          string   `json:"name"`
-	MemberUserIDs []string `json:"-"`
+	UniqueID        string   `json:"unique_id"`
+	ID              string   `json:"id,omitempty"`
+	Name            string   `json:"name"`
+	MemberUserIDs   []string `json:"-"`
+	MembershipKnown bool     `json:"-"`
 }
 
 // UnmarshalJSON decodes IdentityGroup, normalizing UniqueID from unique_id/id
 // and extracting member user IDs from member_user_ids and/or users.
+// MembershipKnown is true only when at least one membership array was
+// explicitly present (non-null) in the JSON payload.
 func (g *IdentityGroup) UnmarshalJSON(data []byte) error {
 	type alias IdentityGroup
 	var raw struct {
@@ -120,6 +123,7 @@ func (g *IdentityGroup) UnmarshalJSON(data []byte) error {
 	if strings.TrimSpace(g.UniqueID) == "" && strings.TrimSpace(g.ID) != "" {
 		g.UniqueID = g.ID
 	}
+	g.MembershipKnown = raw.MemberUserIDs != nil || raw.Users != nil
 	g.MemberUserIDs = mergeUniqueStrings(raw.MemberUserIDs, raw.Users)
 	return nil
 }

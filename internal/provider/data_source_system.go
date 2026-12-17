@@ -263,7 +263,7 @@ func verificationBasisForDomain(mode client.AuthMode, name string, status client
 		switch name {
 		case "system_info", "storage_pools", "identities", "blacklist":
 			return "hardware_verified"
-		case "drives", "nfs":
+		case "drives", "nfs", "smb", "snapshots", "access_control":
 			if status == client.CapabilityRequiresSessionAuth {
 				return "hardware_verified"
 			}
@@ -275,7 +275,9 @@ func verificationBasisForDomain(mode client.AuthMode, name string, status client
 		}
 	}
 	switch name {
-	case "system_info", "storage_pools", "identities", "blacklist", "drives", "shared_drives", "nfs":
+	case "system_info", "storage_pools", "identities", "blacklist", "drives", "smb":
+		return "hardware_verified"
+	case "shared_drives", "nfs", "snapshots", "access_control":
 		return "simulated"
 	default:
 		return "unverified"

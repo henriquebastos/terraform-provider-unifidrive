@@ -7,8 +7,10 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 An OpenTofu (>= 1.11) and Terraform (>= 1.11) provider to inspect UniFi NAS
-hardware, storage pools, and identities, and to manage **shared drives** and
-**NFS client access** on a UniFi NAS (UNAS).
+hardware, storage pools, identities, global services, and effective access, and
+to manage **shared drives** (quotas, SMB recycle bin, creation-only encryption,
+atomic initial access), **RBAC access policies & surgical grants**, **snapshot
+policies**, and **NFS client access** on a UniFi NAS (UNAS).
 
 > [!WARNING]
 > **This provider uses private, undocumented UniFi OS / UniFi Drive APIs.**
@@ -28,31 +30,37 @@ and is not affiliated with, endorsed by, or associated with Ubiquiti Inc.
 
 | Name | Purpose | Verification |
 |---|---|---|
-| `unifidrive_shared_drive` | Create an empty shared drive (including on an empty NAS via `v2/storage`), import existing shares, opt-in guarded rename; delete is detach-only. | Simulated (`v1` writes) + Hardware-verified (`v2/storage`, `v1/blacklist`) |
-| `unifidrive_nfs_clients` | Manage the full NFS client list with forgotten-client protection, `allow_client_removal`, and TOCTOU guards. | Simulated (`v1` session) |
+| `unifidrive_shared_drive` | Create/adopt shared drives with optional SI GB `quota_policy` (usage-guarded), `recycle_bin`, creation-only `encryption` (`WriteOnly` `pool_password_wo`), creation-only atomic `initial_access`, and opt-in guarded rename; delete is detach-only. | Hardware-verified reads + Simulated writes (`v1`/`v2` Drive 4.6.4) |
+| `unifidrive_shared_drive_access_policy` | Authoritative RBAC ACL (`members` + `groups` required sets) with drift detection, optional `require_exclusivity_proof`, and detach-only delete. | Hardware-verified reads + Simulated writes (`v2` Drive 4.6.4) |
+| `unifidrive_shared_drive_access_grant` | Additive surgical single-user or single-group RBAC grant preserving all other grants; surgical delete detaches cleanly if parent drive vanished. | Hardware-verified reads + Simulated writes (`v2` Drive 4.6.4) |
+| `unifidrive_shared_drive_snapshot_policy` | Snapshot retention & schedule policy (`PUT` only, never destructive `DELETE`), prune guard, safe pause (`schedule_enabled = false`), `independent_backup = false`, detach-only delete. | Hardware-verified reads + Simulated writes (`v1` Drive 4.6.4) |
+| `unifidrive_nfs_clients` | Manage the full NFS client list with forgotten-client protection, `allow_client_removal`, and TOCTOU guards. | Hardware-verified reads + Simulated writes (`v1` session) |
 
 ### Data Sources
 
 | Name | Auth Mode | Purpose | Verification |
 |---|---|---|---|
-| `unifidrive_system` | `api_key` or `session` | Hardware model, UniFi OS & Drive versions, CPU/memory/NIC telemetry, and per-domain capability matrix. | **Hardware-Verified** (`X-API-Key`) |
-| `unifidrive_storage_pools` | `api_key` or `session` | Storage pools (`configured_raid_level` separate from `active_raid_level`), RAID groups, and all physical drive bays. | **Hardware-Verified** (`X-API-Key`) |
-| `unifidrive_identities` | `api_key` or `session` | UniFi OS users, roles, `is_drive_admin`, and user groups. | **Hardware-Verified** (`X-API-Key`) |
-| `unifidrive_user` | `api_key` or `session` | Unambiguous single-user lookup by `id` or `username`. | **Hardware-Verified** (`X-API-Key`) |
-| `unifidrive_group` | `api_key` or `session` | Unambiguous single-group lookup by `id` or `name`. | **Hardware-Verified** (`X-API-Key`) |
-| `unifidrive_drives` | `session` only | Shared and personal drives inventory (pool, quota observations, protections, NFS isolation). | Simulated (`v1` session) |
-| `unifidrive_nfs_clients` | `session` only | Live NFS client exports and expected `/var/nfs/shared/<name>` paths. | Simulated (`v1` session) |
+| `unifidrive_system` | `api_key` or `session` | Hardware model, UniFi OS & Drive versions, CPU/memory/NIC telemetry, and per-domain capability matrix. | **Hardware-Verified** (`api_key` & `session`) |
+| `unifidrive_storage_pools` | `api_key` or `session` | Storage pools (`configured_raid_level` separate from `active_raid_level`), RAID groups, and all physical drive bays. | **Hardware-Verified** (`api_key` & `session`) |
+| `unifidrive_identities` | `api_key` or `session` | UniFi OS users, roles, `is_drive_admin`, and user groups. | **Hardware-Verified** (`api_key` & `session`) |
+| `unifidrive_user` | `api_key` or `session` | Unambiguous single-user lookup by `id` or `username`. | **Hardware-Verified** (`api_key` & `session`) |
+| `unifidrive_group` | `api_key` or `session` | Unambiguous single-group lookup by `id` or `name`. | **Hardware-Verified** (`api_key` & `session`) |
+| `unifidrive_drives` | `session` only | Shared and personal drives inventory (pool, usage, quota observations, recycle bin, direct members/groups, protections, NFS isolation). | **Hardware-Verified** (`session`) |
+| `unifidrive_smb_settings` | `session` only | Global SMB, personal recycle bin, global-only Time Machine, global NFS, public file sharing, guest uploads, public link count, and Advanced ACL flags. | **Hardware-Verified** (`session`) |
+| `unifidrive_shared_drive_access` | `session` only | Effective user access, implicit Drive admins, NFS exports, public links, service flags, and `exclusivity_verifiable` / `unverifiable_channels`. | **Hardware-Verified** (`session`) |
+| `unifidrive_nfs_clients` | `session` only | Live NFS client exports and expected `/var/nfs/shared/<name>` paths. | **Hardware-Verified** (`session`) |
 
 See the [Capability Matrix](docs/guides/capability-matrix.md) for full
-endpoint-by-endpoint probe evidence and what remains intentionally unverified
-(ACL writes, quota writes, snapshot policies, SMB settings, recycle bin, and
-encryption).
+endpoint-by-endpoint probe evidence and what remains intentionally blocked
+(in-place encryption transitions, irreversible NFS isolation, global service
+toggles, and unsupported ZFS/iSCSI options).
 
 ## Guides
 
 - [Getting Started](docs/guides/getting-started.md) — Installation, `api_key` vs local MFA-less session auth, and TLS / `CN=unifi.local` setup.
-- [Capability Matrix](docs/guides/capability-matrix.md) — Honest hardware-verified vs simulated-only vs unverified breakdown.
-- [Lifecycle and Recovery](docs/guides/lifecycle-and-recovery.md) — Empty-NAS creation, adoption, detach without data loss, rename impact, fail-closed `NotFound`/`IdentityMismatch`, `AmbiguousWrite`, TOCTOU aborts, and state-loss limits.
+- [Capability Matrix](docs/guides/capability-matrix.md) — Honest hardware-verified vs simulated-only vs blocked breakdown.
+- [Access Control and Privacy](docs/guides/access-control-and-privacy.md) — Authoritative policies vs surgical grants, effective access, implicit Drive admins, SMB/NFS/public links, and `exclusivity_verifiable`.
+- [Lifecycle and Recovery](docs/guides/lifecycle-and-recovery.md) — Empty-NAS creation, adoption, detach without data loss, rename impact, fail-closed `NotFound`/`IdentityMismatch`, `AmbiguousWrite`, scoped TOCTOU aborts, and state-loss limits.
 - [Upgrading from Upstream](docs/guides/upgrading-from-upstream.md) — Zero-diff migration from `KDTheory/terraform-provider-unifidrive` via `state replace-provider`.
 
 ## Safety by Design
@@ -141,6 +149,11 @@ make test-acc      # read-only hardware acceptance tests (TF_ACC=1; auto-selects
 # Run only the read-only API-key v2 hardware acceptance test directly:
 TF_ACC=1 UNIFIDRIVE_URL="https://192.0.2.10" UNIFIDRIVE_API_KEY="<key>" \
   go test -v -count=1 -run '^TestAccHardwareReadOnlyV2$' ./internal/provider/...
+
+# Run the opt-in disposable tfacc_<rand> write acceptance test (requires explicit write opt-in):
+TF_ACC=1 UNIFIDRIVE_ACC_ALLOW_DISPOSABLE_WRITES=1 \
+  UNIFIDRIVE_URL="https://192.0.2.10" UNIFIDRIVE_USERNAME="terraform" UNIFIDRIVE_PASSWORD="<password>" \
+  go test -v -count=1 -run '^TestAccHardwareDisposableV1$' -timeout 20m ./internal/provider/...
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). To report a vulnerability, see

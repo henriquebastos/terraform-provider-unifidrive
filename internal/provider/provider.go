@@ -2,9 +2,11 @@
 //
 // Data sources (read-only): unifidrive_system, unifidrive_storage_pools,
 // unifidrive_identities, unifidrive_user, unifidrive_group,
-// unifidrive_drives, unifidrive_nfs_clients.
-// Resources: unifidrive_nfs_clients (the whole NFS client list) and
-// unifidrive_shared_drive (create, import, rename; never delete).
+// unifidrive_drives, unifidrive_nfs_clients, unifidrive_smb_settings,
+// unifidrive_shared_drive_access.
+// Resources: unifidrive_nfs_clients, unifidrive_shared_drive,
+// unifidrive_shared_drive_access_policy, unifidrive_shared_drive_access_grant,
+// and unifidrive_shared_drive_snapshot_policy.
 package provider
 
 import (
@@ -309,6 +311,8 @@ func (p *unifiDriveProvider) DataSources(context.Context) []func() datasource.Da
 		newGroupDataSource,
 		newIdentitiesDataSource,
 		newNFSClientsDataSource,
+		newSharedDriveAccessDataSource,
+		newSMBSettingsDataSource,
 		newStoragePoolsDataSource,
 		newSystemDataSource,
 		newUserDataSource,
@@ -316,5 +320,11 @@ func (p *unifiDriveProvider) DataSources(context.Context) []func() datasource.Da
 }
 
 func (p *unifiDriveProvider) Resources(context.Context) []func() resource.Resource {
-	return []func() resource.Resource{newNFSClientsResource, newSharedDriveResource}
+	return []func() resource.Resource{
+		newNFSClientsResource,
+		newSharedDriveAccessGrantResource,
+		newSharedDriveAccessPolicyResource,
+		newSharedDriveResource,
+		newSharedDriveSnapshotPolicyResource,
+	}
 }

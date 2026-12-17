@@ -484,3 +484,238 @@ removed {
 		t.Fatalf("expected exit 0 after detach, got %d:\n%s", code, out)
 	}
 }
+
+// TestCLIModelsJourney runs the full end-to-end "models" shared drive workflow
+// using the real compiled provider binary and OpenTofu/Terraform CLI against
+// internal/testnas:
+//   - create `models` privately on explicit pool `pool-1` with quota 1000 GB
+//   - grant automation user `editor` + consumers group `viewer`
+//   - attach daily snapshot policy (`max_snapshots = 7`)
+//   - revoke ONLY 1 grant preserving the other
+//   - switch to authoritative `access_policy`, inject external UI grant -> plan exit 2
+//   - reorder sets -> plan exit 0
+//   - vanish `models` -> plan exit 1 (NEVER exit 2 proposing empty recreate)
+func TestCLIModelsJourney(t *testing.T) {
+	const (
+		automationUserID = "66666666-6666-4666-8666-666666666666"
+		ownerUserID      = "44444444-4444-4444-8444-444444444444"
+		consumersGroupID = "77777777-7777-4777-8777-777777777777"
+	)
+
+	srv := startNAS(t)
+	h := newCLIHarness(t)
+
+	// 1. Create `models` privately on explicit pool with 1000 GB quota, 2 grants, and daily snapshot policy.
+	h.writeMainTF(srv, fmt.Sprintf(`
+resource "unifidrive_shared_drive" "models" {
+  name            = "models"
+  storage_pool_id = "pool-1"
+  quota_policy = {
+    limit_gb = 1000
+  }
+  recycle_bin = {
+    enabled = false
+  }
+}
+
+resource "unifidrive_shared_drive_access_grant" "automation" {
+  shared_drive_id = unifidrive_shared_drive.models.id
+  principal_type  = "user"
+  principal_id    = %q
+  role            = "editor"
+}
+
+resource "unifidrive_shared_drive_access_grant" "consumers" {
+  shared_drive_id = unifidrive_shared_drive.models.id
+  principal_type  = "group"
+  principal_id    = %q
+  role            = "viewer"
+}
+
+resource "unifidrive_shared_drive_snapshot_policy" "models" {
+  shared_drive_id  = unifidrive_shared_drive.models.id
+  schedule_enabled = true
+  max_snapshots    = 7
+  weekdays         = "*"
+  first_run_time   = "02:00"
+  last_run_time    = "04:00"
+  interval_minutes = 1440
+}
+`, automationUserID, consumersGroupID))
+
+	h.mustRun("apply", "-auto-approve")
+
+	if out, code := h.run("plan", "-detailed-exitcode"); code != 0 {
+		t.Fatalf("expected exit 0 after initial models apply, got %d:\n%s", code, out)
+	}
+
+	var modelsID string
+	for _, d := range srv.Drives() {
+		if d.Name == "models" {
+			modelsID = d.ID
+			if d.Quota != 1000 {
+				t.Fatalf("expected models quota=1000, got %d", d.Quota)
+			}
+			if len(d.Members) != 1 || d.Members[0].ID != automationUserID || d.Members[0].Role != "editor" {
+				t.Fatalf("unexpected models members: %+v", d.Members)
+			}
+			if len(d.Groups) != 1 || d.Groups[0].ID != consumersGroupID || d.Groups[0].Role != "viewer" {
+				t.Fatalf("unexpected models groups: %+v", d.Groups)
+			}
+			if d.Snapshot == nil || !d.Snapshot.Enabled || d.Snapshot.MaxCount != 7 || !d.Snapshot.Schedule.Enable {
+				t.Fatalf("unexpected models snapshot config: %+v", d.Snapshot)
+			}
+		}
+	}
+	if modelsID == "" {
+		t.Fatal("models shared drive not found in testnas after apply")
+	}
+
+	// 2. Revoke ONLY the consumers group grant while preserving the automation user grant!
+	h.writeMainTF(srv, fmt.Sprintf(`
+resource "unifidrive_shared_drive" "models" {
+  name            = "models"
+  storage_pool_id = "pool-1"
+  quota_policy = {
+    limit_gb = 1000
+  }
+  recycle_bin = {
+    enabled = false
+  }
+}
+
+resource "unifidrive_shared_drive_access_grant" "automation" {
+  shared_drive_id = unifidrive_shared_drive.models.id
+  principal_type  = "user"
+  principal_id    = %q
+  role            = "editor"
+}
+
+resource "unifidrive_shared_drive_snapshot_policy" "models" {
+  shared_drive_id  = unifidrive_shared_drive.models.id
+  schedule_enabled = true
+  max_snapshots    = 7
+  weekdays         = "*"
+  first_run_time   = "02:00"
+  last_run_time    = "04:00"
+  interval_minutes = 1440
+}
+`, automationUserID))
+	h.mustRun("apply", "-auto-approve")
+
+	for _, d := range srv.Drives() {
+		if d.ID == modelsID {
+			if len(d.Groups) != 0 {
+				t.Fatalf("expected consumers group revoked, got groups=%+v", d.Groups)
+			}
+			if len(d.Members) != 1 || d.Members[0].ID != automationUserID {
+				t.Fatalf("expected automation user grant preserved, got members=%+v", d.Members)
+			}
+		}
+	}
+
+	// 3. Move ACL management from surgical grant to authoritative access_policy.
+	h.mustRun("state", "rm", "unifidrive_shared_drive_access_grant.automation")
+	h.writeMainTF(srv, fmt.Sprintf(`
+resource "unifidrive_shared_drive" "models" {
+  name            = "models"
+  storage_pool_id = "pool-1"
+  quota_policy = {
+    limit_gb = 1000
+  }
+  recycle_bin = {
+    enabled = false
+  }
+}
+
+resource "unifidrive_shared_drive_access_policy" "models" {
+  shared_drive_id           = unifidrive_shared_drive.models.id
+  require_exclusivity_proof = true
+  members = [
+    { user_id = %q, role = "editor" },
+    { user_id = %q, role = "admin" },
+  ]
+  groups = [
+    { group_id = %q, role = "viewer" },
+  ]
+}
+
+resource "unifidrive_shared_drive_snapshot_policy" "models" {
+  shared_drive_id  = unifidrive_shared_drive.models.id
+  schedule_enabled = true
+  max_snapshots    = 7
+  weekdays         = "*"
+  first_run_time   = "02:00"
+  last_run_time    = "04:00"
+  interval_minutes = 1440
+}
+`, automationUserID, ownerUserID, consumersGroupID))
+	h.mustRun("apply", "-auto-approve")
+
+	// 4. Inject an external UI grant directly in testnas -> plan -detailed-exitcode MUST return 2!
+	srv.MutateDrive(modelsID, func(d *testnas.Drive) {
+		d.Members = append(d.Members, testnas.DriveMember{ID: "u-external-ui", Role: "viewer"})
+	})
+	if out, code := h.run("plan", "-detailed-exitcode"); code != 2 {
+		t.Fatalf("expected exit 2 (drift detected) after external UI grant injection, got %d:\n%s", code, out)
+	}
+
+	// Re-apply reconciles away external UI grant.
+	h.mustRun("apply", "-auto-approve")
+
+	// 5. Reorder members set -> plan -detailed-exitcode MUST return 0!
+	h.writeMainTF(srv, fmt.Sprintf(`
+resource "unifidrive_shared_drive" "models" {
+  name            = "models"
+  storage_pool_id = "pool-1"
+  quota_policy = {
+    limit_gb = 1000
+  }
+  recycle_bin = {
+    enabled = false
+  }
+}
+
+resource "unifidrive_shared_drive_access_policy" "models" {
+  shared_drive_id           = unifidrive_shared_drive.models.id
+  require_exclusivity_proof = true
+  members = [
+    { user_id = %q, role = "admin" },
+    { user_id = %q, role = "editor" },
+  ]
+  groups = [
+    { group_id = %q, role = "viewer" },
+  ]
+}
+
+resource "unifidrive_shared_drive_snapshot_policy" "models" {
+  shared_drive_id  = unifidrive_shared_drive.models.id
+  schedule_enabled = true
+  max_snapshots    = 7
+  weekdays         = "*"
+  first_run_time   = "02:00"
+  last_run_time    = "04:00"
+  interval_minutes = 1440
+}
+`, ownerUserID, automationUserID, consumersGroupID))
+	if out, code := h.run("plan", "-detailed-exitcode"); code != 0 {
+		t.Fatalf("expected exit 0 after reordering members set, got %d:\n%s", code, out)
+	}
+
+	// 6. Vanish `models` on NAS -> plan -detailed-exitcode MUST return 1 (NEVER exit 2 proposing empty recreate)!
+	if !srv.DropDrive(modelsID) {
+		t.Fatalf("failed to drop %s", modelsID)
+	}
+	since := len(srv.Requests())
+	out, code := h.run("plan", "-detailed-exitcode")
+	if code != 1 {
+		t.Fatalf("expected exit 1 on vanished models drive (never exit 2), got %d:\n%s", code, out)
+	}
+	if !strings.Contains(out, "Shared drive not found on NAS") {
+		t.Fatalf("expected fail-closed missing drive diagnostic, got:\n%s", out)
+	}
+	assertNoMutatingHTTPRequests(t, srv, since)
+	if deletes := srv.SnapshotSettingDeletes(); len(deletes) != 0 {
+		t.Fatalf("destructive snapshot settings DELETE must never be called, got %v", deletes)
+	}
+}

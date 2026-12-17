@@ -693,6 +693,7 @@ func TestSharedDriveLiveBlacklistCreateAndRename(t *testing.T) {
 		ps := configuredProtoServer(t, srv)
 		typ := protoSharedDriveType(t, ps)
 
+		objT := typ.(tftypes.Object)
 		nullPrior := mustDynamicValue(t, typ, tftypes.NewValue(typ, nil))
 		cfgVal := tftypes.NewValue(typ, map[string]tftypes.Value{
 			"id":                       tftypes.NewValue(tftypes.String, nil),
@@ -705,10 +706,18 @@ func TestSharedDriveLiveBlacklistCreateAndRename(t *testing.T) {
 			"observed_quota_bytes":     tftypes.NewValue(tftypes.Number, nil),
 			"observed_quota_unlimited": tftypes.NewValue(tftypes.Bool, nil),
 			"observed_quota_known":     tftypes.NewValue(tftypes.Bool, nil),
+			"observed_quota_gb":        tftypes.NewValue(tftypes.Number, nil),
+			"usage_bytes":              tftypes.NewValue(tftypes.Number, nil),
+			"samba_recycle_enabled":    tftypes.NewValue(tftypes.Bool, nil),
+			"security":                 tftypes.NewValue(tftypes.String, nil),
 			"encryption_status":        tftypes.NewValue(tftypes.String, nil),
 			"snapshot_enabled":         tftypes.NewValue(tftypes.Bool, nil),
 			"remote_backup_enabled":    tftypes.NewValue(tftypes.Bool, nil),
 			"storage_pool_id":          tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+			"quota_policy":             tftypes.NewValue(objT.AttributeTypes["quota_policy"], nil),
+			"recycle_bin":              tftypes.NewValue(objT.AttributeTypes["recycle_bin"], nil),
+			"encryption":               tftypes.NewValue(objT.AttributeTypes["encryption"], nil),
+			"initial_access":           tftypes.NewValue(objT.AttributeTypes["initial_access"], nil),
 		})
 		proposedVal := tftypes.NewValue(typ, map[string]tftypes.Value{
 			"id":                       tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
@@ -721,10 +730,18 @@ func TestSharedDriveLiveBlacklistCreateAndRename(t *testing.T) {
 			"observed_quota_bytes":     tftypes.NewValue(tftypes.Number, tftypes.UnknownValue),
 			"observed_quota_unlimited": tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
 			"observed_quota_known":     tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+			"observed_quota_gb":        tftypes.NewValue(tftypes.Number, tftypes.UnknownValue),
+			"usage_bytes":              tftypes.NewValue(tftypes.Number, tftypes.UnknownValue),
+			"samba_recycle_enabled":    tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+			"security":                 tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
 			"encryption_status":        tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
 			"snapshot_enabled":         tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
 			"remote_backup_enabled":    tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
 			"storage_pool_id":          tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+			"quota_policy":             tftypes.NewValue(objT.AttributeTypes["quota_policy"], nil),
+			"recycle_bin":              tftypes.NewValue(objT.AttributeTypes["recycle_bin"], nil),
+			"encryption":               tftypes.NewValue(objT.AttributeTypes["encryption"], nil),
+			"initial_access":           tftypes.NewValue(objT.AttributeTypes["initial_access"], nil),
 		})
 
 		since := len(srv.Requests())

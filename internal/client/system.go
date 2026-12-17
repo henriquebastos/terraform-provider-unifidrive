@@ -359,7 +359,7 @@ func buildCapabilities(mode AuthMode, info DeviceInfo) Capabilities {
 		}
 		domains["shared_drives"] = DomainCapability{
 			Status: CapabilityRequiresSessionAuth,
-			Note:   "Shared drive create/read/rename routes require a local MFA-less session account.",
+			Note:   "Shared drive create/read/update/rename routes require a local MFA-less session account.",
 		}
 		domains["nfs"] = DomainCapability{
 			Status: CapabilityRequiresSessionAuth,
@@ -367,40 +367,40 @@ func buildCapabilities(mode AuthMode, info DeviceInfo) Capabilities {
 		}
 		domains["smb"] = DomainCapability{
 			Status: CapabilityRequiresSessionAuth,
-			Note:   "SMB advanced settings routes require a local MFA-less session account and remain unverified for writes.",
+			Note:   "Global SMB, Time Machine, file-sharing, and Advanced ACL observation routes require a local MFA-less session account (API key returns HTTP 403 invalid auth user ID).",
 		}
 		domains["snapshots"] = DomainCapability{
 			Status: CapabilityRequiresSessionAuth,
-			Note:   "Snapshot routes require a local MFA-less session account and remain unverified for writes.",
+			Note:   "Snapshot policy routes require a local MFA-less session account (API key returns HTTP 403 invalid auth user ID).",
 		}
 		domains["access_control"] = DomainCapability{
 			Status: CapabilityRequiresSessionAuth,
-			Note:   "Drive ACL/member management routes require a local MFA-less session account and remain unverified.",
+			Note:   "Drive ACL/member management routes require a local MFA-less session account (API key returns HTTP 403 invalid auth user ID).",
 		}
 	} else {
 		domains["drives"] = DomainCapability{
 			Status: CapabilityObservable,
-			Note:   "Verified via GET /proxy/drive/api/v1/drives under local session auth.",
+			Note:   "Verified via GET /proxy/drive/api/v1/drives and GET /proxy/drive/api/v1/shared under local session auth.",
 		}
 		domains["shared_drives"] = DomainCapability{
 			Status: CapabilityManageable,
-			Note:   "Create, read, and guarded rename supported via Drive v1 routes; delete is intentionally detach-only.",
+			Note:   "Create, read, quota, recycle bin, creation-only encryption/initial access, and guarded rename supported via Drive v1 routes; delete is intentionally detach-only.",
 		}
 		domains["nfs"] = DomainCapability{
 			Status: CapabilityManageable,
 			Note:   "Read and guarded PATCH supported via /proxy/drive/api/v1/services/nfs/advanced-settings.",
 		}
 		domains["smb"] = DomainCapability{
-			Status: CapabilityUnverified,
-			Note:   "Route /proxy/drive/api/v1/services/smb/advanced-settings exists on hardware, but payload/write contract is not yet verified under session auth.",
+			Status: CapabilityObservable,
+			Note:   "Global SMB, Time Machine, NFS, file-sharing, and Advanced ACL settings are observable via Drive 4.6.4 session endpoints (data.unifidrive_smb_settings); per-share recycle bin is managed on unifidrive_shared_drive.",
 		}
 		domains["snapshots"] = DomainCapability{
-			Status: CapabilityUnverified,
-			Note:   "Route /proxy/drive/api/v1/systems/snapshot exists on hardware, but payload/write contract is not yet verified under session auth.",
+			Status: CapabilityManageable,
+			Note:   "Shared drive snapshot policies are manageable via PUT /proxy/drive/api/v1/snapshot-settings/shared/:name (unifidrive_shared_drive_snapshot_policy); destructive DELETE is intentionally never called.",
 		}
 		domains["access_control"] = DomainCapability{
-			Status: CapabilityUnverified,
-			Note:   "Drive v1 ACL read/write contract is not yet verified against hardware under session auth.",
+			Status: CapabilityManageable,
+			Note:   "Shared drive RBAC member/group policies and surgical grants are manageable via Drive v2 session routes (unifidrive_shared_drive_access_policy, unifidrive_shared_drive_access_grant) and effective access is observable via data.unifidrive_shared_drive_access.",
 		}
 	}
 

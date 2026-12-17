@@ -640,7 +640,9 @@ func (c *Client) GetSharedDriveAccessAnalysis(ctx context.Context, driveID strin
 	var driveGroups []DriveGroupInventory
 	if dg, dgErr := c.ListDriveGroups(ctx); dgErr == nil {
 		driveGroups = dg
-	} else if !IsMissingRouteError(dgErr, driveGroupsPath, apiV1Prefix+driveGroupsPath) && !IsKind(dgErr, KindAuthFailed) {
+	} else if IsMissingRouteError(dgErr, driveGroupsPath, apiV1Prefix+driveGroupsPath) || IsKind(dgErr, KindAuthFailed) {
+		unverifiableSet["drive_groups:unreadable"] = true
+	} else {
 		return SharedDriveAccessAnalysis{}, dgErr
 	}
 
@@ -710,9 +712,11 @@ func (c *Client) GetSharedDriveAccessAnalysis(ctx context.Context, driveID strin
 	}
 
 	for _, g := range identityGroups {
-		knownGroupIDs[g.UniqueID] = true
-		for _, uid := range g.MemberUserIDs {
-			addGroupMember(g.UniqueID, uid)
+		if g.MembershipKnown {
+			knownGroupIDs[g.UniqueID] = true
+			for _, uid := range g.MemberUserIDs {
+				addGroupMember(g.UniqueID, uid)
+			}
 		}
 	}
 	for _, g := range driveGroups {
