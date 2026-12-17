@@ -35,6 +35,9 @@ var (
 // Authoritative RBAC ACL management for one shared drive:
 //   - Both `members` and `groups` are required sets so omitting either cannot
 //     accidentally wipe permissions. Pass explicit `[]` for empty sets.
+//   - First-time `Create` fails closed if the drive already has differing
+//     existing NAS grants (requiring `import` first) and passes the verified
+//     live baseline digest to `ReconcileDriveAccessPolicy`.
 //   - Do NOT combine with `unifidrive_shared_drive_access_grant` on the same
 //     shared drive (they will fight over the same ACL).
 //   - `Delete` is detach-only with an explicit warning so state removal never
@@ -72,6 +75,8 @@ func (r *sharedDriveAccessPolicyResource) Schema(_ context.Context, _ resource.S
 		descResource = "Manages the complete, authoritative RBAC access policy (direct user members and direct group permissions) for a UniFi Drive shared drive.\n\n" +
 			"Both `members` and `groups` are **required** sets (pass `[]` explicitly for an empty set) so omitting an attribute can never accidentally wipe ACLs. " +
 			"Order within sets does not matter, and external UI grants appear as drift on the next plan.\n\n" +
+			"**Adopt before overwriting**: creating a new `unifidrive_shared_drive_access_policy` on a drive that already has differing NAS permissions is rejected; " +
+			"import the existing policy first (`tofu import unifidrive_shared_drive_access_policy.<name> <shared_drive_id>`).\n\n" +
 			"**Mutually exclusive with `unifidrive_shared_drive_access_grant`**: do not manage the same shared drive with both an authoritative policy and individual surgical grants.\n\n" +
 			"**Fail-closed refresh**: if the parent shared drive disappears from the NAS, `Read` keeps this resource in state and fails with recovery instructions.\n\n" +
 			"**Deletion is detach-only**: destroying this resource removes it from state without revoking permissions on the NAS to prevent accidental mass revocation. " +
@@ -83,7 +88,7 @@ func (r *sharedDriveAccessPolicyResource) Schema(_ context.Context, _ resource.S
 		descUserID       = "UniFi OS user unique ID."
 		descGroupID      = "UniFi OS or Drive group ID."
 		descRole         = "Drive 4.6.4 RBAC role: `admin`, `owner`, `editor`, or `viewer`."
-		descExclusivity  = "When `true`, fails plan and apply unless `exclusivity_verifiable` is `true` and the drive has zero NFS exports and zero public share links. Defaults to `false`."
+		descExclusivity  = "When `true`, fails plan and apply unless `exclusivity_verifiable` is `true` (including every proposed group in `groups`) and the drive has zero NFS exports and zero public share links. Defaults to `false`."
 		descAdmins       = "UniFi OS user IDs that hold implicit Drive admin access regardless of per-drive RBAC entries."
 		descNFSClients   = "Sorted list of unique NFS client addresses currently exporting this shared drive."
 		descPublicLinks  = "Number of active public file-sharing links attributed to this shared drive."
@@ -212,6 +217,7 @@ func (r *sharedDriveAccessPolicyResource) ValidateConfig(ctx context.Context, re
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	validateNoOuterWhitespaceID(cfg.SharedDriveID, path.Root("shared_drive_id"), "shared_drive_id", &resp.Diagnostics)
 	validateUniqueMemberSet(ctx, cfg.Members, path.Root("members"), &resp.Diagnostics)
 	validateUniqueGroupSet(ctx, cfg.Groups, path.Root("groups"), &resp.Diagnostics)
 }
@@ -232,6 +238,11 @@ func (r *sharedDriveAccessPolicyResource) ModifyPlan(ctx context.Context, req re
 		return
 	}
 
+	proposedMembers, proposedGroups, setsKnown := extractKnownAccessPolicySets(ctx, plan.Members, plan.Groups, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	if req.State.Raw.IsNull() {
 		if r.c == nil || plan.SharedDriveID.IsNull() || plan.SharedDriveID.IsUnknown() {
 			return
@@ -247,8 +258,14 @@ func (r *sharedDriveAccessPolicyResource) ModifyPlan(ctx context.Context, req re
 			}, err)
 			return
 		}
+		if setsKnown {
+			if err := checkCreateAccessPolicyBaseline(analysis, proposedMembers, proposedGroups); err != nil {
+				resp.Diagnostics.AddError("Existing access policy differs on NAS", err.Error())
+				return
+			}
+		}
 		if !plan.RequireExclusivityProof.IsUnknown() && plan.RequireExclusivityProof.ValueBool() {
-			checkExclusivityProof(analysis, &resp.Diagnostics)
+			checkExclusivityProof(analysis, proposedGroups, &resp.Diagnostics)
 		}
 		return
 	}
@@ -284,7 +301,7 @@ func (r *sharedDriveAccessPolicyResource) ModifyPlan(ctx context.Context, req re
 	}
 
 	if !plan.RequireExclusivityProof.IsUnknown() && plan.RequireExclusivityProof.ValueBool() {
-		checkExclusivityProof(analysis, &resp.Diagnostics)
+		checkExclusivityProof(analysis, proposedGroups, &resp.Diagnostics)
 		if resp.Diagnostics.HasError() {
 			return
 		}
@@ -340,24 +357,29 @@ func (r *sharedDriveAccessPolicyResource) Create(ctx context.Context, req resour
 		return
 	}
 
+	preAnalysis, err := r.c.GetSharedDriveAccessAnalysis(ctx, driveID)
+	if err != nil {
+		appendClientError(&resp.Diagnostics, diagContext{
+			Action:       "inspect shared drive baseline before creating access policy",
+			ResourceType: "unifidrive_shared_drive_access_policy",
+			ResourceID:   driveID,
+			Secrets:      r.secrets,
+		}, err)
+		return
+	}
+	if err := checkCreateAccessPolicyBaseline(preAnalysis, members, groups); err != nil {
+		resp.Diagnostics.AddError("Existing access policy differs on NAS", err.Error())
+		return
+	}
 	if plan.RequireExclusivityProof.ValueBool() {
-		preAnalysis, err := r.c.GetSharedDriveAccessAnalysis(ctx, driveID)
-		if err != nil {
-			appendClientError(&resp.Diagnostics, diagContext{
-				Action:       "verify shared drive exclusivity before creating access policy",
-				ResourceType: "unifidrive_shared_drive_access_policy",
-				ResourceID:   driveID,
-				Secrets:      r.secrets,
-			}, err)
-			return
-		}
-		checkExclusivityProof(preAnalysis, &resp.Diagnostics)
+		checkExclusivityProof(preAnalysis, groups, &resp.Diagnostics)
 		if resp.Diagnostics.HasError() {
 			return
 		}
 	}
 
-	if _, err := r.c.ReconcileDriveAccessPolicy(ctx, driveID, members, groups, ""); err != nil {
+	baselineDigest := client.AccessPolicyDigest(driveID, preAnalysis.DirectUsers, preAnalysis.DirectGroups)
+	if _, err := r.c.ReconcileDriveAccessPolicy(ctx, driveID, members, groups, baselineDigest); err != nil {
 		appendClientError(&resp.Diagnostics, diagContext{
 			Action:       "apply shared drive access policy",
 			ResourceType: "unifidrive_shared_drive_access_policy",
@@ -376,6 +398,12 @@ func (r *sharedDriveAccessPolicyResource) Create(ctx context.Context, req resour
 			Secrets:      r.secrets,
 		}, err)
 		return
+	}
+	if plan.RequireExclusivityProof.ValueBool() {
+		checkExclusivityProof(analysis, groups, &resp.Diagnostics)
+		if resp.Diagnostics.HasError() {
+			return
+		}
 	}
 
 	state := accessPolicyModelFromAnalysis(ctx, analysis, plan.RequireExclusivityProof, &resp.Diagnostics)
@@ -469,7 +497,7 @@ func (r *sharedDriveAccessPolicyResource) Update(ctx context.Context, req resour
 			}, err)
 			return
 		}
-		checkExclusivityProof(preAnalysis, &resp.Diagnostics)
+		checkExclusivityProof(preAnalysis, groups, &resp.Diagnostics)
 		if resp.Diagnostics.HasError() {
 			return
 		}
@@ -495,6 +523,12 @@ func (r *sharedDriveAccessPolicyResource) Update(ctx context.Context, req resour
 		}, err)
 		return
 	}
+	if plan.RequireExclusivityProof.ValueBool() {
+		checkExclusivityProof(analysis, groups, &resp.Diagnostics)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+	}
 
 	updated := accessPolicyModelFromAnalysis(ctx, analysis, plan.RequireExclusivityProof, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
@@ -513,13 +547,50 @@ func (r *sharedDriveAccessPolicyResource) Delete(_ context.Context, _ resource.D
 }
 
 func (r *sharedDriveAccessPolicyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	id := strings.TrimSpace(req.ID)
-	if id == "" {
-		resp.Diagnostics.AddError("Invalid import ID", "Import ID must be a non-empty shared_drive_id.")
+	if strings.TrimSpace(req.ID) == "" || strings.TrimSpace(req.ID) != req.ID {
+		resp.Diagnostics.AddError("Invalid import ID", "Import ID must be a non-empty shared_drive_id without leading or trailing whitespace.")
 		return
 	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), id)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("shared_drive_id"), id)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("shared_drive_id"), req.ID)...)
+}
+
+func extractKnownAccessPolicySets(ctx context.Context, membersSet, groupsSet types.Set, diags *diag.Diagnostics) ([]client.DriveMember, []client.DriveGroup, bool) {
+	if membersSet.IsNull() || membersSet.IsUnknown() || groupsSet.IsNull() || groupsSet.IsUnknown() {
+		return nil, nil, false
+	}
+	var rawMembers []sharedDriveMemberModel
+	diags.Append(membersSet.ElementsAs(ctx, &rawMembers, false)...)
+	if diags.HasError() {
+		return nil, nil, false
+	}
+	members := make([]client.DriveMember, 0, len(rawMembers))
+	for _, m := range rawMembers {
+		if m.UserID.IsUnknown() || m.Role.IsUnknown() {
+			return nil, nil, false
+		}
+		members = append(members, client.DriveMember{
+			ID:   m.UserID.ValueString(),
+			Role: m.Role.ValueString(),
+		})
+	}
+
+	var rawGroups []sharedDriveGroupModel
+	diags.Append(groupsSet.ElementsAs(ctx, &rawGroups, false)...)
+	if diags.HasError() {
+		return nil, nil, false
+	}
+	groups := make([]client.DriveGroup, 0, len(rawGroups))
+	for _, g := range rawGroups {
+		if g.GroupID.IsUnknown() || g.Role.IsUnknown() {
+			return nil, nil, false
+		}
+		groups = append(groups, client.DriveGroup{
+			ID:   g.GroupID.ValueString(),
+			Role: g.Role.ValueString(),
+		})
+	}
+	return members, groups, true
 }
 
 func extractAccessPolicySets(ctx context.Context, membersSet, groupsSet types.Set, diags *diag.Diagnostics) ([]client.DriveMember, []client.DriveGroup) {
@@ -543,6 +614,22 @@ func extractAccessPolicySets(ctx context.Context, membersSet, groupsSet types.Se
 		})
 	}
 	return members, groups
+}
+
+func checkCreateAccessPolicyBaseline(live client.SharedDriveAccessAnalysis, desiredMembers []client.DriveMember, desiredGroups []client.DriveGroup) error {
+	if len(live.DirectUsers) == 0 && len(live.DirectGroups) == 0 {
+		return nil
+	}
+	liveDigest := client.AccessPolicyDigest(live.DriveID, live.DirectUsers, live.DirectGroups)
+	wantDigest := client.AccessPolicyDigest(live.DriveID, desiredMembers, desiredGroups)
+	if liveDigest == wantDigest {
+		return nil
+	}
+	return fmt.Errorf(
+		"shared drive %q (%s) already has %d direct user grant(s) and %d direct group grant(s) on the NAS that differ from this configuration. "+
+			"To prevent silently overwriting or revoking existing permissions, import the existing policy first (`tofu import unifidrive_shared_drive_access_policy.<name> %s`) and review the plan before applying.",
+		live.DriveName, live.DriveID, len(live.DirectUsers), len(live.DirectGroups), live.DriveID,
+	)
 }
 
 func accessPolicyModelFromAnalysis(
@@ -609,10 +696,23 @@ func accessPolicyModelFromAnalysis(
 	}
 }
 
-func checkExclusivityProof(a client.SharedDriveAccessAnalysis, diags *diag.Diagnostics) {
+func checkExclusivityProof(a client.SharedDriveAccessAnalysis, proposedGroups []client.DriveGroup, diags *diag.Diagnostics) {
+	unverifiableSet := make(map[string]bool, len(a.UnverifiableChannels))
+	for _, ch := range a.UnverifiableChannels {
+		unverifiableSet[ch] = true
+	}
+	for _, ch := range a.UnverifiableProposedGroups(proposedGroups) {
+		unverifiableSet[ch] = true
+	}
+	unverifiable := make([]string, 0, len(unverifiableSet))
+	for ch := range unverifiableSet {
+		unverifiable = append(unverifiable, ch)
+	}
+	sort.Strings(unverifiable)
+
 	var reasons []string
-	if !a.ExclusivityVerifiable {
-		reasons = append(reasons, fmt.Sprintf("access exclusivity is not fully verifiable (unverifiable channels: %s)", strings.Join(a.UnverifiableChannels, ", ")))
+	if !a.ExclusivityVerifiable || len(unverifiable) > 0 {
+		reasons = append(reasons, fmt.Sprintf("access exclusivity is not fully verifiable (unverifiable channels: %s)", strings.Join(unverifiable, ", ")))
 	}
 	if len(a.NFSExports) > 0 {
 		clients := make([]string, 0, len(a.NFSExports))

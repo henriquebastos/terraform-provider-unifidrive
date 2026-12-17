@@ -38,6 +38,12 @@ var (
 //     permanently wipes all existing snapshots including locked ones).
 //   - Setting `schedule_enabled = false` pauses scheduling via PUT without
 //     deleting existing snapshots.
+//   - First-time `Create` fails closed if the drive already has a differing
+//     enabled snapshot policy on the NAS (requiring `import` first) and passes
+//     the verified baseline `SnapshotPolicyDigest` to `PutSharedDriveSnapshotPolicy`.
+//   - `Read` / `ImportState` fail closed when no snapshot policy is enabled on
+//     the drive (`!live.Policy.Enabled`), distinguishing absent policies from
+//     existing paused policies (`Enabled=true, Schedule.Enable=false`).
 //   - Lowering `max_snapshots` below `existing_snapshot_count` is blocked
 //     unless `allow_prune_existing_snapshots = true`.
 //   - `Delete` is detach-only with an explicit warning.
@@ -77,6 +83,8 @@ func (r *sharedDriveSnapshotPolicyResource) Schema(_ context.Context, _ resource
 	const (
 		descResource = "Manages the snapshot retention and schedule policy for a UniFi Drive shared drive via `PUT /proxy/drive/api/v1/snapshot-settings/shared/:name`.\n\n" +
 			"**Snapshots are NOT independent backups** (`independent_backup` is always `false`): UniFi Drive Btrfs snapshots live on the same storage pool and do not protect against pool or hardware loss.\n\n" +
+			"**Adopt before overwriting**: creating a new `unifidrive_shared_drive_snapshot_policy` on a drive that already has a differing enabled snapshot policy on the NAS is rejected; " +
+			"import the existing policy first (`tofu import unifidrive_shared_drive_snapshot_policy.<name> <shared_drive_id>`).\n\n" +
 			"**Non-destructive pause and detach**: this provider NEVER calls `DELETE /v1/snapshot-settings/shared/:name` (which permanently removes all existing snapshots including locked ones). " +
 			"Set `schedule_enabled = false` to pause scheduled snapshots safely via `PUT`. Destroying this resource only detaches it from state without deleting existing snapshots.\n\n" +
 			"**Pruning guard**: lowering `max_snapshots` below `existing_snapshot_count` is blocked unless `allow_prune_existing_snapshots = true` because Drive immediately deletes the oldest unlocked snapshots to match the lower cap."
@@ -200,6 +208,10 @@ func (r *sharedDriveSnapshotPolicyResource) ValidateConfig(ctx context.Context, 
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	validateNoOuterWhitespaceID(cfg.SharedDriveID, path.Root("shared_drive_id"), "shared_drive_id", &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	if cfg.ScheduleEnabled.IsUnknown() || cfg.MaxSnapshots.IsUnknown() ||
 		cfg.Weekdays.IsUnknown() || cfg.Monthdays.IsUnknown() ||
 		cfg.FirstRunTime.IsUnknown() || cfg.LastRunTime.IsUnknown() ||
@@ -251,6 +263,12 @@ func (r *sharedDriveSnapshotPolicyResource) ModifyPlan(ctx context.Context, req 
 				Secrets:      r.secrets,
 			}, err)
 			return
+		}
+		if snapshotPolicyFieldsKnown(plan) {
+			if err := checkCreateSnapshotPolicyBaseline(live, snapshotPolicyFromModelWithDefaults(plan)); err != nil {
+				resp.Diagnostics.AddError("Existing snapshot policy differs on NAS", err.Error())
+				return
+			}
 		}
 		checkSnapshotPruneGuard(plan, live, &resp.Diagnostics)
 		return
@@ -345,7 +363,25 @@ func (r *sharedDriveSnapshotPolicyResource) Create(ctx context.Context, req reso
 
 	driveID := plan.SharedDriveID.ValueString()
 	desired := snapshotPolicyFromModelWithDefaults(plan)
+
+	live, err := r.c.GetSharedDriveSnapshotState(ctx, driveID)
+	if err != nil {
+		appendClientError(&resp.Diagnostics, diagContext{
+			Action:       "inspect shared drive snapshot baseline before creating policy",
+			ResourceType: "unifidrive_shared_drive_snapshot_policy",
+			ResourceID:   driveID,
+			Secrets:      r.secrets,
+		}, err)
+		return
+	}
+	if err := checkCreateSnapshotPolicyBaseline(live, desired); err != nil {
+		resp.Diagnostics.AddError("Existing snapshot policy differs on NAS", err.Error())
+		return
+	}
+
+	baselineDigest := client.SnapshotPolicyDigest(driveID, live.Policy)
 	after, err := r.c.PutSharedDriveSnapshotPolicy(ctx, driveID, desired, client.SnapshotApplyOptions{
+		ExpectedDigest:              baselineDigest,
 		AllowPruneExistingSnapshots: plan.AllowPruneExistingSnapshots.ValueBool(),
 	})
 	if err != nil {
@@ -388,6 +424,19 @@ func (r *sharedDriveSnapshotPolicyResource) Read(ctx context.Context, req resour
 			ResourceID:   driveID,
 			Secrets:      r.secrets,
 		}, err)
+		return
+	}
+
+	// Fail-closed: distinguish an absent snapshot policy (Enabled == false, e.g.
+	// settingId=null and maxCount=0) from an existing paused policy (Enabled == true,
+	// Schedule.Enable == false). Never emit an invalid max_snapshots=0 state.
+	if !live.Policy.Enabled {
+		resp.Diagnostics.AddError(
+			"Snapshot policy not enabled on shared drive",
+			fmt.Sprintf("Shared drive %q (%s) does not have an enabled snapshot policy on the NAS (settingId is absent and max_snapshots is %d). "+
+				"Cannot read or import an absent snapshot policy: create a new `unifidrive_shared_drive_snapshot_policy` resource instead, or detach this resource from state if it was disabled externally.",
+				live.DriveName, driveID, live.Policy.MaxSnapshots),
+		)
 		return
 	}
 
@@ -452,13 +501,46 @@ func (r *sharedDriveSnapshotPolicyResource) Delete(_ context.Context, _ resource
 }
 
 func (r *sharedDriveSnapshotPolicyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	id := strings.TrimSpace(req.ID)
-	if id == "" {
-		resp.Diagnostics.AddError("Invalid import ID", "Import ID must be a non-empty shared_drive_id.")
+	if strings.TrimSpace(req.ID) == "" || strings.TrimSpace(req.ID) != req.ID {
+		resp.Diagnostics.AddError("Invalid import ID", "Import ID must be a non-empty shared_drive_id without leading or trailing whitespace.")
 		return
 	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), id)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("shared_drive_id"), id)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("shared_drive_id"), req.ID)...)
+}
+
+func snapshotPolicyFieldsKnown(m sharedDriveSnapshotPolicyModel) bool {
+	return !m.ScheduleEnabled.IsUnknown() && !m.MaxSnapshots.IsUnknown() &&
+		!m.Weekdays.IsUnknown() && !m.Monthdays.IsUnknown() &&
+		!m.FirstRunTime.IsUnknown() && !m.LastRunTime.IsUnknown() &&
+		!m.IntervalMinutes.IsUnknown()
+}
+
+func snapshotPoliciesEquivalent(live, desired client.SnapshotPolicy) bool {
+	if !live.Enabled || live.MaxSnapshots != desired.MaxSnapshots {
+		return false
+	}
+	if live.Schedule.Enable != desired.Schedule.Enable {
+		return false
+	}
+	if !desired.Schedule.Enable {
+		return true
+	}
+	return live.Schedule == desired.Schedule
+}
+
+func checkCreateSnapshotPolicyBaseline(live client.SharedDriveSnapshotState, desired client.SnapshotPolicy) error {
+	if !live.Policy.Enabled {
+		return nil
+	}
+	if snapshotPoliciesEquivalent(live.Policy, desired) {
+		return nil
+	}
+	return fmt.Errorf(
+		"shared drive %q (%s) already has an enabled snapshot policy on the NAS (max_snapshots=%d, schedule_enabled=%t) that differs from this configuration. "+
+			"Import the existing policy first (`tofu import unifidrive_shared_drive_snapshot_policy.<name> %s`) and review the plan before applying.",
+		live.DriveName, live.DriveID, live.Policy.MaxSnapshots, live.Policy.Schedule.Enable, live.DriveID,
+	)
 }
 
 func snapshotPolicyFromModelWithDefaults(m sharedDriveSnapshotPolicyModel) client.SnapshotPolicy {
@@ -509,11 +591,12 @@ func snapshotPolicyModelFromState(st client.SharedDriveSnapshotState, ref shared
 	lastRun := types.StringValue(sched.LastRunTime)
 	interval := types.Int64Value(int64(sched.Interval))
 
-	// When schedule_enabled is false and the NAS returned blank/zero schedule
-	// fields, preserve prior configured schedule fields to avoid spurious drift
-	// on firmware that clears inactive schedule metadata.
-	if !sched.Enable && sched.Weekdays == "" && sched.Monthdays == "" &&
-		sched.FirstRunTime == "" && sched.LastRunTime == "" && sched.Interval == 0 {
+	// When schedule_enabled is false (paused), Drive 4.6.4 firmware may either
+	// clear inactive schedule fields or retain a prior inactive schedule window.
+	// Consistently preserve configured inactive schedule fields from ref (plan or
+	// prior state) so paused policies never cause Terraform plan-vs-apply
+	// consistency errors.
+	if !sched.Enable {
 		if !ref.Weekdays.IsNull() && !ref.Weekdays.IsUnknown() {
 			weekdays = ref.Weekdays
 		}

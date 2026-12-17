@@ -144,7 +144,8 @@ make test-upgrade  # OpenTofu/Terraform CLI E2E tests (TOCTOU, upstream v0 upgra
 make lint          # golangci-lint
 make generate      # format examples and regenerate docs/ with tfplugindocs
 make probe         # run read-only endpoint discovery probe against a NAS
-make test-acc      # read-only hardware acceptance tests (TF_ACC=1; auto-selects API-key v2 or session v1 suite)
+make test-acc            # read-only hardware acceptance tests only (TF_ACC=1; never executes disposable writes)
+make test-acc-disposable # opt-in disposable tfacc_<rand> write acceptance test (requires UNIFIDRIVE_ACC_ALLOW_DISPOSABLE_WRITES=1)
 
 # Run only the read-only API-key v2 hardware acceptance test directly:
 TF_ACC=1 UNIFIDRIVE_URL="https://192.0.2.10" UNIFIDRIVE_API_KEY="<key>" \

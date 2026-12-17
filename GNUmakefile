@@ -55,17 +55,30 @@ test-upgrade:
 		echo "error: zero TestCLI tests executed or passed" >&2; exit 1; \
 	fi
 
-# Read-only acceptance tests against a real NAS:
+# Read-only acceptance tests against a real NAS (never executes disposable writes):
 #   - API key v2 inventory: UNIFIDRIVE_URL + UNIFIDRIVE_API_KEY
 #     (or run directly: TF_ACC=1 go test -v -count=1 -run '^TestAccHardwareReadOnlyV2$' ./internal/provider/...)
 #   - Local session v1 drives: UNIFIDRIVE_URL + UNIFIDRIVE_USERNAME + UNIFIDRIVE_PASSWORD
 test-acc:
 	@if [ -n "$(TOFU)" ]; then \
 		TF_ACC=1 TF_ACC_TERRAFORM_PATH="$(TOFU)" TF_ACC_PROVIDER_HOST="registry.opentofu.org" \
-			go test -v -count=1 -run '^TestAcc' -timeout 30m ./internal/provider/...; \
+			go test -v -count=1 -run '^(TestAccDrivesDataSource|TestAccHardwareReadOnlyV2)$$' -timeout 30m ./internal/provider/...; \
 	elif [ -n "$(TERRAFORM)" ]; then \
 		TF_ACC=1 TF_ACC_TERRAFORM_PATH="$(TERRAFORM)" TF_ACC_PROVIDER_HOST="registry.terraform.io" \
-			go test -v -count=1 -run '^TestAcc' -timeout 30m ./internal/provider/...; \
+			go test -v -count=1 -run '^(TestAccDrivesDataSource|TestAccHardwareReadOnlyV2)$$' -timeout 30m ./internal/provider/...; \
+	else \
+		echo "neither tofu nor terraform found in PATH" >&2; exit 1; \
+	fi
+
+# Explicit opt-in disposable write acceptance test (requires UNIFIDRIVE_ACC_ALLOW_DISPOSABLE_WRITES=1
+# and local session credentials; creates/cleans up a single tfacc_<8-hex> share only):
+test-acc-disposable:
+	@if [ -n "$(TOFU)" ]; then \
+		TF_ACC=1 TF_ACC_TERRAFORM_PATH="$(TOFU)" TF_ACC_PROVIDER_HOST="registry.opentofu.org" \
+			go test -v -count=1 -run '^TestAccHardwareDisposableV1$$' -timeout 20m ./internal/provider/...; \
+	elif [ -n "$(TERRAFORM)" ]; then \
+		TF_ACC=1 TF_ACC_TERRAFORM_PATH="$(TERRAFORM)" TF_ACC_PROVIDER_HOST="registry.terraform.io" \
+			go test -v -count=1 -run '^TestAccHardwareDisposableV1$$' -timeout 20m ./internal/provider/...; \
 	else \
 		echo "neither tofu nor terraform found in PATH" >&2; exit 1; \
 	fi
@@ -78,4 +91,4 @@ probe:
 	fi
 	go run -ldflags "$(LDFLAGS)" ./cmd/unifidrive-probe $(PROBE_ARGS)
 
-.PHONY: default build install lint generate docs fmt test test-tofu test-tf test-upgrade test-acc testacc probe
+.PHONY: default build install lint generate docs fmt test test-tofu test-tf test-upgrade test-acc test-acc-disposable testacc probe

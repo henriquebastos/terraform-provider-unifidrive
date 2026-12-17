@@ -21,18 +21,23 @@ import (
 const privateKeyAccessGrantDigest = "access_grant_digest"
 
 var (
-	_ resource.ResourceWithConfigure   = (*sharedDriveAccessGrantResource)(nil)
-	_ resource.ResourceWithImportState = (*sharedDriveAccessGrantResource)(nil)
-	_ resource.ResourceWithModifyPlan  = (*sharedDriveAccessGrantResource)(nil)
+	_ resource.ResourceWithConfigure      = (*sharedDriveAccessGrantResource)(nil)
+	_ resource.ResourceWithImportState    = (*sharedDriveAccessGrantResource)(nil)
+	_ resource.ResourceWithModifyPlan     = (*sharedDriveAccessGrantResource)(nil)
+	_ resource.ResourceWithValidateConfig = (*sharedDriveAccessGrantResource)(nil)
 )
 
 // sharedDriveAccessGrantResource: resource "unifidrive_shared_drive_access_grant".
 //
 // Additive, surgical single-principal RBAC grant for a shared drive:
 //   - Preserves all other user and group grants on the shared drive.
+//   - First-time `Create` fails closed if this principal already holds a
+//     differing role on the NAS (requiring `import` first) and passes the
+//     verified baseline `AccessGrantDigest` to `UpsertDriveAccessGrant`.
 //   - Scoped TOCTOU digest covers ONLY this (shared_drive_id, principal_type,
 //     principal_id) tuple so concurrent grants on the same drive never conflict.
-//   - `Delete` revokes ONLY this principal; if the parent drive has already
+//   - `Delete` requires a valid `AccessGrantDigest` whenever the parent drive
+//     exists and revokes ONLY this principal; if the parent drive has already
 //     vanished (`ErrDriveNotFound`), emits a warning and detaches cleanly
 //     without deadlocking.
 type sharedDriveAccessGrantResource struct {
@@ -61,6 +66,8 @@ func (r *sharedDriveAccessGrantResource) Schema(_ context.Context, _ resource.Sc
 		descResource = "Manages a single additive RBAC access grant for one user or group on a UniFi Drive shared drive.\n\n" +
 			"All operations are surgical: granting, updating, or revoking this principal preserves every other user and group grant on the drive. " +
 			"Do not combine this resource with `unifidrive_shared_drive_access_policy` on the same shared drive.\n\n" +
+			"**Adopt before overwriting**: creating a new `unifidrive_shared_drive_access_grant` when the principal already holds a differing role on the NAS is rejected; " +
+			"import the existing grant first (`tofu import unifidrive_shared_drive_access_grant.<name> <shared_drive_id>:<principal_type>:<principal_id>`).\n\n" +
 			"**Fail-closed parent checks**: if the parent shared drive disappears, `Read` fails closed instead of silently proposing recreation. " +
 			"If the parent drive exists and only this single grant was revoked externally, `Read` removes this grant from state so the next plan proposes re-creating it. " +
 			"If the parent drive is already gone during `Delete`, the provider emits a warning and removes the grant from state cleanly without deadlocking."
@@ -112,8 +119,18 @@ func (r *sharedDriveAccessGrantResource) Configure(_ context.Context, req resour
 	r.c, r.secrets = clientFrom(req.ProviderData, &resp.Diagnostics)
 }
 
+func (r *sharedDriveAccessGrantResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var cfg sharedDriveAccessGrantModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	validateNoOuterWhitespaceID(cfg.SharedDriveID, path.Root("shared_drive_id"), "shared_drive_id", &resp.Diagnostics)
+	validateNoOuterWhitespaceID(cfg.PrincipalID, path.Root("principal_id"), "principal_id", &resp.Diagnostics)
+}
+
 func (r *sharedDriveAccessGrantResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	// Destroy plan: verify scoped digest when parent exists, or warn cleanly when parent vanished.
+	// Destroy plan: require valid prior digest when parent exists, or warn cleanly when parent vanished.
 	if req.Plan.Raw.IsNull() {
 		var state sharedDriveAccessGrantModel
 		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -143,11 +160,11 @@ func (r *sharedDriveAccessGrantResource) ModifyPlan(ctx context.Context, req res
 		}
 		exists, liveRole := lookupGrantInDrive(live, pType, pID)
 		liveDigest := client.AccessGrantDigest(driveID, pType, pID, exists, liveRole)
-		priorDigest, _ := getOptionalPrivateDigest(ctx, req.Private, privateKeyAccessGrantDigest, &resp.Diagnostics)
+		priorDigest := requirePrivateDigest(ctx, req.Private, privateKeyAccessGrantDigest, &resp.Diagnostics)
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		if priorDigest != "" && liveDigest != priorDigest {
+		if liveDigest != priorDigest {
 			appendClientError(&resp.Diagnostics, diagContext{
 				Action:       "plan access grant revocation",
 				ResourceType: "unifidrive_shared_drive_access_grant",
@@ -177,7 +194,8 @@ func (r *sharedDriveAccessGrantResource) ModifyPlan(ctx context.Context, req res
 			return
 		}
 		driveID := plan.SharedDriveID.ValueString()
-		if _, err := r.c.LookupSharedDriveByID(ctx, driveID, ""); err != nil {
+		live, err := r.c.LookupSharedDriveByID(ctx, driveID, "")
+		if err != nil {
 			appendClientError(&resp.Diagnostics, diagContext{
 				Action:       "verify parent shared drive for access grant",
 				ResourceType: "unifidrive_shared_drive_access_grant",
@@ -185,6 +203,11 @@ func (r *sharedDriveAccessGrantResource) ModifyPlan(ctx context.Context, req res
 				Secrets:      r.secrets,
 			}, err)
 			return
+		}
+		if !plan.PrincipalType.IsUnknown() && !plan.PrincipalID.IsUnknown() && !plan.Role.IsUnknown() {
+			if err := checkCreateAccessGrantBaseline(live, plan.PrincipalType.ValueString(), plan.PrincipalID.ValueString(), plan.Role.ValueString()); err != nil {
+				resp.Diagnostics.AddError("Existing access grant differs on NAS", err.Error())
+			}
 		}
 		return
 	}
@@ -279,7 +302,24 @@ func (r *sharedDriveAccessGrantResource) Create(ctx context.Context, req resourc
 	pID := plan.PrincipalID.ValueString()
 	role := plan.Role.ValueString()
 
-	if _, err := r.c.UpsertDriveAccessGrant(ctx, driveID, pType, pID, role, ""); err != nil {
+	live, err := r.c.LookupSharedDriveByID(ctx, driveID, "")
+	if err != nil {
+		appendClientError(&resp.Diagnostics, diagContext{
+			Action:       "inspect shared drive baseline before creating access grant",
+			ResourceType: "unifidrive_shared_drive_access_grant",
+			ResourceID:   driveID,
+			Secrets:      r.secrets,
+		}, err)
+		return
+	}
+	if err := checkCreateAccessGrantBaseline(live, pType, pID, role); err != nil {
+		resp.Diagnostics.AddError("Existing access grant differs on NAS", err.Error())
+		return
+	}
+
+	exists, liveRole := lookupGrantInDrive(live, pType, pID)
+	baselineDigest := client.AccessGrantDigest(driveID, pType, pID, exists, liveRole)
+	if _, err := r.c.UpsertDriveAccessGrant(ctx, driveID, pType, pID, role, baselineDigest); err != nil {
 		appendClientError(&resp.Diagnostics, diagContext{
 			Action:       "create shared drive access grant",
 			ResourceType: "unifidrive_shared_drive_access_grant",
@@ -391,14 +431,34 @@ func (r *sharedDriveAccessGrantResource) Delete(ctx context.Context, req resourc
 		return
 	}
 
-	expectedDigest, _ := getOptionalPrivateDigest(ctx, req.Private, privateKeyAccessGrantDigest, &resp.Diagnostics)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
 	driveID := state.SharedDriveID.ValueString()
 	pType := state.PrincipalType.ValueString()
 	pID := state.PrincipalID.ValueString()
+
+	// Check whether parent drive exists first: confirmed ErrDriveNotFound
+	// detaches cleanly with warning (no deadlock), whereas an existing parent
+	// MUST carry a valid private precondition digest before revoking.
+	if _, err := r.c.LookupSharedDriveByID(ctx, driveID, ""); err != nil {
+		if errors.Is(err, client.ErrDriveNotFound) {
+			resp.Diagnostics.AddWarning(
+				"Parent shared drive not found during grant revoke",
+				fmt.Sprintf("Shared drive %q was not found on the NAS; removing access grant (%s %q) from state cleanly.", driveID, pType, pID),
+			)
+			return
+		}
+		appendClientError(&resp.Diagnostics, diagContext{
+			Action:       "verify parent shared drive before revoking access grant",
+			ResourceType: "unifidrive_shared_drive_access_grant",
+			ResourceID:   driveID,
+			Secrets:      r.secrets,
+		}, err)
+		return
+	}
+
+	expectedDigest := requirePrivateDigest(ctx, req.Private, privateKeyAccessGrantDigest, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 
 	err := r.c.RevokeDriveAccessGrant(ctx, driveID, pType, pID, expectedDigest)
 	if err != nil {
@@ -421,12 +481,12 @@ func (r *sharedDriveAccessGrantResource) Delete(ctx context.Context, req resourc
 func (r *sharedDriveAccessGrantResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	parts := strings.Split(req.ID, ":")
 	if len(parts) != 3 ||
-		strings.TrimSpace(parts[0]) == "" ||
+		strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[0]) != parts[0] ||
 		(parts[1] != client.PrincipalTypeUser && parts[1] != client.PrincipalTypeGroup) ||
-		strings.TrimSpace(parts[2]) == "" {
+		strings.TrimSpace(parts[2]) == "" || strings.TrimSpace(parts[2]) != parts[2] {
 		resp.Diagnostics.AddError(
 			"Invalid access grant import ID",
-			"Expected format `<shared_drive_id>:<principal_type>:<principal_id>` where `principal_type` is `user` or `group`.",
+			"Expected format `<shared_drive_id>:<principal_type>:<principal_id>` without whitespace padding where `principal_type` is `user` or `group`.",
 		)
 		return
 	}
@@ -435,6 +495,18 @@ func (r *sharedDriveAccessGrantResource) ImportState(ctx context.Context, req re
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("shared_drive_id"), driveID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("principal_type"), pType)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("principal_id"), pID)...)
+}
+
+func checkCreateAccessGrantBaseline(live client.Drive, principalType, principalID, desiredRole string) error {
+	exists, liveRole := lookupGrantInDrive(live, principalType, principalID)
+	if !exists || liveRole == desiredRole {
+		return nil
+	}
+	return fmt.Errorf(
+		"access grant for %s %q on shared drive %q (%s) already exists on the NAS with role %q (planned %q). "+
+			"Import the existing grant first (`tofu import unifidrive_shared_drive_access_grant.<name> %s`) instead of overwriting it via Create.",
+		principalType, principalID, live.Name, live.ID, liveRole, desiredRole, formatAccessGrantID(live.ID, principalType, principalID),
+	)
 }
 
 func formatAccessGrantID(driveID, principalType, principalID string) string {

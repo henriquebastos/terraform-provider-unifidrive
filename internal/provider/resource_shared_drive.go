@@ -19,6 +19,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
 )
@@ -43,7 +44,8 @@ var (
 //     quota_policy, recycle_bin, creation-only encryption (WriteOnly pool
 //     password), and creation-only atomic initial_access;
 //   - import and fail-closed read of an existing shared drive (omitted optional
-//     blocks remain unmanaged on adoption with zero drift);
+//     blocks remain unmanaged on adoption with zero drift, and preserve legacy
+//     /v1/drives-only refresh fallback when /v1/shared returns 404/405);
 //   - updates to quota_policy, recycle_bin, and guarded renames (rejected
 //     unless allow_rename = true), all guarded by a fail-closed DriveDigest
 //     TOCTOU precondition;
@@ -95,31 +97,47 @@ var (
 		"group_id": types.StringType,
 		"role":     types.StringType,
 	}
+	sharedDriveQuotaPolicyAttrTypes = map[string]attr.Type{
+		"unlimited":         types.BoolType,
+		"limit_gb":          types.Int64Type,
+		"allow_below_usage": types.BoolType,
+	}
+	sharedDriveRecycleBinAttrTypes = map[string]attr.Type{
+		"enabled": types.BoolType,
+	}
+	sharedDriveEncryptionAttrTypes = map[string]attr.Type{
+		"enabled":          types.BoolType,
+		"pool_password_wo": types.StringType,
+	}
+	sharedDriveInitialAccessAttrTypes = map[string]attr.Type{
+		"members": types.SetType{ElemType: types.ObjectType{AttrTypes: sharedDriveMemberAttrTypes}},
+		"groups":  types.SetType{ElemType: types.ObjectType{AttrTypes: sharedDriveGroupAttrTypes}},
+	}
 )
 
 type sharedDriveResourceModel struct {
-	ID                     types.String                   `tfsdk:"id"`
-	Name                   types.String                   `tfsdk:"name"`
-	Type                   types.String                   `tfsdk:"type"`
-	Status                 types.String                   `tfsdk:"status"`
-	NFSIsolated            types.Bool                     `tfsdk:"nfs_isolated"`
-	Quota                  types.Int64                    `tfsdk:"quota"`
-	ObservedQuotaBytes     types.Int64                    `tfsdk:"observed_quota_bytes"`
-	ObservedQuotaUnlimited types.Bool                     `tfsdk:"observed_quota_unlimited"`
-	ObservedQuotaKnown     types.Bool                     `tfsdk:"observed_quota_known"`
-	ObservedQuotaGB        types.Int64                    `tfsdk:"observed_quota_gb"`
-	UsageBytes             types.Int64                    `tfsdk:"usage_bytes"`
-	SambaRecycleEnabled    types.Bool                     `tfsdk:"samba_recycle_enabled"`
-	Security               types.String                   `tfsdk:"security"`
-	EncryptionStatus       types.String                   `tfsdk:"encryption_status"`
-	SnapshotEnabled        types.Bool                     `tfsdk:"snapshot_enabled"`
-	RemoteBackupEnabled    types.Bool                     `tfsdk:"remote_backup_enabled"`
-	AllowRename            types.Bool                     `tfsdk:"allow_rename"`
-	StoragePoolID          types.String                   `tfsdk:"storage_pool_id"`
-	QuotaPolicy            *sharedDriveQuotaPolicyModel   `tfsdk:"quota_policy"`
-	RecycleBin             *sharedDriveRecycleBinModel    `tfsdk:"recycle_bin"`
-	Encryption             *sharedDriveEncryptionModel    `tfsdk:"encryption"`
-	InitialAccess          *sharedDriveInitialAccessModel `tfsdk:"initial_access"`
+	ID                     types.String `tfsdk:"id"`
+	Name                   types.String `tfsdk:"name"`
+	Type                   types.String `tfsdk:"type"`
+	Status                 types.String `tfsdk:"status"`
+	NFSIsolated            types.Bool   `tfsdk:"nfs_isolated"`
+	Quota                  types.Int64  `tfsdk:"quota"`
+	ObservedQuotaBytes     types.Int64  `tfsdk:"observed_quota_bytes"`
+	ObservedQuotaUnlimited types.Bool   `tfsdk:"observed_quota_unlimited"`
+	ObservedQuotaKnown     types.Bool   `tfsdk:"observed_quota_known"`
+	ObservedQuotaGB        types.Int64  `tfsdk:"observed_quota_gb"`
+	UsageBytes             types.Int64  `tfsdk:"usage_bytes"`
+	SambaRecycleEnabled    types.Bool   `tfsdk:"samba_recycle_enabled"`
+	Security               types.String `tfsdk:"security"`
+	EncryptionStatus       types.String `tfsdk:"encryption_status"`
+	SnapshotEnabled        types.Bool   `tfsdk:"snapshot_enabled"`
+	RemoteBackupEnabled    types.Bool   `tfsdk:"remote_backup_enabled"`
+	AllowRename            types.Bool   `tfsdk:"allow_rename"`
+	StoragePoolID          types.String `tfsdk:"storage_pool_id"`
+	QuotaPolicy            types.Object `tfsdk:"quota_policy"`
+	RecycleBin             types.Object `tfsdk:"recycle_bin"`
+	Encryption             types.Object `tfsdk:"encryption"`
+	InitialAccess          types.Object `tfsdk:"initial_access"`
 }
 
 func newSharedDriveResource() resource.Resource { return &sharedDriveResource{} }
@@ -360,6 +378,70 @@ func (r *sharedDriveResource) Configure(_ context.Context, req resource.Configur
 	r.c, r.secrets = clientFrom(req.ProviderData, &resp.Diagnostics)
 }
 
+func decodeQuotaPolicy(ctx context.Context, obj types.Object, diags *diag.Diagnostics) (*sharedDriveQuotaPolicyModel, bool) {
+	if obj.IsNull() {
+		return nil, true
+	}
+	if obj.IsUnknown() {
+		return nil, false
+	}
+	var m sharedDriveQuotaPolicyModel
+	diags.Append(obj.As(ctx, &m, basetypes.ObjectAsOptions{})...)
+	if diags.HasError() {
+		return nil, false
+	}
+	return &m, true
+}
+
+func decodeRecycleBin(ctx context.Context, obj types.Object, diags *diag.Diagnostics) (*sharedDriveRecycleBinModel, bool) {
+	if obj.IsNull() {
+		return nil, true
+	}
+	if obj.IsUnknown() {
+		return nil, false
+	}
+	var m sharedDriveRecycleBinModel
+	diags.Append(obj.As(ctx, &m, basetypes.ObjectAsOptions{})...)
+	if diags.HasError() {
+		return nil, false
+	}
+	return &m, true
+}
+
+func decodeEncryption(ctx context.Context, obj types.Object, diags *diag.Diagnostics) (*sharedDriveEncryptionModel, bool) {
+	if obj.IsNull() {
+		return nil, true
+	}
+	if obj.IsUnknown() {
+		return nil, false
+	}
+	var m sharedDriveEncryptionModel
+	diags.Append(obj.As(ctx, &m, basetypes.ObjectAsOptions{})...)
+	if diags.HasError() {
+		return nil, false
+	}
+	return &m, true
+}
+
+func decodeInitialAccess(ctx context.Context, obj types.Object, diags *diag.Diagnostics) (*sharedDriveInitialAccessModel, bool) {
+	if obj.IsNull() {
+		return nil, true
+	}
+	if obj.IsUnknown() {
+		return nil, false
+	}
+	var m sharedDriveInitialAccessModel
+	diags.Append(obj.As(ctx, &m, basetypes.ObjectAsOptions{})...)
+	if diags.HasError() {
+		return nil, false
+	}
+	return &m, true
+}
+
+func hasManagedV464Blocks(m sharedDriveResourceModel) bool {
+	return !m.QuotaPolicy.IsNull() || !m.RecycleBin.IsNull() || !m.Encryption.IsNull() || !m.InitialAccess.IsNull()
+}
+
 // ValidateConfig validates static invariants across name, quota_policy,
 // encryption, and initial_access without contacting the NAS.
 func (r *sharedDriveResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
@@ -375,11 +457,11 @@ func (r *sharedDriveResource) ValidateConfig(ctx context.Context, req resource.V
 		}
 	}
 
-	if cfg.QuotaPolicy != nil {
-		uKnown := !cfg.QuotaPolicy.Unlimited.IsUnknown()
-		lKnown := !cfg.QuotaPolicy.LimitGB.IsUnknown()
-		isUnlimited := uKnown && !cfg.QuotaPolicy.Unlimited.IsNull() && cfg.QuotaPolicy.Unlimited.ValueBool()
-		hasLimit := lKnown && !cfg.QuotaPolicy.LimitGB.IsNull()
+	if qp, known := decodeQuotaPolicy(ctx, cfg.QuotaPolicy, &resp.Diagnostics); known && qp != nil {
+		uKnown := !qp.Unlimited.IsUnknown()
+		lKnown := !qp.LimitGB.IsUnknown()
+		isUnlimited := uKnown && !qp.Unlimited.IsNull() && qp.Unlimited.ValueBool()
+		hasLimit := lKnown && !qp.LimitGB.IsNull()
 		if isUnlimited && hasLimit {
 			resp.Diagnostics.AddAttributeError(
 				path.Root("quota_policy"),
@@ -395,9 +477,9 @@ func (r *sharedDriveResource) ValidateConfig(ctx context.Context, req resource.V
 		}
 	}
 
-	if cfg.Encryption != nil {
-		if !cfg.Encryption.Enabled.IsUnknown() && !cfg.Encryption.Enabled.IsNull() && !cfg.Encryption.Enabled.ValueBool() {
-			if !cfg.Encryption.PoolPasswordWO.IsNull() && !cfg.Encryption.PoolPasswordWO.IsUnknown() {
+	if enc, known := decodeEncryption(ctx, cfg.Encryption, &resp.Diagnostics); known && enc != nil {
+		if !enc.Enabled.IsUnknown() && !enc.Enabled.IsNull() && !enc.Enabled.ValueBool() {
+			if !enc.PoolPasswordWO.IsNull() && !enc.PoolPasswordWO.IsUnknown() {
 				resp.Diagnostics.AddAttributeError(
 					path.Root("encryption").AtName("pool_password_wo"),
 					"Unexpected encryption pool password",
@@ -407,9 +489,24 @@ func (r *sharedDriveResource) ValidateConfig(ctx context.Context, req resource.V
 		}
 	}
 
-	if cfg.InitialAccess != nil {
-		validateUniqueMemberSet(ctx, cfg.InitialAccess.Members, path.Root("initial_access").AtName("members"), &resp.Diagnostics)
-		validateUniqueGroupSet(ctx, cfg.InitialAccess.Groups, path.Root("initial_access").AtName("groups"), &resp.Diagnostics)
+	if ia, known := decodeInitialAccess(ctx, cfg.InitialAccess, &resp.Diagnostics); known && ia != nil {
+		validateUniqueMemberSet(ctx, ia.Members, path.Root("initial_access").AtName("members"), &resp.Diagnostics)
+		validateUniqueGroupSet(ctx, ia.Groups, path.Root("initial_access").AtName("groups"), &resp.Diagnostics)
+	}
+}
+
+func validateNoOuterWhitespaceID(val types.String, attrPath path.Path, label string, diags *diag.Diagnostics) {
+	if val.IsNull() || val.IsUnknown() {
+		return
+	}
+	raw := val.ValueString()
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		diags.AddAttributeError(attrPath, "Blank "+label, fmt.Sprintf("%s must be non-empty.", label))
+		return
+	}
+	if trimmed != raw {
+		diags.AddAttributeError(attrPath, "Whitespace-padded "+label, fmt.Sprintf("%s must not contain leading or trailing whitespace.", label))
 	}
 }
 
@@ -427,16 +524,21 @@ func validateUniqueMemberSet(ctx context.Context, set types.Set, attrPath path.P
 		if e.UserID.IsNull() || e.UserID.IsUnknown() {
 			continue
 		}
-		id := strings.TrimSpace(e.UserID.ValueString())
-		if id == "" {
+		raw := e.UserID.ValueString()
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
 			diags.AddAttributeError(attrPath, "Blank user_id", "Each member entry must have a non-blank user_id.")
 			return
 		}
-		if seen[id] {
-			diags.AddAttributeError(attrPath, "Duplicate user_id in members", fmt.Sprintf("User %q appears more than once in members; each user may have only one role per shared drive.", id))
+		if trimmed != raw {
+			diags.AddAttributeError(attrPath, "Whitespace-padded user_id", fmt.Sprintf("user_id %q must not contain leading or trailing whitespace.", raw))
 			return
 		}
-		seen[id] = true
+		if seen[raw] {
+			diags.AddAttributeError(attrPath, "Duplicate user_id in members", fmt.Sprintf("User %q appears more than once in members; each user may have only one role per shared drive.", raw))
+			return
+		}
+		seen[raw] = true
 	}
 }
 
@@ -454,16 +556,21 @@ func validateUniqueGroupSet(ctx context.Context, set types.Set, attrPath path.Pa
 		if e.GroupID.IsNull() || e.GroupID.IsUnknown() {
 			continue
 		}
-		id := strings.TrimSpace(e.GroupID.ValueString())
-		if id == "" {
+		raw := e.GroupID.ValueString()
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
 			diags.AddAttributeError(attrPath, "Blank group_id", "Each group entry must have a non-blank group_id.")
 			return
 		}
-		if seen[id] {
-			diags.AddAttributeError(attrPath, "Duplicate group_id in groups", fmt.Sprintf("Group %q appears more than once in groups; each group may have only one role per shared drive.", id))
+		if trimmed != raw {
+			diags.AddAttributeError(attrPath, "Whitespace-padded group_id", fmt.Sprintf("group_id %q must not contain leading or trailing whitespace.", raw))
 			return
 		}
-		seen[id] = true
+		if seen[raw] {
+			diags.AddAttributeError(attrPath, "Duplicate group_id in groups", fmt.Sprintf("Group %q appears more than once in groups; each group may have only one role per shared drive.", raw))
+			return
+		}
+		seen[raw] = true
 	}
 }
 
@@ -498,8 +605,13 @@ func (r *sharedDriveResource) planCreate(ctx context.Context, req resource.Modif
 		return
 	}
 
-	if plan.Encryption != nil && !plan.Encryption.Enabled.IsUnknown() && plan.Encryption.Enabled.ValueBool() {
-		if cfg.Encryption == nil || cfg.Encryption.PoolPasswordWO.IsNull() {
+	planEnc, planEncKnown := decodeEncryption(ctx, plan.Encryption, &resp.Diagnostics)
+	cfgEnc, cfgEncKnown := decodeEncryption(ctx, cfg.Encryption, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if planEncKnown && planEnc != nil && !planEnc.Enabled.IsUnknown() && planEnc.Enabled.ValueBool() {
+		if cfgEncKnown && (cfgEnc == nil || cfgEnc.PoolPasswordWO.IsNull()) {
 			resp.Diagnostics.AddAttributeError(
 				path.Root("encryption").AtName("pool_password_wo"),
 				"Missing encryption pool password",
@@ -589,32 +701,45 @@ func (r *sharedDriveResource) planCreate(ctx context.Context, req resource.Modif
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("storage_pool_id"), pool)...)
 
 	var summaryParts []string
-	if q, ok := desiredQuotaGB(plan.QuotaPolicy); ok {
-		if q == -1 {
-			summaryParts = append(summaryParts, "unlimited quota")
+	if qp, qpKnown := decodeQuotaPolicy(ctx, plan.QuotaPolicy, &resp.Diagnostics); qpKnown {
+		if q, ok := desiredQuotaGB(qp); ok {
+			if q == -1 {
+				summaryParts = append(summaryParts, "unlimited quota")
+			} else {
+				summaryParts = append(summaryParts, fmt.Sprintf("%d GB quota", q))
+			}
 		} else {
-			summaryParts = append(summaryParts, fmt.Sprintf("%d GB quota", q))
+			summaryParts = append(summaryParts, "unlimited quota")
 		}
-	} else {
-		summaryParts = append(summaryParts, "unlimited quota")
 	}
-	if plan.Encryption != nil && !plan.Encryption.Enabled.IsUnknown() && plan.Encryption.Enabled.ValueBool() {
+	if planEncKnown && planEnc != nil && !planEnc.Enabled.IsUnknown() && planEnc.Enabled.ValueBool() {
 		summaryParts = append(summaryParts, "encrypted")
-	} else {
+	} else if planEncKnown {
 		summaryParts = append(summaryParts, "unencrypted")
 	}
-	if plan.RecycleBin != nil && !plan.RecycleBin.Enabled.IsUnknown() && plan.RecycleBin.Enabled.ValueBool() {
+	if rb, rbKnown := decodeRecycleBin(ctx, plan.RecycleBin, &resp.Diagnostics); rbKnown && rb != nil && !rb.Enabled.IsUnknown() && rb.Enabled.ValueBool() {
 		summaryParts = append(summaryParts, "SMB recycle bin enabled")
 	}
-	if plan.InitialAccess != nil {
+	if !plan.InitialAccess.IsNull() && !plan.InitialAccess.IsUnknown() {
 		summaryParts = append(summaryParts, "atomic initial_access grants")
-	} else {
+	} else if plan.InitialAccess.IsNull() {
 		summaryParts = append(summaryParts, "no initial member")
 	}
 	resp.Diagnostics.AddWarning("Creating a shared drive",
 		fmt.Sprintf("%q will be created empty on pool %s (%s, not exported to any NFS client). "+
 			"Note: if both state and a previously managed drive with this name disappeared from the NAS, the provider cannot detect prior history and will create a new empty drive.",
 			plan.Name.ValueString(), pool, strings.Join(summaryParts, ", ")))
+}
+
+func (r *sharedDriveResource) lookupSharedDriveForResource(ctx context.Context, id, expectedName string, requireRich bool) (client.Drive, error) {
+	d, err := r.c.LookupSharedDriveByID(ctx, id, expectedName)
+	if err == nil {
+		return d, nil
+	}
+	if !requireRich && client.IsMissingRouteError(err, "/shared", "/proxy/drive/api/v1/shared") {
+		return r.c.LookupDriveByID(ctx, id, expectedName)
+	}
+	return client.Drive{}, err
 }
 
 func (r *sharedDriveResource) planUpdate(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
@@ -631,7 +756,7 @@ func (r *sharedDriveResource) planUpdate(ctx context.Context, req resource.Modif
 		return
 	}
 
-	if !initialAccessEqual(before.InitialAccess, after.InitialAccess) {
+	if !after.InitialAccess.IsUnknown() && !before.InitialAccess.IsUnknown() && !before.InitialAccess.Equal(after.InitialAccess) {
 		resp.Diagnostics.AddAttributeError(
 			path.Root("initial_access"),
 			"initial_access is creation-only",
@@ -641,9 +766,14 @@ func (r *sharedDriveResource) planUpdate(ctx context.Context, req resource.Modif
 		return
 	}
 
-	if before.Encryption != nil && after.Encryption != nil &&
-		!after.Encryption.Enabled.IsUnknown() && !before.Encryption.Enabled.IsUnknown() &&
-		before.Encryption.Enabled.ValueBool() != after.Encryption.Enabled.ValueBool() {
+	beforeEnc, beforeEncKnown := decodeEncryption(ctx, before.Encryption, &resp.Diagnostics)
+	afterEnc, afterEncKnown := decodeEncryption(ctx, after.Encryption, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if beforeEncKnown && afterEncKnown && beforeEnc != nil && afterEnc != nil &&
+		!afterEnc.Enabled.IsUnknown() && !beforeEnc.Enabled.IsUnknown() &&
+		beforeEnc.Enabled.ValueBool() != afterEnc.Enabled.ValueBool() {
 		addInPlaceEncryptionError(&resp.Diagnostics)
 		return
 	}
@@ -660,7 +790,8 @@ func (r *sharedDriveResource) planUpdate(ctx context.Context, req resource.Modif
 		return
 	}
 
-	live, err := r.c.LookupSharedDriveByID(ctx, before.ID.ValueString(), before.Name.ValueString())
+	requireRich := hasManagedV464Blocks(before) || hasManagedV464Blocks(after)
+	live, err := r.lookupSharedDriveForResource(ctx, before.ID.ValueString(), before.Name.ValueString(), requireRich)
 	if err != nil {
 		appendClientError(&resp.Diagnostics, diagContext{
 			Action:       "read shared drive",
@@ -676,41 +807,47 @@ func (r *sharedDriveResource) planUpdate(ctx context.Context, req resource.Modif
 		return
 	}
 
-	if after.Encryption != nil && !after.Encryption.Enabled.IsUnknown() {
+	if afterEncKnown && afterEnc != nil && !afterEnc.Enabled.IsUnknown() {
 		liveEncrypted := isDriveEncrypted(live)
-		if after.Encryption.Enabled.ValueBool() != liveEncrypted {
+		if afterEnc.Enabled.ValueBool() != liveEncrypted {
 			addInPlaceEncryptionError(&resp.Diagnostics)
 			return
 		}
 	}
 
-	// Enforce finite quota vs live usage guard at plan time.
-	if quotaGB, ok := desiredQuotaGB(after.QuotaPolicy); ok && quotaGB > 0 && quotaGB != live.Quota {
-		allowBelow := !after.QuotaPolicy.AllowBelowUsage.IsNull() && !after.QuotaPolicy.AllowBelowUsage.IsUnknown() && after.QuotaPolicy.AllowBelowUsage.ValueBool()
-		if !live.UsageKnown && !allowBelow {
-			resp.Diagnostics.AddAttributeError(
-				path.Root("quota_policy").AtName("limit_gb"),
-				"Quota reduction blocked (usage unknown)",
-				fmt.Sprintf("Cannot verify finite quota %d GB against current usage on %q because the NAS omitted usage. Set `quota_policy.allow_below_usage = true` to explicitly bypass the usage guard.", quotaGB, live.Name),
-			)
-			return
-		}
-		quotaBytes := quotaGB * siBytesPerGB
-		if live.UsageKnown && quotaBytes < live.Usage && !allowBelow {
-			resp.Diagnostics.AddAttributeError(
-				path.Root("quota_policy").AtName("limit_gb"),
-				"Quota below current usage rejected",
-				fmt.Sprintf("Requested quota %d GB (%d bytes) is below current drive usage (%d bytes) on %q. Raise `quota_policy.limit_gb` above current usage or set `quota_policy.allow_below_usage = true` to explicitly allow shrinking quota below current usage.", quotaGB, quotaBytes, live.Usage, live.Name),
-			)
-			return
+	afterQP, afterQPKnown := decodeQuotaPolicy(ctx, after.QuotaPolicy, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// Enforce finite quota vs live usage guard at plan time when known.
+	if afterQPKnown {
+		if quotaGB, ok := desiredQuotaGB(afterQP); ok && quotaGB > 0 && quotaGB != live.Quota {
+			allowBelow := !afterQP.AllowBelowUsage.IsNull() && !afterQP.AllowBelowUsage.IsUnknown() && afterQP.AllowBelowUsage.ValueBool()
+			if !live.UsageKnown && !allowBelow {
+				resp.Diagnostics.AddAttributeError(
+					path.Root("quota_policy").AtName("limit_gb"),
+					"Quota reduction blocked (usage unknown)",
+					fmt.Sprintf("Cannot verify finite quota %d GB against current usage on %q because the NAS omitted usage. Set `quota_policy.allow_below_usage = true` to explicitly bypass the usage guard.", quotaGB, live.Name),
+				)
+				return
+			}
+			quotaBytes := quotaGB * siBytesPerGB
+			if live.UsageKnown && quotaBytes < live.Usage && !allowBelow {
+				resp.Diagnostics.AddAttributeError(
+					path.Root("quota_policy").AtName("limit_gb"),
+					"Quota below current usage rejected",
+					fmt.Sprintf("Requested quota %d GB (%d bytes) is below current drive usage (%d bytes) on %q. Raise `quota_policy.limit_gb` above current usage or set `quota_policy.allow_below_usage = true` to explicitly allow shrinking quota below current usage.", quotaGB, quotaBytes, live.Usage, live.Name),
+				)
+				return
+			}
 		}
 	}
 
-	if before.QuotaPolicy != nil && after.QuotaPolicy == nil {
+	if !before.QuotaPolicy.IsNull() && after.QuotaPolicy.IsNull() {
 		resp.Diagnostics.AddWarning("Quota policy unmanaged",
 			"`quota_policy` was removed from configuration; the existing quota on the NAS will be left untouched.")
 	}
-	if before.RecycleBin != nil && after.RecycleBin == nil {
+	if !before.RecycleBin.IsNull() && after.RecycleBin.IsNull() {
 		resp.Diagnostics.AddWarning("Recycle bin policy unmanaged",
 			"`recycle_bin` was removed from configuration; the existing SMB recycle bin setting on the NAS will be left untouched.")
 	}
@@ -841,22 +978,31 @@ func (r *sharedDriveResource) Create(ctx context.Context, req resource.CreateReq
 		return
 	}
 
+	planQP, _ := decodeQuotaPolicy(ctx, plan.QuotaPolicy, &resp.Diagnostics)
+	planRB, _ := decodeRecycleBin(ctx, plan.RecycleBin, &resp.Diagnostics)
+	planEnc, _ := decodeEncryption(ctx, plan.Encryption, &resp.Diagnostics)
+	cfgEnc, _ := decodeEncryption(ctx, cfg.Encryption, &resp.Diagnostics)
+	planIA, _ := decodeInitialAccess(ctx, plan.InitialAccess, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	opts := client.CreateSharedDriveOptions{
 		Name:          plan.Name.ValueString(),
 		StoragePoolID: plan.StoragePoolID.ValueString(),
 		QuotaGB:       -1,
 		Security:      client.SecurityNone,
 	}
-	if q, ok := desiredQuotaGB(plan.QuotaPolicy); ok {
+	if q, ok := desiredQuotaGB(planQP); ok {
 		opts.QuotaGB = q
 	}
-	if plan.RecycleBin != nil {
-		opts.SambaRecycleEnabled = plan.RecycleBin.Enabled.ValueBool()
+	if planRB != nil {
+		opts.SambaRecycleEnabled = planRB.Enabled.ValueBool()
 	}
 
 	secrets := r.secrets
-	if plan.Encryption != nil && plan.Encryption.Enabled.ValueBool() {
-		if cfg.Encryption == nil || cfg.Encryption.PoolPasswordWO.IsNull() || cfg.Encryption.PoolPasswordWO.ValueString() == "" {
+	if planEnc != nil && planEnc.Enabled.ValueBool() {
+		if cfgEnc == nil || cfgEnc.PoolPasswordWO.IsNull() || cfgEnc.PoolPasswordWO.ValueString() == "" {
 			resp.Diagnostics.AddAttributeError(
 				path.Root("encryption").AtName("pool_password_wo"),
 				"Missing encryption pool password",
@@ -865,12 +1011,12 @@ func (r *sharedDriveResource) Create(ctx context.Context, req resource.CreateReq
 			return
 		}
 		opts.Security = client.SecurityEncryption
-		opts.EncryptionPoolPassword = cfg.Encryption.PoolPasswordWO.ValueString()
+		opts.EncryptionPoolPassword = cfgEnc.PoolPasswordWO.ValueString()
 		secrets = collectSecrets(append(append([]string(nil), r.secrets...), opts.EncryptionPoolPassword)...)
 	}
 
-	if plan.InitialAccess != nil {
-		members, groups := extractInitialAccess(ctx, plan.InitialAccess, &resp.Diagnostics)
+	if planIA != nil {
+		members, groups := extractInitialAccess(ctx, planIA, &resp.Diagnostics)
 		if resp.Diagnostics.HasError() {
 			return
 		}
@@ -891,10 +1037,13 @@ func (r *sharedDriveResource) Create(ctx context.Context, req resource.CreateReq
 
 	m := modelFromDrive(d)
 	m.AllowRename = plan.AllowRename
-	m.QuotaPolicy = refreshQuotaPolicyState(plan.QuotaPolicy, d)
-	m.RecycleBin = refreshRecycleBinState(plan.RecycleBin, d)
-	m.Encryption = refreshEncryptionState(plan.Encryption, d)
+	m.QuotaPolicy = refreshQuotaPolicyObject(ctx, plan.QuotaPolicy, d, &resp.Diagnostics)
+	m.RecycleBin = refreshRecycleBinObject(ctx, plan.RecycleBin, d, &resp.Diagnostics)
+	m.Encryption = refreshEncryptionObject(ctx, plan.Encryption, d, &resp.Diagnostics)
 	m.InitialAccess = plan.InitialAccess
+	if resp.Diagnostics.HasError() {
+		return
+	}
 
 	setPrivateString(ctx, resp.Private, privateKeyDriveDigest, client.DriveDigest(d), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
@@ -917,7 +1066,9 @@ func (r *sharedDriveResource) Read(ctx context.Context, req resource.ReadRequest
 	}
 	// Fail-closed: NEVER call resp.State.RemoveResource(ctx) on vanished or
 	// replaced drives. Keep the resource in state and surface recovery guidance.
-	d, err := r.c.LookupSharedDriveByID(ctx, id, expectedName)
+	// Only unmanaged legacy configs (all v4.6.4 optional blocks null) fall back
+	// to /v1/drives when /v1/shared returns confirmed 404/405.
+	d, err := r.lookupSharedDriveForResource(ctx, id, expectedName, hasManagedV464Blocks(prior))
 	if err != nil {
 		appendClientError(&resp.Diagnostics, diagContext{
 			Action:       "read shared drive",
@@ -938,10 +1089,13 @@ func (r *sharedDriveResource) Read(ctx context.Context, req resource.ReadRequest
 		m.AllowRename = types.BoolValue(false) // after an import
 	}
 	// Preserve unmanaged nil blocks on adoption/import; refresh managed blocks from live NAS.
-	m.QuotaPolicy = refreshQuotaPolicyState(prior.QuotaPolicy, d)
-	m.RecycleBin = refreshRecycleBinState(prior.RecycleBin, d)
-	m.Encryption = refreshEncryptionState(prior.Encryption, d)
+	m.QuotaPolicy = refreshQuotaPolicyObject(ctx, prior.QuotaPolicy, d, &resp.Diagnostics)
+	m.RecycleBin = refreshRecycleBinObject(ctx, prior.RecycleBin, d, &resp.Diagnostics)
+	m.Encryption = refreshEncryptionObject(ctx, prior.Encryption, d, &resp.Diagnostics)
 	m.InitialAccess = prior.InitialAccess
+	if resp.Diagnostics.HasError() {
+		return
+	}
 
 	setPrivateString(ctx, resp.Private, privateKeyDriveDigest, client.DriveDigest(d), &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
@@ -959,19 +1113,27 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 		return
 	}
 
-	if !initialAccessEqual(state.InitialAccess, plan.InitialAccess) {
+	if !state.InitialAccess.Equal(plan.InitialAccess) {
 		resp.Diagnostics.AddAttributeError(
 			path.Root("initial_access"),
 			"initial_access is creation-only",
 			"`initial_access` is applied atomically only during shared drive creation (`POST /v1/shared`). "+
-				"Manage post-creation permissions with `unifidrive_shared_drive_access_policy` or `unifidrive_shared_drive_access_grant`.",
+				"Manage post-creation permissions with `unifidrive_shared_drive_access_policy` (authoritative) or `unifidrive_shared_drive_access_grant` (additive).",
 		)
 		return
 	}
 
+	stateEnc, _ := decodeEncryption(ctx, state.Encryption, &resp.Diagnostics)
+	planEnc, _ := decodeEncryption(ctx, plan.Encryption, &resp.Diagnostics)
+	planQP, _ := decodeQuotaPolicy(ctx, plan.QuotaPolicy, &resp.Diagnostics)
+	planRB, _ := decodeRecycleBin(ctx, plan.RecycleBin, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	// Second lock on encryption immutability.
-	if state.Encryption != nil && plan.Encryption != nil &&
-		state.Encryption.Enabled.ValueBool() != plan.Encryption.Enabled.ValueBool() {
+	if stateEnc != nil && planEnc != nil &&
+		stateEnc.Enabled.ValueBool() != planEnc.Enabled.ValueBool() {
 		addInPlaceEncryptionError(&resp.Diagnostics)
 		return
 	}
@@ -991,7 +1153,7 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 	}
 
 	// Second lock on encryption vs live NAS when adopting encryption block onto an existing drive.
-	if plan.Encryption != nil {
+	if planEnc != nil {
 		liveCheck, err := r.c.LookupSharedDriveByID(ctx, id, state.Name.ValueString())
 		if err != nil {
 			appendClientError(&resp.Diagnostics, diagContext{
@@ -1003,7 +1165,7 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 			}, err)
 			return
 		}
-		if plan.Encryption.Enabled.ValueBool() != isDriveEncrypted(liveCheck) {
+		if planEnc.Enabled.ValueBool() != isDriveEncrypted(liveCheck) {
 			addInPlaceEncryptionError(&resp.Diagnostics)
 			return
 		}
@@ -1016,12 +1178,12 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 		n := plan.Name.ValueString()
 		opts.Name = &n
 	}
-	if q, ok := desiredQuotaGB(plan.QuotaPolicy); ok {
+	if q, ok := desiredQuotaGB(planQP); ok {
 		opts.QuotaGB = &q
-		opts.AllowBelowUsage = !plan.QuotaPolicy.AllowBelowUsage.IsNull() && plan.QuotaPolicy.AllowBelowUsage.ValueBool()
+		opts.AllowBelowUsage = !planQP.AllowBelowUsage.IsNull() && planQP.AllowBelowUsage.ValueBool()
 	}
-	if plan.RecycleBin != nil {
-		rb := plan.RecycleBin.Enabled.ValueBool()
+	if planRB != nil {
+		rb := planRB.Enabled.ValueBool()
 		opts.SambaRecycleEnabled = &rb
 	}
 
@@ -1031,6 +1193,44 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 	}
 
 	updated, err := r.c.UpdateSharedDrive(ctx, id, opts)
+	if err != nil && !hasManagedV464Blocks(plan) && !hasManagedV464Blocks(state) &&
+		client.IsMissingRouteError(err, "/shared", "/proxy/drive/api/v1/shared") {
+		// Legacy firmware fallback when /v1/shared is confirmed absent (404/405)
+		// and no Drive 4.6.4 managed blocks are configured.
+		if renaming {
+			if renameErr := r.c.RenameSharedDriveWithOptions(ctx, id, plan.Name.ValueString(), expectedDigest); renameErr != nil {
+				appendClientError(&resp.Diagnostics, diagContext{
+					Action:       "rename shared drive",
+					ResourceType: "unifidrive_shared_drive",
+					ResourceID:   id,
+					ResourceName: state.Name.ValueString(),
+					Secrets:      r.secrets,
+				}, renameErr)
+				return
+			}
+			updated, err = r.c.LookupDriveByID(ctx, id, plan.Name.ValueString())
+		} else {
+			var live client.Drive
+			live, err = r.c.LookupDriveByID(ctx, id, state.Name.ValueString())
+			if err == nil {
+				if live.Type != "shared" {
+					resp.Diagnostics.AddError("Not a shared drive", "unifidrive_shared_drive only manages shared drives; "+id+" is of type "+live.Type+".")
+					return
+				}
+				if actual := client.DriveDigest(live); actual != expectedDigest {
+					err = &client.Error{
+						Kind:    client.KindPreconditionFailed,
+						Code:    "precondition_failed",
+						Path:    "/drives",
+						Message: fmt.Sprintf("drive %q (%s) changed on the NAS since plan (expected digest %s, got %s)", live.Name, id, expectedDigest, actual),
+						Detail:  "Re-run plan to refresh state before applying.",
+					}
+				} else {
+					updated = live
+				}
+			}
+		}
+	}
 	if err != nil {
 		appendClientError(&resp.Diagnostics, diagContext{
 			Action:       action,
@@ -1045,10 +1245,13 @@ func (r *sharedDriveResource) Update(ctx context.Context, req resource.UpdateReq
 	setPrivateString(ctx, resp.Private, privateKeyDriveDigest, client.DriveDigest(updated), &resp.Diagnostics)
 	m := modelFromDrive(updated)
 	m.AllowRename = plan.AllowRename
-	m.QuotaPolicy = refreshQuotaPolicyState(plan.QuotaPolicy, updated)
-	m.RecycleBin = refreshRecycleBinState(plan.RecycleBin, updated)
-	m.Encryption = refreshEncryptionState(plan.Encryption, updated)
+	m.QuotaPolicy = refreshQuotaPolicyObject(ctx, plan.QuotaPolicy, updated, &resp.Diagnostics)
+	m.RecycleBin = refreshRecycleBinObject(ctx, plan.RecycleBin, updated, &resp.Diagnostics)
+	m.Encryption = refreshEncryptionObject(ctx, plan.Encryption, updated, &resp.Diagnostics)
 	m.InitialAccess = plan.InitialAccess
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
 
@@ -1088,6 +1291,10 @@ func modelFromDrive(d client.Drive) sharedDriveResourceModel {
 		SnapshotEnabled:        boolPtrValueOrNull(d.Protections.SnapshotEnabled),
 		RemoteBackupEnabled:    boolPtrValueOrNull(d.Protections.RemoteBackupEnabled),
 		StoragePoolID:          stringValueOrNull(d.StoragePoolID),
+		QuotaPolicy:            types.ObjectNull(sharedDriveQuotaPolicyAttrTypes),
+		RecycleBin:             types.ObjectNull(sharedDriveRecycleBinAttrTypes),
+		Encryption:             types.ObjectNull(sharedDriveEncryptionAttrTypes),
+		InitialAccess:          types.ObjectNull(sharedDriveInitialAccessAttrTypes),
 	}
 }
 
@@ -1108,57 +1315,64 @@ func isDriveEncrypted(d client.Drive) bool {
 	return strings.EqualFold(d.EffectiveEncryptionStatus(), "encrypted") || d.EffectiveSecurity() == client.SecurityEncryption
 }
 
-func refreshQuotaPolicyState(prior *sharedDriveQuotaPolicyModel, d client.Drive) *sharedDriveQuotaPolicyModel {
-	if prior == nil {
-		return nil
+func refreshQuotaPolicyObject(ctx context.Context, priorObj types.Object, d client.Drive, diags *diag.Diagnostics) types.Object {
+	if priorObj.IsNull() || priorObj.IsUnknown() {
+		return types.ObjectNull(sharedDriveQuotaPolicyAttrTypes)
+	}
+	prior, ok := decodeQuotaPolicy(ctx, priorObj, diags)
+	if !ok || prior == nil {
+		return types.ObjectNull(sharedDriveQuotaPolicyAttrTypes)
 	}
 	allowBelow := prior.AllowBelowUsage
 	if allowBelow.IsNull() || allowBelow.IsUnknown() {
 		allowBelow = types.BoolValue(false)
 	}
+	var unlimited types.Bool
+	var limitGB types.Int64
 	switch {
 	case d.Quota == -1:
-		return &sharedDriveQuotaPolicyModel{
-			Unlimited:       types.BoolValue(true),
-			LimitGB:         types.Int64Null(),
-			AllowBelowUsage: allowBelow,
-		}
+		unlimited = types.BoolValue(true)
+		limitGB = types.Int64Null()
 	case d.Quota > 0:
-		unlimited := types.BoolNull()
+		unlimited = types.BoolNull()
 		if !prior.Unlimited.IsNull() && !prior.Unlimited.IsUnknown() {
 			unlimited = types.BoolValue(false)
 		}
-		return &sharedDriveQuotaPolicyModel{
-			Unlimited:       unlimited,
-			LimitGB:         types.Int64Value(d.Quota),
-			AllowBelowUsage: allowBelow,
-		}
+		limitGB = types.Int64Value(d.Quota)
 	default:
-		return &sharedDriveQuotaPolicyModel{
-			Unlimited:       types.BoolNull(),
-			LimitGB:         types.Int64Null(),
-			AllowBelowUsage: allowBelow,
-		}
+		unlimited = types.BoolNull()
+		limitGB = types.Int64Null()
 	}
+	obj, d2 := types.ObjectValue(sharedDriveQuotaPolicyAttrTypes, map[string]attr.Value{
+		"unlimited":         unlimited,
+		"limit_gb":          limitGB,
+		"allow_below_usage": allowBelow,
+	})
+	diags.Append(d2...)
+	return obj
 }
 
-func refreshRecycleBinState(prior *sharedDriveRecycleBinModel, d client.Drive) *sharedDriveRecycleBinModel {
-	if prior == nil {
-		return nil
+func refreshRecycleBinObject(_ context.Context, priorObj types.Object, d client.Drive, diags *diag.Diagnostics) types.Object {
+	if priorObj.IsNull() || priorObj.IsUnknown() {
+		return types.ObjectNull(sharedDriveRecycleBinAttrTypes)
 	}
-	return &sharedDriveRecycleBinModel{
-		Enabled: boolPtrValueOrNull(d.SambaRecycleEnabled),
-	}
+	obj, d2 := types.ObjectValue(sharedDriveRecycleBinAttrTypes, map[string]attr.Value{
+		"enabled": boolPtrValueOrNull(d.SambaRecycleEnabled),
+	})
+	diags.Append(d2...)
+	return obj
 }
 
-func refreshEncryptionState(prior *sharedDriveEncryptionModel, d client.Drive) *sharedDriveEncryptionModel {
-	if prior == nil {
-		return nil
+func refreshEncryptionObject(_ context.Context, priorObj types.Object, d client.Drive, diags *diag.Diagnostics) types.Object {
+	if priorObj.IsNull() || priorObj.IsUnknown() {
+		return types.ObjectNull(sharedDriveEncryptionAttrTypes)
 	}
-	return &sharedDriveEncryptionModel{
-		Enabled:        types.BoolValue(isDriveEncrypted(d)),
-		PoolPasswordWO: types.StringNull(),
-	}
+	obj, d2 := types.ObjectValue(sharedDriveEncryptionAttrTypes, map[string]attr.Value{
+		"enabled":          types.BoolValue(isDriveEncrypted(d)),
+		"pool_password_wo": types.StringNull(),
+	})
+	diags.Append(d2...)
+	return obj
 }
 
 func extractInitialAccess(ctx context.Context, ia *sharedDriveInitialAccessModel, diags *diag.Diagnostics) ([]client.DriveMember, []client.DriveGroup) {
@@ -1194,14 +1408,4 @@ func extractInitialAccess(ctx context.Context, ia *sharedDriveInitialAccessModel
 		}
 	}
 	return members, groups
-}
-
-func initialAccessEqual(a, b *sharedDriveInitialAccessModel) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return a.Members.Equal(b.Members) && a.Groups.Equal(b.Groups)
 }

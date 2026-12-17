@@ -96,8 +96,11 @@ type Drive struct {
 	CompressionLevel    string                `json:"compressionLevel,omitempty"`
 	Deduplication       string                `json:"deduplication,omitempty"`
 	Members             []DriveMember         `json:"members,omitempty"`
+	MembersKnown        bool                  `json:"-"`
 	Groups              []DriveGroup          `json:"groups,omitempty"`
+	GroupsKnown         bool                  `json:"-"`
 	MemberCount         int                   `json:"memberCount,omitempty"`
+	MemberCountKnown    bool                  `json:"-"`
 	Role                string                `json:"role,omitempty"`
 	SambaRecycleEnabled *bool                 `json:"sambaRecycleEnabled,omitempty"`
 	SambaRecycleStatus  string                `json:"sambaRecycleStatus,omitempty"`
@@ -108,13 +111,16 @@ type Drive struct {
 	Snapshot            *DriveSnapshotSummary `json:"snapshot,omitempty"`
 }
 
-// UnmarshalJSON decodes Drive while distinguishing an explicit numeric usage
-// (including 0) from an omitted or null usage field via UsageKnown.
+// UnmarshalJSON decodes Drive while distinguishing explicit numeric usage,
+// explicit memberCount, and explicit groups arrays from omitted or null fields.
 func (d *Drive) UnmarshalJSON(data []byte) error {
 	type driveAlias Drive
 	var raw struct {
 		driveAlias
-		Usage *int64 `json:"usage"`
+		Usage       *int64        `json:"usage"`
+		MemberCount *int          `json:"memberCount"`
+		Members     []DriveMember `json:"members"`
+		Groups      []DriveGroup  `json:"groups"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -126,6 +132,27 @@ func (d *Drive) UnmarshalJSON(data []byte) error {
 	} else {
 		d.Usage = 0
 		d.UsageKnown = false
+	}
+	if raw.MemberCount != nil {
+		d.MemberCount = *raw.MemberCount
+		d.MemberCountKnown = true
+	} else {
+		d.MemberCount = 0
+		d.MemberCountKnown = false
+	}
+	if raw.Members != nil {
+		d.Members = raw.Members
+		d.MembersKnown = true
+	} else {
+		d.Members = nil
+		d.MembersKnown = false
+	}
+	if raw.Groups != nil {
+		d.Groups = raw.Groups
+		d.GroupsKnown = true
+	} else {
+		d.Groups = nil
+		d.GroupsKnown = false
 	}
 	return nil
 }
@@ -401,7 +428,9 @@ func (c *Client) ListSharedDrives(ctx context.Context) ([]Drive, error) {
 			}
 		}
 		d.Members = members
+		d.MembersKnown = true
 		d.Groups = groups
+		d.GroupsKnown = true
 		normalizeDriveEncryptionFields(&d)
 		if d.Protections.SnapshotEnabled == nil && d.Snapshot != nil {
 			enabled := d.Snapshot.SettingID != nil || d.Snapshot.MaxCount > 0 || d.Snapshot.Schedule.Enable
@@ -502,9 +531,74 @@ func mergeDriveWithShared(base, shared Drive) (Drive, error) {
 		out.Snapshot = &snapCopy
 	}
 	out.Members = append([]DriveMember{}, shared.Members...)
+	out.MembersKnown = true
 	out.Groups = append([]DriveGroup{}, shared.Groups...)
+	out.GroupsKnown = true
 	normalizeDriveEncryptionFields(&out)
 	return out, nil
+}
+
+// ListEnrichedDrives combines GET /v1/drives with GET /v1/shared while
+// enforcing bidirectional inventory consistency (type, name, storagePoolId,
+// and exact shared drive ID set) whenever /v1/shared is available.
+//
+// Only a confirmed route-absent response (HTTP 404/405) on /v1/shared falls
+// back to returning the /v1/drives inventory alone with sharedAvailable=false.
+// Any other error or inventory discrepancy fails closed.
+func (c *Client) ListEnrichedDrives(ctx context.Context) ([]Drive, bool, error) {
+	allDrives, err := c.ListDrives(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	sharedDrives, sharedErr := c.ListSharedDrives(ctx)
+	if sharedErr != nil {
+		if IsMissingRouteError(sharedErr, "/shared", apiV1Prefix+"/shared") {
+			return allDrives, false, nil
+		}
+		return nil, false, sharedErr
+	}
+
+	sharedByID := make(map[string]Drive, len(sharedDrives))
+	for _, sd := range sharedDrives {
+		sharedByID[sd.ID] = sd
+	}
+
+	out := make([]Drive, 0, len(allDrives))
+	seenShared := make(map[string]bool, len(sharedDrives))
+	for _, d := range allDrives {
+		sd, inShared := sharedByID[d.ID]
+		if inShared {
+			merged, mergeErr := mergeDriveWithShared(d, sd)
+			if mergeErr != nil {
+				return nil, false, mergeErr
+			}
+			seenShared[d.ID] = true
+			out = append(out, merged)
+			continue
+		}
+		if d.Type == "shared" {
+			return nil, false, &Error{
+				Kind:    KindContractDrift,
+				Status:  http.StatusOK,
+				Code:    "shared_inventory_mismatch",
+				Path:    "/shared",
+				Message: fmt.Sprintf("shared drive %q present in /drives but missing from /shared inventory", d.ID),
+			}
+		}
+		out = append(out, d)
+	}
+	for _, sd := range sharedDrives {
+		if !seenShared[sd.ID] {
+			return nil, false, &Error{
+				Kind:    KindContractDrift,
+				Status:  http.StatusOK,
+				Code:    "shared_inventory_mismatch",
+				Path:    "/shared",
+				Message: fmt.Sprintf("shared drive %q present in /shared but missing from /drives inventory", sd.ID),
+			}
+		}
+	}
+	return out, true, nil
 }
 
 // SharedDriveByID returns the enriched shared drive matching id by combining
@@ -2026,15 +2120,15 @@ func canonicalizeDriveMembers(in []DriveMember, path string) ([]DriveMember, err
 	out := make([]DriveMember, 0, len(in))
 	seen := make(map[string]bool, len(in))
 	for _, m := range in {
-		id := strings.TrimSpace(m.ID)
-		if id == "" {
+		if strings.TrimSpace(m.ID) == "" || strings.TrimSpace(m.ID) != m.ID {
 			return nil, &Error{
 				Kind:    KindUnsupported,
 				Code:    "invalid_member",
 				Path:    path,
-				Message: "member id must be non-empty",
+				Message: "member id must be non-empty without leading or trailing whitespace",
 			}
 		}
+		id := m.ID
 		if seen[id] {
 			return nil, &Error{
 				Kind:    KindConflict,
@@ -2057,15 +2151,15 @@ func canonicalizeDriveGroups(in []DriveGroup, path string) ([]DriveGroup, error)
 	out := make([]DriveGroup, 0, len(in))
 	seen := make(map[string]bool, len(in))
 	for _, g := range in {
-		id := strings.TrimSpace(g.ID)
-		if id == "" {
+		if strings.TrimSpace(g.ID) == "" || strings.TrimSpace(g.ID) != g.ID {
 			return nil, &Error{
 				Kind:    KindUnsupported,
 				Code:    "invalid_group",
 				Path:    path,
-				Message: "group id must be non-empty",
+				Message: "group id must be non-empty without leading or trailing whitespace",
 			}
 		}
+		id := g.ID
 		if seen[id] {
 			return nil, &Error{
 				Kind:    KindConflict,

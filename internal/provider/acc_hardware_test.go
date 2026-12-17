@@ -19,7 +19,10 @@ import (
 	"github.com/henriquebastos/terraform-provider-unifidrive/internal/client"
 )
 
-const envAccAllowDisposableWrites = "UNIFIDRIVE_ACC_ALLOW_DISPOSABLE_WRITES"
+const (
+	envAccAllowDisposableWrites = "UNIFIDRIVE_ACC_ALLOW_DISPOSABLE_WRITES"
+	disposableSharePrefix       = "tfacc_"
+)
 
 func hardwareAccReadOnlyV2SkipReason(getenv func(string) string) string {
 	if getenv("TF_ACC") != "1" {
@@ -51,6 +54,87 @@ func hardwareAccDisposableV1SkipReason(getenv func(string) string) string {
 		return "disposable hardware acceptance test: " + envUsername + " and " + envPassword + " must be set"
 	}
 	return ""
+}
+
+// selectOperationalPoolID returns the first pool reported as operational by
+// client.StoragePool.IsOperational (including Drive 4.6.4's "fullyOperational").
+func selectOperationalPoolID(pools []client.StoragePool) (string, error) {
+	for _, p := range pools {
+		if p.IsOperational() && strings.TrimSpace(p.ID) != "" {
+			return p.ID, nil
+		}
+	}
+	return "", fmt.Errorf("no operational storage pool found across %d pool(s)", len(pools))
+}
+
+// checkPreFlightShareNameAvailable fails closed if any pre-existing drive on
+// the NAS already occupies shareName (case-insensitively).
+func checkPreFlightShareNameAvailable(preDrives []client.Drive, shareName string) error {
+	if !strings.HasPrefix(shareName, disposableSharePrefix) {
+		return fmt.Errorf("disposable share name %q must start with %q", shareName, disposableSharePrefix)
+	}
+	for _, d := range preDrives {
+		if strings.EqualFold(d.Name, shareName) {
+			return fmt.Errorf("pre-flight name collision: drive %q (%s) already uses generated disposable name %q", d.Name, d.ID, shareName)
+		}
+	}
+	return nil
+}
+
+// selectDisposableCleanupTarget verifies strict ownership before deleting a
+// disposable test share:
+//   - NEVER deletes any drive whose ID existed in preFlightIDs.
+//   - NEVER guesses or falls back to deleting by name when capturedID is empty.
+//   - Requires BOTH capturedID (non-empty, not in preFlightIDs) AND exact
+//     generated shareName match on the live shared drive, with no other drive
+//     sharing the name.
+//   - Fails safely with an error if ownership is uncertain (e.g. replacement
+//     drive or failed creation leaving an untracked drive).
+func selectDisposableCleanupTarget(
+	preFlightIDs map[string]bool,
+	capturedID, expectedShareName string,
+	liveDrives []client.Drive,
+) (targetID string, shouldDelete bool, err error) {
+	if !strings.HasPrefix(expectedShareName, disposableSharePrefix) {
+		return "", false, fmt.Errorf("refusing cleanup: share name %q does not have required prefix %q", expectedShareName, disposableSharePrefix)
+	}
+
+	if capturedID == "" {
+		// Creation did not record a verified ID. Never guess by name; fail
+		// safely if a non-preflight drive with the name appeared.
+		for _, d := range liveDrives {
+			if !preFlightIDs[d.ID] && strings.EqualFold(d.Name, expectedShareName) {
+				return "", false, fmt.Errorf("cleanup ownership uncertain: drive %q (%s) exists without a captured Terraform state ID; refusing automatic delete", d.Name, d.ID)
+			}
+		}
+		return "", false, nil
+	}
+
+	if preFlightIDs[capturedID] {
+		return "", false, fmt.Errorf("refusing cleanup: captured drive ID %q existed prior to test run", capturedID)
+	}
+
+	var matched *client.Drive
+	for i := range liveDrives {
+		d := &liveDrives[i]
+		if d.ID == capturedID {
+			matched = d
+			continue
+		}
+		if strings.EqualFold(d.Name, expectedShareName) {
+			return "", false, fmt.Errorf("refusing cleanup: another drive (%s, name %q) holds disposable name %q (captured ID %q)", d.ID, d.Name, expectedShareName, capturedID)
+		}
+	}
+	if matched == nil {
+		return "", false, nil
+	}
+	if matched.Type != "shared" {
+		return "", false, fmt.Errorf("refusing cleanup: captured drive %q has non-shared type %q", capturedID, matched.Type)
+	}
+	if matched.Name != expectedShareName {
+		return "", false, fmt.Errorf("refusing cleanup: captured drive %q has name %q instead of expected disposable name %q", capturedID, matched.Name, expectedShareName)
+	}
+	return matched.ID, true, nil
 }
 
 // TestAccHardwareReadOnlyV2 runs read-only v2 data sources against a real UNAS
@@ -113,11 +197,13 @@ data "unifidrive_identities" "all" {}
 //
 // Safety guarantees:
 //   - Only creates a single disposable share named `tfacc_<8-hex>`.
+//   - Rejects any pre-flight name collision and excludes every pre-flight drive
+//     ID from deletion.
+//   - Requires BOTH captured non-empty non-preflight `createdDriveID` AND exact
+//     generated `shareName` match before calling DeleteDisposableSharedDrive.
 //   - Never touches pre-existing shares, admin accounts, global settings,
 //     pools/RAID, NFS isolation, or encryption.
-//   - Registers t.Cleanup to delete ONLY `tfacc_<8-hex>` via
-//     DeleteDisposableSharedDrive(..., "tfacc_") and asserts post-cleanup drive
-//     inventory equals pre-flight inventory.
+//   - Asserts post-cleanup drive inventory equals pre-flight inventory.
 func TestAccHardwareDisposableV1(t *testing.T) {
 	if reason := hardwareAccDisposableV1SkipReason(os.Getenv); reason != "" {
 		t.Skip(reason)
@@ -131,62 +217,49 @@ func TestAccHardwareDisposableV1(t *testing.T) {
 		t.Fatalf("pre-flight ListDrives failed: %v", err)
 	}
 	preInventory := driveInventorySnapshot(preDrives)
+	preFlightIDs := make(map[string]bool, len(preDrives))
+	for _, d := range preDrives {
+		preFlightIDs[d.ID] = true
+	}
 
 	storageInv, err := c.GetStorage(ctx)
 	if err != nil {
 		t.Fatalf("pre-flight GetStorage failed: %v", err)
 	}
-	var poolID string
-	for _, p := range storageInv.Pools {
-		switch strings.ToLower(strings.TrimSpace(p.Status)) {
-		case "optimal", "active", "online", "normal", "healthy":
-			poolID = p.ID
-		}
-		if poolID != "" {
-			break
-		}
-	}
-	if poolID == "" {
-		t.Fatalf("pre-flight: no operational storage pool found in GetStorage (%d pools)", len(storageInv.Pools))
+	poolID, err := selectOperationalPoolID(storageInv.Pools)
+	if err != nil {
+		t.Fatalf("pre-flight storage pool selection failed: %v", err)
 	}
 
 	var randBytes [4]byte
 	if _, err := rand.Read(randBytes[:]); err != nil {
 		t.Fatalf("generate disposable share suffix: %v", err)
 	}
-	shareName := "tfacc_" + hex.EncodeToString(randBytes[:])
+	shareName := disposableSharePrefix + hex.EncodeToString(randBytes[:])
+	if err := checkPreFlightShareNameAvailable(preDrives, shareName); err != nil {
+		t.Fatalf("pre-flight name check failed: %v", err)
+	}
+
 	var createdDriveID string
 
 	t.Cleanup(func() {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 
-		targetID := createdDriveID
-		if targetID == "" {
-			if ds, listErr := c.ListDrives(cleanCtx); listErr == nil {
-				for _, d := range ds {
-					if d.Type == "shared" && d.Name == shareName {
-						targetID = d.ID
-						break
-					}
-				}
-			}
+		liveDrives, listErr := c.ListDrives(cleanCtx)
+		if listErr != nil {
+			t.Errorf("cleanup ListDrives failed: %v", listErr)
+			return
 		}
-		if targetID != "" {
-			if delErr := c.DeleteDisposableSharedDrive(cleanCtx, targetID, "tfacc_"); delErr != nil {
-				// Fallback lookup by exact disposable share name in case ID changed or wasn't captured.
-				if ds, listErr := c.ListDrives(cleanCtx); listErr == nil {
-					for _, d := range ds {
-						if d.Type == "shared" && d.Name == shareName {
-							if retryErr := c.DeleteDisposableSharedDrive(cleanCtx, d.ID, "tfacc_"); retryErr != nil {
-								t.Errorf("cleanup DeleteDisposableSharedDrive(%s, %q) failed: %v (initial: %v)", d.ID, shareName, retryErr, delErr)
-							}
-							break
-						}
-					}
-				} else {
-					t.Errorf("cleanup DeleteDisposableSharedDrive(%s, %q) failed: %v", targetID, shareName, delErr)
-				}
+		targetID, shouldDelete, selErr := selectDisposableCleanupTarget(preFlightIDs, createdDriveID, shareName, liveDrives)
+		if selErr != nil {
+			t.Errorf("%v", selErr)
+			return
+		}
+		if shouldDelete {
+			if delErr := c.DeleteDisposableSharedDrive(cleanCtx, targetID, disposableSharePrefix); delErr != nil {
+				t.Errorf("cleanup DeleteDisposableSharedDrive(%s, %q) failed: %v", targetID, shareName, delErr)
+				return
 			}
 		}
 
@@ -264,6 +337,9 @@ data "unifidrive_shared_drive_access" "tfacc" {
 						rs, ok := s.RootModule().Resources["unifidrive_shared_drive.tfacc"]
 						if !ok || rs.Primary.ID == "" {
 							return fmt.Errorf("missing unifidrive_shared_drive.tfacc ID in state")
+						}
+						if preFlightIDs[rs.Primary.ID] {
+							return fmt.Errorf("captured state ID %q unexpectedly matches a pre-flight drive", rs.Primary.ID)
 						}
 						createdDriveID = rs.Primary.ID
 						return nil
@@ -389,6 +465,67 @@ func TestHardwareAccDisposableV1Gate(t *testing.T) {
 				t.Fatalf("skip reason = %q, wantSkip=%v", reason, tc.wantSkip)
 			}
 		})
+	}
+}
+
+func TestHardwareAccDisposableSafetyGuardsAndPoolSelection(t *testing.T) {
+	// Blocker 2: real Drive 4.6.4 "fullyOperational" pool status must be accepted.
+	poolID, err := selectOperationalPoolID([]client.StoragePool{
+		{ID: "pool-degraded", Status: "degraded"},
+		{ID: "pool-real-464", Status: "fullyOperational", DataStatus: "healthy"},
+	})
+	if err != nil || poolID != "pool-real-464" {
+		t.Fatalf("selectOperationalPoolID = (%q, %v), want (pool-real-464, nil)", poolID, err)
+	}
+	if _, err := selectOperationalPoolID([]client.StoragePool{{ID: "pool-bad", Status: "degraded"}}); err == nil {
+		t.Fatal("expected error when no pool is operational")
+	}
+
+	// Blocker 1a: pre-flight name collision (case-insensitive) must be rejected.
+	pre := []client.Drive{
+		{ID: "d-pre-1", Name: "tfacc_deadbeef", Type: "shared"},
+	}
+	if err := checkPreFlightShareNameAvailable(pre, "tfacc_DEADBEEF"); err == nil {
+		t.Fatal("expected pre-flight name collision error")
+	}
+	if err := checkPreFlightShareNameAvailable(pre, "tfacc_12345678"); err != nil {
+		t.Fatalf("expected non-colliding disposable name to pass, got %v", err)
+	}
+
+	preIDs := map[string]bool{"d-pre-1": true}
+
+	// Blocker 1b: failed creation (capturedID == "") must NEVER delete a pre-existing share
+	// and must fail safely if an untracked non-preflight drive holds the name.
+	if _, del, err := selectDisposableCleanupTarget(preIDs, "", "tfacc_deadbeef", pre); err != nil || del {
+		t.Fatalf("empty capturedID with only pre-existing share: got del=%t err=%v, want del=false err=nil", del, err)
+	}
+	untracked := append(append([]client.Drive(nil), pre...), client.Drive{ID: "d-untracked", Name: "tfacc_12345678", Type: "shared"})
+	if _, del, err := selectDisposableCleanupTarget(preIDs, "", "tfacc_12345678", untracked); err == nil || del {
+		t.Fatalf("empty capturedID with untracked matching drive must fail safely without delete: got del=%t err=%v", del, err)
+	}
+
+	// Blocker 1c: pre-flight drive ID must NEVER be deleted even if captured.
+	if _, del, err := selectDisposableCleanupTarget(preIDs, "d-pre-1", "tfacc_deadbeef", pre); err == nil || del {
+		t.Fatalf("pre-flight drive ID must be excluded from deletion: got del=%t err=%v", del, err)
+	}
+
+	// Blocker 1d: replacement drive (different ID now holding shareName) must NOT be deleted.
+	replaced := []client.Drive{
+		{ID: "d-pre-1", Name: "tfacc_deadbeef", Type: "shared"},
+		{ID: "d-replacement", Name: "tfacc_12345678", Type: "shared"},
+	}
+	if _, del, err := selectDisposableCleanupTarget(preIDs, "d-created-1", "tfacc_12345678", replaced); err == nil || del {
+		t.Fatalf("replacement drive holding shareName must fail safely without deleting: got del=%t err=%v", del, err)
+	}
+
+	// Blocker 1e: valid newly created captured ID matching exact generated shareName succeeds.
+	validLive := []client.Drive{
+		{ID: "d-pre-1", Name: "tfacc_deadbeef", Type: "shared"},
+		{ID: "d-created-1", Name: "tfacc_12345678", Type: "shared"},
+	}
+	gotID, del, err := selectDisposableCleanupTarget(preIDs, "d-created-1", "tfacc_12345678", validLive)
+	if err != nil || !del || gotID != "d-created-1" {
+		t.Fatalf("valid disposable cleanup target: got (%q, %t, %v), want (d-created-1, true, nil)", gotID, del, err)
 	}
 }
 

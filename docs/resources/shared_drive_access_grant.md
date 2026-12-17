@@ -5,6 +5,7 @@ subcategory: ""
 description: |-
   Manages a single additive RBAC access grant for one user or group on a UniFi Drive shared drive.
   All operations are surgical: granting, updating, or revoking this principal preserves every other user and group grant on the drive. Do not combine this resource with unifidrive_shared_drive_access_policy on the same shared drive.
+  Adopt before overwriting: creating a new unifidrive_shared_drive_access_grant when the principal already holds a differing role on the NAS is rejected; import the existing grant first (tofu import unifidrive_shared_drive_access_grant.<name> <shared_drive_id>:<principal_type>:<principal_id>).
   Fail-closed parent checks: if the parent shared drive disappears, Read fails closed instead of silently proposing recreation. If the parent drive exists and only this single grant was revoked externally, Read removes this grant from state so the next plan proposes re-creating it. If the parent drive is already gone during Delete, the provider emits a warning and removes the grant from state cleanly without deadlocking.
 ---
 
@@ -13,6 +14,8 @@ description: |-
 Manages a single additive RBAC access grant for one user or group on a UniFi Drive shared drive.
 
 All operations are surgical: granting, updating, or revoking this principal preserves every other user and group grant on the drive. Do not combine this resource with `unifidrive_shared_drive_access_policy` on the same shared drive.
+
+**Adopt before overwriting**: creating a new `unifidrive_shared_drive_access_grant` when the principal already holds a differing role on the NAS is rejected; import the existing grant first (`tofu import unifidrive_shared_drive_access_grant.<name> <shared_drive_id>:<principal_type>:<principal_id>`).
 
 **Fail-closed parent checks**: if the parent shared drive disappears, `Read` fails closed instead of silently proposing recreation. If the parent drive exists and only this single grant was revoked externally, `Read` removes this grant from state so the next plan proposes re-creating it. If the parent drive is already gone during `Delete`, the provider emits a warning and removes the grant from state cleanly without deadlocking.
 

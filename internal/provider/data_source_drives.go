@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -30,25 +31,25 @@ type driveGroupSummaryModel struct {
 }
 
 type driveModel struct {
-	ID                  types.String              `tfsdk:"id"`
-	Name                types.String              `tfsdk:"name"`
-	Type                types.String              `tfsdk:"type"`
-	Status              types.String              `tfsdk:"status"`
-	NFSIsolated         types.Bool                `tfsdk:"nfs_isolated"`
-	Quota               types.Int64               `tfsdk:"quota"`
-	QuotaBytes          types.Int64               `tfsdk:"quota_bytes"`
-	QuotaUnlimited      types.Bool                `tfsdk:"quota_unlimited"`
-	QuotaKnown          types.Bool                `tfsdk:"quota_known"`
-	UsageBytes          types.Int64               `tfsdk:"usage_bytes"`
-	SambaRecycleEnabled types.Bool                `tfsdk:"samba_recycle_enabled"`
-	MemberCount         types.Int64               `tfsdk:"member_count"`
-	Role                types.String              `tfsdk:"role"`
-	Members             []driveMemberSummaryModel `tfsdk:"members"`
-	Groups              []driveGroupSummaryModel  `tfsdk:"groups"`
-	EncryptionStatus    types.String              `tfsdk:"encryption_status"`
-	StoragePoolID       types.String              `tfsdk:"storage_pool_id"`
-	SnapshotEnabled     types.Bool                `tfsdk:"snapshot_enabled"`
-	RemoteBackupEnabled types.Bool                `tfsdk:"remote_backup_enabled"`
+	ID                  types.String `tfsdk:"id"`
+	Name                types.String `tfsdk:"name"`
+	Type                types.String `tfsdk:"type"`
+	Status              types.String `tfsdk:"status"`
+	NFSIsolated         types.Bool   `tfsdk:"nfs_isolated"`
+	Quota               types.Int64  `tfsdk:"quota"`
+	QuotaBytes          types.Int64  `tfsdk:"quota_bytes"`
+	QuotaUnlimited      types.Bool   `tfsdk:"quota_unlimited"`
+	QuotaKnown          types.Bool   `tfsdk:"quota_known"`
+	UsageBytes          types.Int64  `tfsdk:"usage_bytes"`
+	SambaRecycleEnabled types.Bool   `tfsdk:"samba_recycle_enabled"`
+	MemberCount         types.Int64  `tfsdk:"member_count"`
+	Role                types.String `tfsdk:"role"`
+	Members             types.List   `tfsdk:"members"`
+	Groups              types.List   `tfsdk:"groups"`
+	EncryptionStatus    types.String `tfsdk:"encryption_status"`
+	StoragePoolID       types.String `tfsdk:"storage_pool_id"`
+	SnapshotEnabled     types.Bool   `tfsdk:"snapshot_enabled"`
+	RemoteBackupEnabled types.Bool   `tfsdk:"remote_backup_enabled"`
 }
 
 type drivesModel struct {
@@ -76,10 +77,10 @@ func (d *drivesDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 		descQuotaKnown     = "Whether the NAS reported a known quota state (`quota_bytes` or `quota_unlimited`)."
 		descUsageBytes     = "Observed current storage usage in bytes reported by the NAS; null when unreported."
 		descSambaRecycle   = "Whether the per-share SMB recycle bin is enabled; null when unreported."
-		descMemberCount    = "Number of direct member entries reported for the drive."
+		descMemberCount    = "Number of direct member entries reported for the drive; null when unreported."
 		descRole           = "Authenticated caller's role on the drive (for example `admin`, `owner`, `editor`, or `viewer`); null when unreported."
-		descMembers        = "Direct user RBAC entries reported for shared drives, sorted by `user_id`."
-		descGroups         = "Direct group RBAC entries reported for the drive, sorted by `group_id`."
+		descMembers        = "Direct user RBAC entries reported for shared drives, sorted by `user_id`; null when unavailable (for example on personal drives or legacy firmware without `/v1/shared`)."
+		descGroups         = "Direct group RBAC entries reported for the drive, sorted by `group_id`; null when unavailable."
 		descUserID         = "UniFi OS user unique ID."
 		descGroupID        = "UniFi OS or Drive group ID."
 		descGrantRole      = "Drive 4.6.4 RBAC role (`admin`, `owner`, `editor`, or `viewer`)."
@@ -157,70 +158,66 @@ func (d *drivesDataSource) Read(ctx context.Context, _ datasource.ReadRequest, r
 		r.Diagnostics.AddError(errNotConfigured, errNotConfiguredDetail)
 		return
 	}
-	ds, err := d.c.ListDrives(ctx)
+	ds, sharedAvailable, err := d.c.ListEnrichedDrives(ctx)
 	if err != nil {
 		appendClientError(&r.Diagnostics, diagContext{Action: "read drives", Secrets: d.secrets}, err)
 		return
 	}
 
-	sharedByID := make(map[string]client.Drive)
-	if shared, sharedErr := d.c.ListSharedDrives(ctx); sharedErr == nil {
-		for _, sd := range shared {
-			sharedByID[sd.ID] = sd
-		}
-	} else if !client.IsMissingRouteError(sharedErr, "/shared", "/proxy/drive/api/v1/shared") {
-		appendClientError(&r.Diagnostics, diagContext{Action: "read shared drives", Secrets: d.secrets}, sharedErr)
-		return
-	}
+	memberObjType := types.ObjectType{AttrTypes: sharedDriveMemberAttrTypes}
+	groupObjType := types.ObjectType{AttrTypes: sharedDriveGroupAttrTypes}
 
 	sortDrives(ds)
 	m := drivesModel{Drives: make([]driveModel, 0, len(ds))}
 	for _, x := range ds {
-		members := x.Members
-		groups := x.Groups
-		sambaRecycle := x.SambaRecycleEnabled
-		usage := x.Usage
-		usageKnown := x.UsageKnown
-		if sd, ok := sharedByID[x.ID]; ok {
-			members = sd.Members
-			groups = sd.Groups
-			if sambaRecycle == nil && sd.SambaRecycleEnabled != nil {
-				sambaRecycle = sd.SambaRecycleEnabled
+		membersList := types.ListNull(memberObjType)
+		if (sharedAvailable && x.Type == "shared") || x.MembersKnown {
+			sortedMembers := append([]client.DriveMember(nil), x.Members...)
+			sort.Slice(sortedMembers, func(i, j int) bool { return sortedMembers[i].ID < sortedMembers[j].ID })
+			elems := make([]attr.Value, 0, len(sortedMembers))
+			for _, mem := range sortedMembers {
+				obj, diags := types.ObjectValue(sharedDriveMemberAttrTypes, map[string]attr.Value{
+					"user_id": types.StringValue(mem.ID),
+					"role":    types.StringValue(mem.Role),
+				})
+				r.Diagnostics.Append(diags...)
+				elems = append(elems, obj)
 			}
-			if !usageKnown && sd.UsageKnown {
-				usage = sd.Usage
-				usageKnown = true
+			lv, d2 := types.ListValue(memberObjType, elems)
+			r.Diagnostics.Append(d2...)
+			membersList = lv
+		}
+
+		groupsList := types.ListNull(groupObjType)
+		if (sharedAvailable && x.Type == "shared") || x.GroupsKnown {
+			sortedGroups := append([]client.DriveGroup(nil), x.Groups...)
+			sort.Slice(sortedGroups, func(i, j int) bool { return sortedGroups[i].ID < sortedGroups[j].ID })
+			elems := make([]attr.Value, 0, len(sortedGroups))
+			for _, grp := range sortedGroups {
+				obj, diags := types.ObjectValue(sharedDriveGroupAttrTypes, map[string]attr.Value{
+					"group_id": types.StringValue(grp.ID),
+					"role":     types.StringValue(grp.Role),
+				})
+				r.Diagnostics.Append(diags...)
+				elems = append(elems, obj)
 			}
+			lv, d2 := types.ListValue(groupObjType, elems)
+			r.Diagnostics.Append(d2...)
+			groupsList = lv
 		}
 
-		sortedMembers := append([]client.DriveMember(nil), members...)
-		sort.Slice(sortedMembers, func(i, j int) bool { return sortedMembers[i].ID < sortedMembers[j].ID })
-		memberModels := make([]driveMemberSummaryModel, 0, len(sortedMembers))
-		for _, mem := range sortedMembers {
-			memberModels = append(memberModels, driveMemberSummaryModel{
-				UserID: types.StringValue(mem.ID),
-				Role:   types.StringValue(mem.Role),
-			})
-		}
-
-		sortedGroups := append([]client.DriveGroup(nil), groups...)
-		sort.Slice(sortedGroups, func(i, j int) bool { return sortedGroups[i].ID < sortedGroups[j].ID })
-		groupModels := make([]driveGroupSummaryModel, 0, len(sortedGroups))
-		for _, grp := range sortedGroups {
-			groupModels = append(groupModels, driveGroupSummaryModel{
-				GroupID: types.StringValue(grp.ID),
-				Role:    types.StringValue(grp.Role),
-			})
-		}
-
-		memberCount := x.MemberCount
-		if len(memberModels) > memberCount {
-			memberCount = len(memberModels)
+		memberCountVal := types.Int64Null()
+		if x.MemberCountKnown || (sharedAvailable && x.Type == "shared") || x.MembersKnown {
+			mc := x.MemberCount
+			if len(x.Members) > mc {
+				mc = len(x.Members)
+			}
+			memberCountVal = types.Int64Value(int64(mc))
 		}
 
 		usageBytes := types.Int64Null()
-		if usageKnown {
-			usageBytes = types.Int64Value(usage)
+		if x.UsageKnown {
+			usageBytes = types.Int64Value(x.Usage)
 		}
 
 		quotaBytes, quotaUnlimited, quotaKnown := observeQuota(x.Quota)
@@ -235,16 +232,19 @@ func (d *drivesDataSource) Read(ctx context.Context, _ datasource.ReadRequest, r
 			QuotaUnlimited:      quotaUnlimited,
 			QuotaKnown:          quotaKnown,
 			UsageBytes:          usageBytes,
-			SambaRecycleEnabled: boolPtrValueOrNull(sambaRecycle),
-			MemberCount:         types.Int64Value(int64(memberCount)),
+			SambaRecycleEnabled: boolPtrValueOrNull(x.SambaRecycleEnabled),
+			MemberCount:         memberCountVal,
 			Role:                stringValueOrNull(x.Role),
-			Members:             memberModels,
-			Groups:              groupModels,
+			Members:             membersList,
+			Groups:              groupsList,
 			EncryptionStatus:    types.StringValue(x.EffectiveEncryptionStatus()),
 			StoragePoolID:       stringValueOrNull(x.StoragePoolID),
 			SnapshotEnabled:     boolPtrValueOrNull(x.Protections.SnapshotEnabled),
 			RemoteBackupEnabled: boolPtrValueOrNull(x.Protections.RemoteBackupEnabled),
 		})
+	}
+	if r.Diagnostics.HasError() {
+		return
 	}
 	r.Diagnostics.Append(r.State.Set(ctx, &m)...)
 }

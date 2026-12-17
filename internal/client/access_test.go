@@ -526,4 +526,22 @@ func TestAccessControlBlockers3_10_11_12(t *testing.T) {
 			t.Fatalf("expected 403 /v1/groups to mark ExclusivityVerifiable=false with drive_groups:unreadable, got verifiable=%t channels=%v", analysis2.ExclusivityVerifiable, analysis2.UnverifiableChannels)
 		}
 	})
+
+	// Blocker 7: whitespace-padded principal/drive IDs rejected before any HTTP call.
+	t.Run("whitespace_padded_ids_rejected", func(t *testing.T) {
+		srv := testnas.New(t)
+		c := newTestClient(t, srv, testnas.DefaultPassword)
+		if _, err := c.UpsertDriveAccessGrant(ctx, "d-media", PrincipalTypeUser, " alice ", RoleViewer, ""); !IsKind(err, KindUnsupported) {
+			t.Fatalf("expected KindUnsupported for padded principalID in UpsertDriveAccessGrant, got %v", err)
+		}
+		if err := c.RevokeDriveAccessGrant(ctx, "d-media", PrincipalTypeUser, " alice ", ""); !IsKind(err, KindUnsupported) {
+			t.Fatalf("expected KindUnsupported for padded principalID in RevokeDriveAccessGrant, got %v", err)
+		}
+		if _, err := c.ReconcileDriveAccessPolicy(ctx, "d-media", []DriveMember{{ID: " alice ", Role: RoleViewer}}, nil, ""); !IsKind(err, KindUnsupported) {
+			t.Fatalf("expected KindUnsupported for padded member ID in ReconcileDriveAccessPolicy, got %v", err)
+		}
+		if len(srv.MemberMutations()) != 0 || len(srv.GroupMutations()) != 0 {
+			t.Fatal("expected zero mutations when IDs contain leading/trailing whitespace")
+		}
+	})
 }

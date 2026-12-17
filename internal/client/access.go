@@ -350,23 +350,23 @@ func (c *Client) UpsertDriveAccessGrant(
 	ctx context.Context,
 	driveID, principalType, principalID, role, expectedGrantDigest string,
 ) (DriveAccessState, error) {
-	if strings.TrimSpace(driveID) == "" {
+	if strings.TrimSpace(driveID) == "" || strings.TrimSpace(driveID) != driveID {
 		return DriveAccessState{}, &Error{
 			Kind:    KindUnsupported,
 			Code:    "invalid_drive_id",
 			Path:    "/drives",
-			Message: "drive id must be non-empty",
+			Message: "drive id must be non-empty without leading or trailing whitespace",
 		}
 	}
 	if err := validatePrincipalType(principalType); err != nil {
 		return DriveAccessState{}, err
 	}
-	if strings.TrimSpace(principalID) == "" {
+	if strings.TrimSpace(principalID) == "" || strings.TrimSpace(principalID) != principalID {
 		return DriveAccessState{}, &Error{
 			Kind:    KindUnsupported,
 			Code:    "invalid_principal_id",
 			Path:    "/drives",
-			Message: "principal id must be non-empty",
+			Message: "principal id must be non-empty without leading or trailing whitespace",
 		}
 	}
 	if err := ValidateDriveRole(role); err != nil {
@@ -461,23 +461,23 @@ func (c *Client) RevokeDriveAccessGrant(
 	ctx context.Context,
 	driveID, principalType, principalID, expectedGrantDigest string,
 ) error {
-	if strings.TrimSpace(driveID) == "" {
+	if strings.TrimSpace(driveID) == "" || strings.TrimSpace(driveID) != driveID {
 		return &Error{
 			Kind:    KindUnsupported,
 			Code:    "invalid_drive_id",
 			Path:    "/drives",
-			Message: "drive id must be non-empty",
+			Message: "drive id must be non-empty without leading or trailing whitespace",
 		}
 	}
 	if err := validatePrincipalType(principalType); err != nil {
 		return err
 	}
-	if strings.TrimSpace(principalID) == "" {
+	if strings.TrimSpace(principalID) == "" || strings.TrimSpace(principalID) != principalID {
 		return &Error{
 			Kind:    KindUnsupported,
 			Code:    "invalid_principal_id",
 			Path:    "/drives",
-			Message: "principal id must be non-empty",
+			Message: "principal id must be non-empty without leading or trailing whitespace",
 		}
 	}
 
@@ -607,6 +607,30 @@ type SharedDriveAccessAnalysis struct {
 	AdvancedACLEnabled    bool                  `json:"advanced_acl_enabled"`
 	ExclusivityVerifiable bool                  `json:"exclusivity_verifiable"`
 	UnverifiableChannels  []string              `json:"unverifiable_channels"`
+	KnownGroupIDs         []string              `json:"known_group_ids,omitempty"`
+}
+
+// UnverifiableProposedGroups returns sorted unverifiable-channel labels for any
+// proposed group ID whose membership is not explicitly known in this analysis.
+func (a SharedDriveAccessAnalysis) UnverifiableProposedGroups(proposed []DriveGroup) []string {
+	known := make(map[string]bool, len(a.KnownGroupIDs))
+	for _, id := range a.KnownGroupIDs {
+		known[id] = true
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, g := range proposed {
+		if g.ID == "" || known[g.ID] {
+			continue
+		}
+		ch := "group:" + g.ID + ":membership_unresolvable"
+		if !seen[ch] {
+			seen[ch] = true
+			out = append(out, ch)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // GetSharedDriveAccessAnalysis computes effective access and exclusivity
@@ -870,6 +894,12 @@ func (c *Client) GetSharedDriveAccessAnalysis(ctx context.Context, driveID strin
 		implicitAdminIDs = []string{}
 	}
 
+	knownGroups := make([]string, 0, len(knownGroupIDs))
+	for gid := range knownGroupIDs {
+		knownGroups = append(knownGroups, gid)
+	}
+	sort.Strings(knownGroups)
+
 	return SharedDriveAccessAnalysis{
 		DriveID:               drive.ID,
 		DriveName:             drive.Name,
@@ -888,6 +918,7 @@ func (c *Client) GetSharedDriveAccessAnalysis(ctx context.Context, driveID strin
 		AdvancedACLEnabled:    aclSettings.Enabled,
 		ExclusivityVerifiable: len(unverifiable) == 0,
 		UnverifiableChannels:  unverifiable,
+		KnownGroupIDs:         knownGroups,
 	}, nil
 }
 

@@ -370,7 +370,32 @@ func TestSharedDriveSnapshotPolicyLifecyclePruneGuardAndNonDestructiveDetach(t *
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
 		Steps: []resource.TestStep{
-			// 1. Lowering max_snapshots below existing_snapshot_count (4) is blocked without opt-in!
+			// 1. Create over an already-enabled differing snapshot policy is blocked (requires import first)!
+			{
+				Config: providerConfig(srv) + `
+resource "unifidrive_shared_drive_snapshot_policy" "backups" {
+  shared_drive_id  = "d-backups"
+  schedule_enabled = true
+  max_snapshots    = 7
+}
+`,
+				ExpectError: regexp.MustCompile(`Existing snapshot policy differs on NAS[\s\S]*tofu import`),
+			},
+			// 2. Import existing enabled snapshot policy on d-backups.
+			{
+				Config: providerConfig(srv) + `
+resource "unifidrive_shared_drive_snapshot_policy" "backups" {
+  shared_drive_id  = "d-backups"
+  schedule_enabled = true
+  max_snapshots    = 10
+}
+`,
+				ResourceName:       "unifidrive_shared_drive_snapshot_policy.backups",
+				ImportState:        true,
+				ImportStateId:      "d-backups",
+				ImportStatePersist: true,
+			},
+			// 3. Lowering max_snapshots below existing_snapshot_count (4) is blocked without opt-in!
 			{
 				Config: providerConfig(srv) + `
 resource "unifidrive_shared_drive_snapshot_policy" "backups" {
@@ -381,7 +406,7 @@ resource "unifidrive_shared_drive_snapshot_policy" "backups" {
 `,
 				ExpectError: regexp.MustCompile(`Snapshot pruning blocked`),
 			},
-			// 2. Apply valid policy with max_snapshots = 7 (>= 4 existing).
+			// 4. Update policy to max_snapshots = 7 (>= 4 existing).
 			{
 				Config: providerConfig(srv) + `
 resource "unifidrive_shared_drive_snapshot_policy" "backups" {
@@ -399,7 +424,7 @@ resource "unifidrive_shared_drive_snapshot_policy" "backups" {
 					resource.TestCheckResourceAttr("unifidrive_shared_drive_snapshot_policy.backups", "independent_backup", "false"),
 				),
 			},
-			// 3. Pause schedule (schedule_enabled = false) via PUT without deleting existing snapshots!
+			// 5. Pause schedule (schedule_enabled = false) via PUT without deleting existing snapshots!
 			{
 				Config: providerConfig(srv) + `
 resource "unifidrive_shared_drive_snapshot_policy" "backups" {
@@ -413,7 +438,7 @@ resource "unifidrive_shared_drive_snapshot_policy" "backups" {
 					resource.TestCheckResourceAttr("unifidrive_shared_drive_snapshot_policy.backups", "existing_snapshot_count", "4"),
 				),
 			},
-			// 4. Opt in to allow_prune_existing_snapshots = true to lower cap from 7 -> 2.
+			// 6. Opt in to allow_prune_existing_snapshots = true to lower cap from 7 -> 2.
 			{
 				Config: providerConfig(srv) + `
 resource "unifidrive_shared_drive_snapshot_policy" "backups" {
@@ -428,7 +453,7 @@ resource "unifidrive_shared_drive_snapshot_policy" "backups" {
 					resource.TestCheckResourceAttr("unifidrive_shared_drive_snapshot_policy.backups", "existing_snapshot_count", "2"),
 				),
 			},
-			// 5. Import by shared_drive_id.
+			// 7. Import verify on paused policy (Enabled=true, Schedule.Enable=false) succeeds!
 			{
 				ResourceName:            "unifidrive_shared_drive_snapshot_policy.backups",
 				ImportState:             true,

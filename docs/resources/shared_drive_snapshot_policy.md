@@ -5,6 +5,7 @@ subcategory: ""
 description: |-
   Manages the snapshot retention and schedule policy for a UniFi Drive shared drive via PUT /proxy/drive/api/v1/snapshot-settings/shared/:name.
   Snapshots are NOT independent backups (independent_backup is always false): UniFi Drive Btrfs snapshots live on the same storage pool and do not protect against pool or hardware loss.
+  Adopt before overwriting: creating a new unifidrive_shared_drive_snapshot_policy on a drive that already has a differing enabled snapshot policy on the NAS is rejected; import the existing policy first (tofu import unifidrive_shared_drive_snapshot_policy.<name> <shared_drive_id>).
   Non-destructive pause and detach: this provider NEVER calls DELETE /v1/snapshot-settings/shared/:name (which permanently removes all existing snapshots including locked ones). Set schedule_enabled = false to pause scheduled snapshots safely via PUT. Destroying this resource only detaches it from state without deleting existing snapshots.
   Pruning guard: lowering max_snapshots below existing_snapshot_count is blocked unless allow_prune_existing_snapshots = true because Drive immediately deletes the oldest unlocked snapshots to match the lower cap.
 ---
@@ -14,6 +15,8 @@ description: |-
 Manages the snapshot retention and schedule policy for a UniFi Drive shared drive via `PUT /proxy/drive/api/v1/snapshot-settings/shared/:name`.
 
 **Snapshots are NOT independent backups** (`independent_backup` is always `false`): UniFi Drive Btrfs snapshots live on the same storage pool and do not protect against pool or hardware loss.
+
+**Adopt before overwriting**: creating a new `unifidrive_shared_drive_snapshot_policy` on a drive that already has a differing enabled snapshot policy on the NAS is rejected; import the existing policy first (`tofu import unifidrive_shared_drive_snapshot_policy.<name> <shared_drive_id>`).
 
 **Non-destructive pause and detach**: this provider NEVER calls `DELETE /v1/snapshot-settings/shared/:name` (which permanently removes all existing snapshots including locked ones). Set `schedule_enabled = false` to pause scheduled snapshots safely via `PUT`. Destroying this resource only detaches it from state without deleting existing snapshots.
 

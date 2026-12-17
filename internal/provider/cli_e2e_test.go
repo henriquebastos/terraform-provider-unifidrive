@@ -614,7 +614,8 @@ resource "unifidrive_shared_drive_snapshot_policy" "models" {
 		}
 	}
 
-	// 3. Move ACL management from surgical grant to authoritative access_policy.
+	// 3. Move ACL management from surgical grant to authoritative access_policy
+	//    via explicit import (since Create refuses to overwrite differing existing grants).
 	h.mustRun("state", "rm", "unifidrive_shared_drive_access_grant.automation")
 	h.writeMainTF(srv, fmt.Sprintf(`
 resource "unifidrive_shared_drive" "models" {
@@ -650,6 +651,7 @@ resource "unifidrive_shared_drive_snapshot_policy" "models" {
   interval_minutes = 1440
 }
 `, automationUserID, ownerUserID, consumersGroupID))
+	h.mustRun("import", "unifidrive_shared_drive_access_policy.models", modelsID)
 	h.mustRun("apply", "-auto-approve")
 
 	// 4. Inject an external UI grant directly in testnas -> plan -detailed-exitcode MUST return 2!

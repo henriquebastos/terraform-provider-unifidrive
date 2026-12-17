@@ -230,6 +230,9 @@ func TestDriveObservationPresenceNullVsFalseVsTrue(t *testing.T) {
 		{"id":"d-false","name":"C_false","type":"shared","status":"active","nfsIsolated":false,"storagePoolId":"pool-1","protections":{"encryptionStatus":"unencrypted","snapshotEnabled":false,"remoteBackupEnabled":false}},
 		{"id":"d-true","name":"D_true","type":"shared","status":"active","nfsIsolated":false,"storagePoolId":"pool-1","protections":{"encryptionStatus":"unencrypted","snapshotEnabled":true,"remoteBackupEnabled":true}}
 	]}`)
+	// Simulate legacy firmware without /v1/shared: drives read falls back cleanly
+	// and reports unavailable members as null (not empty []).
+	srv.InjectStatus("/proxy/drive/api/v1/shared", http.StatusNotFound)
 	defer srv.ClearFaults()
 
 	resource.UnitTest(t, resource.TestCase{
@@ -238,6 +241,8 @@ func TestDriveObservationPresenceNullVsFalseVsTrue(t *testing.T) {
 			Config: providerConfig(srv) + `data "unifidrive_drives" "all" {}`,
 			Check: resource.ComposeAggregateTestCheckFunc(
 				resource.TestCheckResourceAttr("data.unifidrive_drives.all", "drives.#", "4"),
+				// Unavailable /v1/shared keeps members null rather than [].
+				resource.TestCheckNoResourceAttr("data.unifidrive_drives.all", "drives.0.members.#"),
 				// Absent
 				resource.TestCheckNoResourceAttr("data.unifidrive_drives.all", "drives.0.storage_pool_id"),
 				resource.TestCheckNoResourceAttr("data.unifidrive_drives.all", "drives.0.snapshot_enabled"),

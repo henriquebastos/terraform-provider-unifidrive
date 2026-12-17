@@ -5,6 +5,7 @@ subcategory: ""
 description: |-
   Manages the complete, authoritative RBAC access policy (direct user members and direct group permissions) for a UniFi Drive shared drive.
   Both members and groups are required sets (pass [] explicitly for an empty set) so omitting an attribute can never accidentally wipe ACLs. Order within sets does not matter, and external UI grants appear as drift on the next plan.
+  Adopt before overwriting: creating a new unifidrive_shared_drive_access_policy on a drive that already has differing NAS permissions is rejected; import the existing policy first (tofu import unifidrive_shared_drive_access_policy.<name> <shared_drive_id>).
   Mutually exclusive with unifidrive_shared_drive_access_grant: do not manage the same shared drive with both an authoritative policy and individual surgical grants.
   Fail-closed refresh: if the parent shared drive disappears from the NAS, Read keeps this resource in state and fails with recovery instructions.
   Deletion is detach-only: destroying this resource removes it from state without revoking permissions on the NAS to prevent accidental mass revocation. To revoke individual access, update members/groups or destroy a unifidrive_shared_drive_access_grant.
@@ -15,6 +16,8 @@ description: |-
 Manages the complete, authoritative RBAC access policy (direct user members and direct group permissions) for a UniFi Drive shared drive.
 
 Both `members` and `groups` are **required** sets (pass `[]` explicitly for an empty set) so omitting an attribute can never accidentally wipe ACLs. Order within sets does not matter, and external UI grants appear as drift on the next plan.
+
+**Adopt before overwriting**: creating a new `unifidrive_shared_drive_access_policy` on a drive that already has differing NAS permissions is rejected; import the existing policy first (`tofu import unifidrive_shared_drive_access_policy.<name> <shared_drive_id>`).
 
 **Mutually exclusive with `unifidrive_shared_drive_access_grant`**: do not manage the same shared drive with both an authoritative policy and individual surgical grants.
 
@@ -59,7 +62,7 @@ resource "unifidrive_shared_drive_access_policy" "models" {
 
 ### Optional
 
-- `require_exclusivity_proof` (Boolean) When `true`, fails plan and apply unless `exclusivity_verifiable` is `true` and the drive has zero NFS exports and zero public share links. Defaults to `false`.
+- `require_exclusivity_proof` (Boolean) When `true`, fails plan and apply unless `exclusivity_verifiable` is `true` (including every proposed group in `groups`) and the drive has zero NFS exports and zero public share links. Defaults to `false`.
 
 ### Read-Only
 

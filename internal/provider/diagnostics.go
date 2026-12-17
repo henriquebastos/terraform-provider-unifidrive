@@ -111,10 +111,10 @@ func formatClientDiagnostic(dctx diagContext, err error) (string, string) {
 
 	msg := redactDiagText(ce.Message, dctx.Secrets...)
 	detail := redactDiagText(ce.Detail, dctx.Secrets...)
-	if isIdentityResource(dctx.ResourceType) && ce.Status > 0 {
-		// Suppress arbitrary server-originated error prose on UniFi Users
-		// endpoints so personal names, usernames, emails, or echoed credentials
-		// from failed responses never leak into diagnostics.
+	if ce.Status > 0 && (isIdentityResource(dctx.ResourceType) || isIdentityEndpointPath(ce.Path)) {
+		// Suppress arbitrary server-originated error prose on UniFi Users and
+		// identity-bearing Drive endpoints so personal names, usernames, emails,
+		// or echoed credentials from failed responses never leak into diagnostics.
 		msg = ""
 		detail = ""
 	}
@@ -393,6 +393,33 @@ func isIdentityResource(resType string) bool {
 	default:
 		return false
 	}
+}
+
+func isIdentityEndpointPath(p string) bool {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return false
+	}
+	if q := strings.IndexByte(p, '?'); q >= 0 {
+		p = p[:q]
+	}
+	if strings.HasPrefix(p, "/proxy/users/api/") {
+		return true
+	}
+	switch p {
+	case "/users", "/groups", "/user_groups",
+		"/proxy/drive/api/v1/users", "/proxy/drive/api/v1/groups",
+		"/proxy/drive/api/v2/users", "/proxy/drive/api/v2/groups":
+		return true
+	}
+	return strings.HasPrefix(p, "/users/") ||
+		strings.HasPrefix(p, "/groups/") ||
+		strings.HasPrefix(p, "/proxy/drive/api/v1/users/") ||
+		strings.HasPrefix(p, "/proxy/drive/api/v1/groups/") ||
+		strings.HasPrefix(p, "/proxy/drive/api/v2/users/") ||
+		strings.HasPrefix(p, "/proxy/drive/api/v2/groups/") ||
+		strings.HasSuffix(p, "/members") ||
+		strings.HasSuffix(p, "/group-permissions")
 }
 
 func isSharedDriveScopedResource(resType string) bool {

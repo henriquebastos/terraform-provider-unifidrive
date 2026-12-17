@@ -34,10 +34,10 @@ output "shared_drive_ids" {
 Read-Only:
 
 - `encryption_status` (String) Encryption status as reported by the NAS.
-- `groups` (Attributes List) Direct group RBAC entries reported for the drive, sorted by `group_id`. (see [below for nested schema](#nestedatt--drives--groups))
+- `groups` (Attributes List) Direct group RBAC entries reported for the drive, sorted by `group_id`; null when unavailable. (see [below for nested schema](#nestedatt--drives--groups))
 - `id` (String) Drive id. Use it as a key in the `shares` map of `unifidrive_nfs_clients`, or to import a `unifidrive_shared_drive`.
-- `member_count` (Number) Number of direct member entries reported for the drive.
-- `members` (Attributes List) Direct user RBAC entries reported for shared drives, sorted by `user_id`. (see [below for nested schema](#nestedatt--drives--members))
+- `member_count` (Number) Number of direct member entries reported for the drive; null when unreported.
+- `members` (Attributes List) Direct user RBAC entries reported for shared drives, sorted by `user_id`; null when unavailable (for example on personal drives or legacy firmware without `/v1/shared`). (see [below for nested schema](#nestedatt--drives--members))
 - `name` (String) Drive name.
 - `nfs_isolated` (Boolean) Whether the drive is in NFS Isolated mode. This mode is permanent on the NAS and is never changed by this provider. Null for a personal drive.
 - `quota` (Number) Raw quota value as reported by the NAS. Prefer `quota_bytes`, `quota_unlimited`, and `quota_known`.
