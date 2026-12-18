@@ -23,7 +23,7 @@ Test-only edges:
 - `internal/client`: Imperative HTTP/TLS/auth shell talking to the UniFi OS / Drive API; zero Terraform/OpenTofu vocabulary (`tofu`, `terraform`, `UNIFIDRIVE_*`, `unifidrive_*`).
 - `internal/provider`: Terraform/OpenTofu Plugin Framework edge; zero `reflect`, zero raw `/proxy/` path constants, and zero provider-constructed `client.Error` values.
 - `internal/testnas`: Self-contained stdlib-only HTTPS simulator; never imported by production code.
-- File decomposition follows flat responsibility prefixes (`drives_*.go`, `client_*.go`, `resource_shared_drive_*.go`, `server_*.go`) rather than nested helper trees.
+- File decomposition follows flat responsibility prefixes (`drives_*.go`, `access_*.go`, `resource_shared_drive_*.go`, `server_*.go`) rather than nested helper trees.
 
 ## Invariants
 
