@@ -40,21 +40,16 @@ func (c *Client) isPreExecAuthRejection(err error) bool {
 	return e.isExactCSRFRejection()
 }
 
-// ensureSession ensures at least one session login has completed and returns
-// the active session generation. Never holds c.mu across network I/O.
-func (c *Client) ensureSession(ctx context.Context) (uint64, error) {
+// ensureSession ensures at least one session login has completed. Never holds
+// c.mu across network I/O.
+func (c *Client) ensureSession(ctx context.Context) error {
 	c.mu.Lock()
 	loggedIn, gen := c.loggedIn, c.sessionGen
 	c.mu.Unlock()
 	if !loggedIn {
-		if err := c.loginIfStale(ctx, gen); err != nil {
-			return 0, err
-		}
-		c.mu.Lock()
-		gen = c.sessionGen
-		c.mu.Unlock()
+		return c.loginIfStale(ctx, gen)
 	}
-	return gen, nil
+	return nil
 }
 
 // Login opens a new session unconditionally. It returns KindAuthModeUnsupported
@@ -106,6 +101,8 @@ func (c *Client) login(ctx context.Context) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	c.csrfMu.Lock()
+	defer c.csrfMu.Unlock()
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return &Error{

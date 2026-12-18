@@ -78,15 +78,15 @@ func (c *Client) callWithPrefixHeaders(ctx context.Context, prefix, method, path
 				Path:    path,
 			}
 		}
-		return c.doPrefixWithHeaders(ctx, prefix, method, path, headers, in, out, mode)
-	}
-
-	gen, err := c.ensureSession(ctx)
-	if err != nil {
+		_, err := c.doPrefixWithHeaders(ctx, prefix, method, path, headers, in, out, mode)
 		return err
 	}
 
-	err = c.doPrefixWithHeaders(ctx, prefix, method, path, headers, in, out, mode)
+	if err := c.ensureSession(ctx); err != nil {
+		return err
+	}
+
+	sentGen, err := c.doPrefixWithHeaders(ctx, prefix, method, path, headers, in, out, mode)
 	if err == nil {
 		return nil
 	}
@@ -97,29 +97,30 @@ func (c *Client) callWithPrefixHeaders(ctx context.Context, prefix, method, path
 	if method == http.MethodGet || method == http.MethodHead {
 		var e *Error
 		if errors.As(err, &e) && e.Status == http.StatusUnauthorized {
-			if err := c.loginIfStale(ctx, gen); err != nil {
+			if err := c.loginIfStale(ctx, sentGen); err != nil {
 				return err
 			}
-			return c.doPrefixWithHeaders(ctx, prefix, method, path, headers, in, out, mode)
+			_, err = c.doPrefixWithHeaders(ctx, prefix, method, path, headers, in, out, mode)
+			return err
 		}
 	}
 	return err
 }
 
-func (c *Client) doPrefixWithHeaders(ctx context.Context, prefix, method, path string, headers map[string]string, in, out any, mode envelopeMode) error {
+func (c *Client) doPrefixWithHeaders(ctx context.Context, prefix, method, path string, headers map[string]string, in, out any, mode envelopeMode) (uint64, error) {
 	req, err := c.buildRequest(ctx, prefix, method, path, headers, in)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	status, _, raw, err := c.doHTTPWithCSRF(req, path, fmt.Sprintf("%s request failed", method), "failed to read response body")
+	status, _, raw, sentGen, err := c.doHTTPWithCSRF(req, path, fmt.Sprintf("%s request failed", method), "failed to read response body")
 	if err != nil {
-		return err
+		return sentGen, err
 	}
 	parsed := parseResponseBody(raw, mode)
 	if err := classifyResponseError(c.authMode, status, path, raw, parsed); err != nil {
-		return err
+		return sentGen, err
 	}
-	return decodeResponsePayload(status, path, raw, parsed, out)
+	return sentGen, decodeResponsePayload(status, path, raw, parsed, out)
 }
 
 func (c *Client) buildRequest(ctx context.Context, prefix, method, path string, headers map[string]string, in any) (*http.Request, error) {
@@ -145,24 +146,20 @@ func (c *Client) buildRequest(ctx context.Context, prefix, method, path string, 
 	return req, nil
 }
 
-// doHTTPWithCSRF executes req under csrfMu (RLock for GET/HEAD, Lock for
-// mutations in session mode), captures any renewed CSRF token matching the sent
-// session generation, and reads the bounded response body.
-func (c *Client) doHTTPWithCSRF(req *http.Request, path, networkErrMsg, readErrMsg string) (int, http.Header, []byte, error) {
+// doHTTPWithCSRF executes req under csrfMu in session mode so rotating
+// X-Updated-Csrf-Token headers are captured strictly in response order and
+// never race with session cookie jar updates during login. It returns the
+// sessionGen attached to req along with the status, headers, and bounded body.
+func (c *Client) doHTTPWithCSRF(req *http.Request, path, networkErrMsg, readErrMsg string) (int, http.Header, []byte, uint64, error) {
 	if c.authMode == AuthModeSession {
-		if req.Method == http.MethodGet || req.Method == http.MethodHead {
-			c.csrfMu.RLock()
-			defer c.csrfMu.RUnlock()
-		} else {
-			c.csrfMu.Lock()
-			defer c.csrfMu.Unlock()
-		}
+		c.csrfMu.Lock()
+		defer c.csrfMu.Unlock()
 	}
 	sentGen := c.attachAuthHeaders(req)
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return 0, nil, nil, &Error{
+		return 0, nil, nil, sentGen, &Error{
 			Kind:    KindUnavailable,
 			Code:    "network",
 			Message: networkErrMsg,
@@ -175,7 +172,7 @@ func (c *Client) doHTTPWithCSRF(req *http.Request, path, networkErrMsg, readErrM
 
 	raw, err := readBoundedResponseBody(resp.Body, resp.StatusCode, path, readErrMsg)
 	if err != nil {
-		return resp.StatusCode, resp.Header, nil, err
+		return resp.StatusCode, resp.Header, nil, sentGen, err
 	}
-	return resp.StatusCode, resp.Header, raw, nil
+	return resp.StatusCode, resp.Header, raw, sentGen, nil
 }

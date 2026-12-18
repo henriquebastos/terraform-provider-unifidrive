@@ -39,34 +39,35 @@ func (c *Client) ProbeGET(ctx context.Context, fullPath string) (ProbeResult, er
 	}
 
 	if c.authMode == AuthModeSession {
-		gen, err := c.ensureSession(ctx)
-		if err != nil {
+		if err := c.ensureSession(ctx); err != nil {
 			return ProbeResult{Path: fullPath}, err
 		}
-		res, err := c.doProbeGET(ctx, fullPath)
+		res, sentGen, err := c.doProbeGET(ctx, fullPath)
 		if err != nil {
 			return res, err
 		}
 		if res.Status == http.StatusUnauthorized {
-			if err := c.loginIfStale(ctx, gen); err != nil {
+			if err := c.loginIfStale(ctx, sentGen); err != nil {
 				return ProbeResult{Path: fullPath}, err
 			}
-			return c.doProbeGET(ctx, fullPath)
+			res, _, err = c.doProbeGET(ctx, fullPath)
+			return res, err
 		}
 		return res, nil
 	}
 
-	return c.doProbeGET(ctx, fullPath)
+	res, _, err := c.doProbeGET(ctx, fullPath)
+	return res, err
 }
 
-func (c *Client) doProbeGET(ctx context.Context, fullPath string) (ProbeResult, error) {
+func (c *Client) doProbeGET(ctx context.Context, fullPath string) (ProbeResult, uint64, error) {
 	req, err := c.buildRequest(ctx, "", http.MethodGet, fullPath, nil, nil)
 	if err != nil {
-		return ProbeResult{Path: fullPath}, err
+		return ProbeResult{Path: fullPath}, 0, err
 	}
-	status, hdr, raw, err := c.doHTTPWithCSRF(req, fullPath, "GET probe request failed", "failed to read probe response body")
+	status, hdr, raw, sentGen, err := c.doHTTPWithCSRF(req, fullPath, "GET probe request failed", "failed to read probe response body")
 	if err != nil {
-		return ProbeResult{Path: fullPath, Status: status}, err
+		return ProbeResult{Path: fullPath, Status: status}, sentGen, err
 	}
 
 	res := ProbeResult{
@@ -90,5 +91,5 @@ func (c *Client) doProbeGET(ctx context.Context, fullPath string) (ProbeResult, 
 		}
 	}
 
-	return res, nil
+	return res, sentGen, nil
 }

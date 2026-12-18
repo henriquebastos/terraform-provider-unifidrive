@@ -94,7 +94,7 @@ func (g *authGuard) retryCSRFOnly(err error, seenGen uint64) error {
 // driveMu(id), or nfsMu) BEFORE calling runGuardedMutation so lock ownership
 // remains explicit and lock ordering is never inverted:
 //
-//	domainMu (createDriveMu | driveMu(id) | nfsMu) -> loginMu | csrfMu -> c.mu
+//	domainMu (createDriveMu | driveMu(id) | nfsMu) -> loginMu -> csrfMu -> c.mu
 //
 // On a confirmed pre-execution auth rejection signaled via the attempt's
 // authGuard, runGuardedMutation refreshes the session via loginIfStale and

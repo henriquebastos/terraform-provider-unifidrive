@@ -14,7 +14,7 @@
 ## Invariants
 
 - **Strict lock hierarchy** (never invert):
-  `domainMu` (`createDriveMu` | `driveMu(id)` | `nfsMu`) -> `loginMu` | `csrfMu` -> `c.mu`.
+  `domainMu` (`createDriveMu` | `driveMu(id)` | `nfsMu`) -> `loginMu` -> `csrfMu` -> `c.mu`.
 - **Guarded auth-refresh semantics (`client_guard.go`)**:
   - `runGuardedMutation` executes under an already-held domain lock and refreshes sessions via `loginIfStale(ctx, seenGen)` ONLY on confirmed pre-execution auth rejections (`401` or `403 ErrCSRF` under session auth).
   - Storage-pool encryption authentication uses `retryCSRFOnly` so HTTP `401` / non-CSRF `403` (wrong pool password) never triggers session refresh or blind retry.

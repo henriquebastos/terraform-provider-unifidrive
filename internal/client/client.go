@@ -56,7 +56,7 @@ const (
 //
 // Lock ordering hierarchy (never invert, and never hold c.mu across network I/O):
 //
-//	domainMu (createDriveMu | driveMu(id) | nfsMu) -> loginMu | csrfMu -> c.mu
+//	domainMu (createDriveMu | driveMu(id) | nfsMu) -> loginMu -> csrfMu -> c.mu
 type Client struct {
 	url       string
 	originURL *url.URL
@@ -78,12 +78,14 @@ type Client struct {
 	// cannot lock the account.
 	loginErr error
 
-	// csrfMu (Level 2b, never held together with loginMu): allows concurrent
-	// session GETs (RLock) while serializing CSRF-checked mutations (Lock) so
-	// rotating X-Updated-Csrf-Token headers do not collide mid-flight.
-	csrfMu sync.RWMutex
+	// csrfMu (Level 3, acquired after loginMu when both are held): serializes
+	// session-mode HTTP round-trips (including login, GET/HEAD, and mutations)
+	// so rotating X-Updated-Csrf-Token headers cannot be captured out of order
+	// and session cookie jar writes stay atomic with c.csrf and c.sessionGen.
+	// Unused in API-key mode.
+	csrfMu sync.Mutex
 
-	// mu (Level 3): protects csrf, loggedIn, sessionGen. Never held across network I/O.
+	// mu (Level 4): protects csrf, loggedIn, sessionGen. Never held across network I/O.
 	mu         sync.Mutex
 	csrf       string
 	loggedIn   bool
